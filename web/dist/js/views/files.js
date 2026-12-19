@@ -199,7 +199,7 @@ export async function mount(el, ctx) {
           <div class="row-between">
             <div class="breadcrumbs">${breadcrumbs}</div>
             <div class="toolbar-inline">
-              <label class="checkbox text-xs"><input type="checkbox" id="fm-sel-all"${entries.length > 0 && selected.size === entries.length ? ' checked' : ''} /> ${esc(t('filesSelectAll'))}</label>
+              <input type="checkbox" class="file-check" id="fm-sel-all"${entries.length > 0 && selected.size === entries.length ? ' checked' : ''} aria-label="${esc(t('filesSelectAll'))}" title="${esc(t('filesSelectAll'))}" />
               <input class="input toolbar-search" id="fm-search" placeholder="${esc(t('search'))}..." />
               <button type="button" class="btn btn-sm" id="fm-search-go" aria-label="${esc(t('search'))}">${icon('search', 13)}</button>
             </div>
