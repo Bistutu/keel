@@ -1,0 +1,55 @@
+# Keel reference self-hosted deployment.
+# NOTE: Keel listens on 0.0.0.0:8090 *inside* the container so Docker port
+# publishing works; the host port below stays bound to 127.0.0.1 by default.
+# Access remotely via SSH tunnel, Tailscale, WireGuard, or a TLS reverse proxy.
+
+services:
+  keel:
+    build:
+      context: .
+      target: runtime-alpine
+    image: ghcr.io/bistutu/keel:latest
+    container_name: keel
+    restart: unless-stopped
+    # Bind strictly to host loopback. Change only if behind a trusted VPN/proxy.
+    ports:
+      - "127.0.0.1:8090:8090"
+    environment:
+      - TZ=UTC
+      - KEEL_DATA_DIR=/data
+      - KEEL_BIND_ADDR=0.0.0.0:8090
+      # Optional first-run setup guard for non-loopback deployments:
+      # - KEEL_SETUP_TOKEN=replace-with-random-token
+      # Optional full interactive shell opt-in (keep false unless required):
+      - KEEL_ALLOW_SHELL=false
+    volumes:
+      - keel_data:/data
+      # ------------------------------------------------------------------
+      # Optional Docker management (choose ONE):
+      #
+      # Option A (RECOMMENDED): read-only/filtered socket proxy container.
+      #   Run tecnativa/docker-socket-proxy on an internal network and set
+      #   DOCKER_HOST=tcp://docker-proxy:2375 (never expose port 2375!).
+      #
+      # Option B (DIRECT): mounting docker.sock grants effective HOST ROOT
+      #   equivalent permissions. Uncomment only if you accept that risk:
+      # - /var/run/docker.sock:/var/run/docker.sock
+    # If using Option B with non-root UID 10001, add your host docker GID:
+    # group_add:
+    #   - "999"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/keel", "healthcheck", "--addr", "http://127.0.0.1:8090"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  keel_data:

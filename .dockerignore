@@ -1,0 +1,14 @@
+.git
+.github
+.local-evidence
+.DS_Store
+data
+dist
+release-dist
+docs
+site
+scripts/regression.sh
+web/tests
+*.log
+*.md
+!README.md

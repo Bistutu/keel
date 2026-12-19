@@ -18,6 +18,14 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
+          cache: false
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-release-${{ hashFiles('**/*.go', 'go.mod') }}
+          restore-keys: go-build-release-
 
       - uses: actions/setup-node@v4
         with:
@@ -26,17 +34,39 @@ jobs:
       - name: Run regression tests before release
         run: ./scripts/regression.sh
 
-      - name: Build multi-platform binaries
+      - name: Build multi-platform binaries and tarballs
         run: |
-          mkdir -p release-dist
-          for target in "linux/amd64" "linux/arm64" "darwin/amd64" "darwin/arm64"; do
-            GOOS="${target%/*}"
-            GOARCH="${target#*/}"
-            OUT="release-dist/keel-${GOOS}-${GOARCH}"
-            echo "Building ${OUT}..."
-            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags="-s -w" -o "$OUT" ./cmd/keel
+          VER="${GITHUB_REF_NAME#v}"
+          if ! echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+          COMMIT="${GITHUB_SHA::7}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X main.version=${VER} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}"
+
+          mkdir -p release-dist stage
+          for target in "linux/amd64/" "linux/arm64/" "linux/arm/7" "darwin/amd64/" "darwin/arm64/"; do
+            GOOS="$(echo "$target" | cut -d/ -f1)"
+            GOARCH="$(echo "$target" | cut -d/ -f2)"
+            GOARM="$(echo "$target" | cut -d/ -f3)"
+            SUFFIX="${GOOS}-${GOARCH}"
+            if [ "$GOARCH" = "arm" ] && [ -n "$GOARM" ]; then
+              SUFFIX="${GOOS}-armv${GOARM}"
+            fi
+            BIN="release-dist/keel-${SUFFIX}"
+            echo "Building ${BIN} (v${VER}, ${COMMIT})..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" GOARM="$GOARM" \
+              go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o "$BIN" ./cmd/keel
+
+            PKG_DIR="stage/keel_${VER}_${SUFFIX}"
+            mkdir -p "$PKG_DIR"
+            cp "$BIN" "$PKG_DIR/keel"
+            cp LICENSE README.md "$PKG_DIR/"
+            tar -C stage -czf "release-dist/keel_${VER}_${SUFFIX}.tar.gz" "keel_${VER}_${SUFFIX}"
           done
-          (cd release-dist && sha256sum keel-* > SHA256SUMS.txt)
+          rm -rf stage
+          (cd release-dist && sha256sum keel-* keel_* > SHA256SUMS.txt)
           ls -lh release-dist/
 
       - name: Publish GitHub Release
