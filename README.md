@@ -18,7 +18,7 @@ A zero-lock-in, zero-dependency open-source server control plane for humans and 
 
 </div>
 
-Keel **v1.0.1** is a lightweight, non-intrusive server control panel shipped as a **single static Go binary** (`CGO_ENABLED=0`, **zero third-party Go dependencies**, **zero runtime npm dependencies**). Its strict-CSP embedded UI weighs **`100.8 KiB` gzipped total** (`45.7 KiB` boot shell + 15 lazy-loaded ES2022 views). Every site, Compose stack, systemd unit, firewall rule, and scheduled task lives as plain human-readable files on disk — **uninstall Keel anytime and your services keep running**.
+Keel **v1.1.0** is a lightweight, non-intrusive server control panel shipped as a **single static Go binary** (`CGO_ENABLED=0`, **zero third-party Go dependencies**, **zero runtime npm dependencies**). Its strict-CSP embedded UI weighs **`125.1 KiB` gzipped total** (`52.4 KiB` boot shell + **17** lazy-loaded ES2022 views, 100% EN/ZH parity with `navigator.language` auto-detect). Every site, Compose stack, systemd unit, firewall rule, and scheduled task lives as plain human-readable files on disk — **uninstall Keel anytime and your services keep running**.
 
 <div align="center">
 <table>
@@ -35,27 +35,28 @@ Keel **v1.0.1** is a lightweight, non-intrusive server control panel shipped as 
 
 ## Why Keel?
 
-| Dimension | Legacy Panels / Heavy PaaS | **Keel v1.0.1** |
+| Dimension | Legacy Panels / Heavy PaaS | **Keel v1.1.0** |
 | :--- | :--- | :--- |
 | **Source of truth** | Opaque SQLite / Postgres DB; hard to migrate | **Config-as-Source**: plain files + optional local Git sync |
 | **Manual SSH edits** | Silently overwritten on next save | **SHA-256 drift detection** with one-click Adopt or Rollback |
 | **Change safety** | Direct overwrite in place | **Stage → Validate → Diff v2 → Snapshot → Atomic Rename** |
 | **Firewall lock-out** | Easy to cut off SSH permanently | **Real `nft`/`ufw`/`iptables` drivers + Protected ports + `DOCKER-USER` guard + 60s Deadman rollback** |
 | **AI / MCP workflow** | Request-level `confirm: true` or external hosting | **18 grouped tools + 6 Resources + 4 URI templates + 6 Prompts + LIFO batch rollback** |
-| **Footprint** | PG / Redis / Flask / heavy SPA bundle | **Single static Go binary, `0` Go/npm deps, `100.8 KiB` gz UI (`45.7 KiB` boot shell)** |
+| **Footprint** | PG / Redis / Flask / heavy SPA bundle | **Single static Go binary, `0` Go/npm deps, `125.1 KiB` gz UI (`52.4 KiB` boot shell)** |
 | **License** | Often GPL, AGPL, proprietary split, or non-OSI | **Pure Apache-2.0** |
 
-## What's in v1.0.1
+## What's in v1.1.0
 
-- **Minimalist 4-Group UI (15 Lazy Views)**: Reorganized into calm **Monitor / Deploy / System / Control** groups with Light & Dark Zinc + Teal themes, 100% EN / 中文 parity, persistent shell, `⌘K` live search palette, `g *` keyboard chords, and responsive `<=768px` card tables.
-- **Sites, Dual Proxy & SSL/TLS Certs**: Real `caddy` / `nginx` drivers (`validate` + `reload` with auto-rollback on error and honest `dryrun` fallback when binaries are absent), CRLF/delimiter injection protection, `ForceHTTPS` + custom TLS rendering, `netguard`-guarded upstream probes, live `crypto/tls` cert expiry inspection, PEM import, and ECDSA self-signed generation.
-- **Containers, Compose & 16-App Offline Store**: Single batched `docker ps -a` status, split `compose.yaml` + masked `.env` editor, full Docker Explorer (`containers`, `images`, `volumes`, `networks`, `df`, `prune`), pure-Go `docker run` → Compose converter, and an **offline embedded 16-app catalog** (`nginx`, `caddy`, `postgresql`, `redis`, `mariadb`, `mysql`, `uptime-kuma`, `gitea`, `minio`, `vaultwarden`, `prometheus`, `grafana`, `n8n`, `memos`, `wordpress`, `portainer`).
-- **Native systemd Services**: Declarative unit specs + rendered units with real `install`/`reload`/`enable`/`disable`/`start`/`stop`/`restart` driver and honest dry-run fallback when `systemctl` or privileges are unavailable.
-- **Real Firewall Drivers & Deadman Rollback**: Pluggable `nftables` / `ufw` / `iptables` / `dryrun` drivers with hooked `keel_docker_guard`, IPv6 `ip6 saddr`, optimistic locking (`409 rule_stale`), protected ports enforcement, and persisted OS-level 60s Deadman auto-rollback.
-- **Tiered Telemetry, Processes & Alerts**: Interactive SVG area charts (`1m` / `10m` / `1h` / `6h` / `24h`) with synced hover crosshair, top process list & signal control, read-only OS package update check (`apt`/`dnf`/`apk`), and rule-based alerting (**Webhook, Slack, Discord, Telegram**) with sustain/cooldown, quiet hours, auto-resolve, HMAC signing, and IP-pinned SSRF protection.
-- **Jailed File Manager & Dual-Mode Terminal**: Full File Manager (`roots`, `stat`, `content`, `preview`, `mkdir`, `rename`, `chmod`, `upload` up to 32 MiB, `download`, `search`) strictly symlink-jailed with `409 revision_conflict` detection; delta SSE log streaming; diagnostic allow-list console plus gated WebSocket interactive shell (`mode: "pipe"`, `pty_available: false` — non-CGO portable pipe transport, requires `--allow-shell` and interactive admin session).
-- **AI-Native MCP Control Plane**: Dual transport (`keel mcp` stdio + `POST /mcp` HTTP) with protocol negotiation (`2024-11-05` / `2025-03-26` / `2025-06-18`), **18 scoped tools** (`15 read_only` / `16 read_sensitive` / `16 propose_only` / `18 operator`), **6 static Resources**, **4 URI templates**, **6 Prompts**, audited `keel_get_secret_env`, atomic multi-step `steps[]` Change Plans with LIFO compensating rollback, 24h TTL, and `confirm_high_risk` guard.
-- **Streaming Encrypted Backups, Cron & Hardened Auth**: Chunked streaming AES-256-GCM **`KEELENC2`** archives (backward-read `KEELENC1`), two-pass tar-slip-safe restore, drift-free cron state + per-run JSONL output logs, `secrets/` vault isolated from Git/revisions, `KEEL_SETUP_TOKEN` for non-loopback setup, `sessionOnly` sensitive routes, pure-JS offline TOTP QR, multi-user RBAC, and CSV formula-safe audit export.
+- **Minimalist 4-Group UI (17 Lazy Views)**: Reorganized into calm **Monitor / Deploy / System / Control** groups (adding **Databases** `#/databases` and **SSH & Security** `#/security`) with Light & Dark Zinc + Teal themes, 100% EN / 中文 parity (`navigator.language` auto-detect), persistent shell, `⌘K` live search palette, `g *` keyboard chords (`g k` Security), and responsive `<=768px` card tables.
+- **Sites, Reverse Proxy Parity & Access Stats**: Real `caddy` / `nginx` drivers (`validate` + `reload` with auto-rollback on error and honest `dryrun` fallback), multi-upstream LB, redirects, IP allow/deny, `basic_auth`, gzip compression, rate-limiting, custom snippets, and mixed Nginx combined + Caddy JSON access analytics (`internal/proxy/accesslog.go`).
+- **ACME / Let's Encrypt v2 & SSL/TLS Certs**: Pure-stdlib RFC 8555 ES256 JWS client (`internal/acme`) with native `/.well-known/acme-challenge/{token}` HTTP-01, manual DNS-01 + Cloudflare vault token, renewal logs, live `crypto/tls` expiry inspection, PEM import, and ECDSA self-signed generation.
+- **Database Manager (`#/databases`, `internal/dbmgr`)**: MySQL / MariaDB / PostgreSQL / Redis / SQLite with vaulted passwords, read-only SQL/Redis workbench by default, DB-scoped user creation, `0600` gzip + SHA-256 dumps, and honest CLI fallback when client binaries are absent.
+- **Docker Explorer, Compose & 24-App Offline Store**: Full-width Stack rows with segmented `Up`/`Restart`/`Down`, `+ Create Network` / `+ Create Volume`, images/volumes/networks/`df`/`prune`, pure-Go `docker run` → Compose converter, and **24 bilingual offline embedded templates** (added `mongodb`, `rabbitmq`, `traefik`, `nextcloud`, `alist`, `phpmyadmin`, `adminer`, `syncthing` alongside `nginx`, `caddy`, `postgresql`, `redis`, `mariadb`, `mysql`, `uptime-kuma`, `gitea`, `minio`, `vaultwarden`, `prometheus`, `grafana`, `n8n`, `memos`, `wordpress`, `portainer`).
+- **SSH Hardening, Fail2ban & Toolbox (`#/security`, `internal/syssec`)**: `sshd_config` diff/backup/`sshd -t`, `authorized_keys` CRUD, Fail2ban status & unban, active host sessions, `/etc/hosts` diff editor, plus Hostname/DNS/Timezone/Swap/Kernel inspection.
+- **File Manager Parity**: Multi-select batch copy/move/compress (`.tar.gz`/`.zip`), `.keel-trash` soft-delete/restore/empty, tar-slip/zip-slip safe extract, SSRF-guarded remote URL fetch, symlink jail, `409 revision_conflict` writes, and 32 MiB bounded uploads.
+- **Pure-Go Linux PTY & Quick Command Snippets**: Zero-CGO native Linux PTY (`pty_linux.go`) with graceful `pipe` fallback on non-Linux hosts (`pty_available` reported honestly via `/api/v1/meta/capabilities`), Quick Command Snippets bar, allow-list diagnostic console, and delta SSE log streaming.
+- **Real Firewall, Alerts & Tiered Telemetry**: Pluggable `nftables` / `ufw` / `iptables` / `dryrun` drivers with hooked `keel_docker_guard`, IPv6 `ip6 saddr`, 60s Deadman auto-rollback, interactive SVG charts (`1m`–`24h`), processes & OS updates (`apt`/`dnf`/`apk`), and **Webhook / Slack / Discord / Telegram** alerts with IP-pinned SSRF protection.
+- **AI-Native MCP & Streaming Backups**: Dual transport (`keel mcp` + `POST /mcp`, protocol negotiation `2024-11-05`/`2025-03-26`/`2025-06-18`), **18 scoped tools** (`15`/`16`/`16`/`18`), **6 Resources**, **4 URI templates**, **6 Prompts**, multi-step `steps[]` LIFO rollback, streaming `KEELENC2` AES-256-GCM backups (reads `KEELENC1`), drift-free cron history, `secrets/` vault, `KEEL_SETUP_TOKEN`, `sessionOnly` routes, pure-JS TOTP QR, and multi-user RBAC.
 
 ## Quick Start
 
@@ -149,7 +150,7 @@ keel version        [--verbose|--json]
 ./scripts/regression.sh
 ```
 
-- **Go packages**: zero external dependencies (`go list -m all` outputs strictly `github.com/Bistutu/keel`)
+- **Go packages**: `21` Go packages tested with `-race`, zero external dependencies (`go list -m all` outputs strictly `github.com/Bistutu/keel`)
 - **Web unit tests**: `node --test --test-concurrency=1 web/tests/ui-helpers.test.mjs web/tests/v101-core.test.mjs`
 - **Benchmarks**: `make bench`
 

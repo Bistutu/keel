@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Keel — Transparent, Reversible, Agent-Ready Server Control Plane</title>
-  <meta name="description" content="A zero-dependency, Apache-2.0 server control plane shipped as a single static Go binary. 100.8 KiB gz UI, Config-as-Source, real OS drivers with Deadman rollback, and 18-tool human-approved MCP." />
+  <meta name="description" content="A zero-dependency, Apache-2.0 server control plane shipped as a single static Go binary. 125.1 KiB gz UI (17 views), 24 offline apps, DB manager, ACME v2, SSH/Fail2ban, and 18-tool MCP." />
   <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
   <link rel="stylesheet" href="./style.css" />
 </head>
@@ -28,10 +28,10 @@
 
   <main id="top">
     <section class="hero container">
-      <div class="pill">v1.0.1 · Apache-2.0 · 0 External Dependencies · 100.8 KiB gz UI</div>
+      <div class="pill">v1.1.0 · Apache-2.0 · 0 External Dependencies · 125.1 KiB gz UI</div>
       <h1 data-i18n="heroTitle">Transparent. Reversible. Agent-ready.</h1>
       <p class="lead" data-i18n="heroSub">
-        A single static Go server control plane with 15 lazy-loaded views (45.7 KiB gz boot shell) where every site, Compose stack, systemd unit, and firewall rule stays as plain files on disk. Uninstall Keel anytime — your services keep running.
+        A single static Go server control plane with 17 lazy-loaded views (52.4 KiB gz boot shell) where every site, Compose stack, database, systemd unit, and firewall rule stays transparent and reversible on disk.
       </p>
       <div class="cta-row">
         <a class="btn primary" href="#quickstart" data-i18n="ctaStart">Quick Start</a>
@@ -54,28 +54,28 @@
       <h2 data-i18n="featHeading">Built to eliminate the pain of legacy panels</h2>
       <div class="cards">
         <article class="card">
-          <h3>Config-as-Source &amp; Real Drivers</h3>
-          <p data-i18n="f1">Renders clean Caddyfile, Nginx, compose.yaml, systemd, and nftables with real validate/reload drivers (honest dryrun fallback when absent) and optional Git sync.</p>
+          <h3>Sites, ACME v2 &amp; Access Stats</h3>
+          <p data-i18n="f1">Real Caddy/Nginx drivers, multi-upstream LB, IP rules, basic_auth, gzip, rate-limit, pure-stdlib Let's Encrypt v2 (HTTP-01 &amp; DNS-01/Cloudflare), and Nginx/Caddy analytics.</p>
         </article>
         <article class="card">
-          <h3>Diff v2 &amp; Deadman Firewall</h3>
-          <p data-i18n="f2">Dry-run checks, Unified &amp; Side-by-Side Diff, equivalent native commands, nft/ufw/iptables drivers, DOCKER-USER guard, and 60s OS-level Deadman auto-rollback.</p>
+          <h3>Databases &amp; 24-App Store</h3>
+          <p data-i18n="f2">MySQL/MariaDB/Postgres/Redis/SQLite manager with vaulted passwords, read-only default workbench, gzip SHA-256 dumps, docker run converter &amp; 24 bilingual templates.</p>
         </article>
         <article class="card">
           <h3>AI Proposals (18-Tool MCP)</h3>
           <p data-i18n="f3">18 grouped tools, 6 Resources, 4 URI templates &amp; 6 Prompts over stdio and HTTP. Multi-step plans support 24h TTL, confirm_high_risk, and LIFO rollback.</p>
         </article>
         <article class="card">
-          <h3>Docker Explorer &amp; App Store</h3>
-          <p data-i18n="f4">Containers, images, volumes, networks, pure-Go docker run → Compose converter, and 16 offline embedded self-hosted templates with masked .env secrets.</p>
+          <h3>SSH, Fail2ban &amp; Firewall</h3>
+          <p data-i18n="f4">sshd_config diff/backup/sshd -t, authorized_keys CRUD, Fail2ban unban, /etc/hosts editor, toolbox, nft/ufw/iptables drivers &amp; 60s Deadman rollback.</p>
         </article>
         <article class="card">
           <h3>Monitoring, Certs &amp; Alerts</h3>
-          <p data-i18n="f5">Synced 1m–24h SVG charts, processes &amp; OS updates, SSL/TLS expiry inspection, PEM/self-signed certs, and Webhook/Slack/Discord/Telegram alerts with SSRF guard.</p>
+          <p data-i18n="f5">Synced 1m–24h SVG charts, processes &amp; OS updates, SSL/TLS expiry inspection, Docker network/volume create, and Webhook/Slack/Discord/Telegram alerts.</p>
         </article>
         <article class="card">
-          <h3>Files, Terminal &amp; KEELENC2</h3>
-          <p data-i18n="f6">Symlink-jailed File Manager, delta SSE logs, allow-list console + gated pipe-mode WS shell (pty_available: false), streaming AES-256-GCM backups &amp; cron run history.</p>
+          <h3>Files, Linux PTY &amp; KEELENC2</h3>
+          <p data-i18n="f6">Batch file ops, .keel-trash, safe tar/zip extract, SSRF-guarded fetch, zero-CGO Linux PTY (pipe fallback), Quick Snippets &amp; streaming AES-256-GCM backups.</p>
         </article>
       </div>
     </section>
@@ -88,11 +88,11 @@
             <tr>
               <th>Dimension</th>
               <th>Legacy / Heavy Panels</th>
-              <th class="hi">Keel v1.0.1</th>
+              <th class="hi">Keel v1.1.0</th>
             </tr>
           </thead>
           <tbody>
-            <tr><td>Runtime footprint</td><td>Postgres + Redis / Flask / heavy SPA bundle</td><td class="hi">Single static Go binary, 0 deps, 100.8 KiB gz UI</td></tr>
+            <tr><td>Runtime footprint</td><td>Postgres + Redis / Flask / heavy SPA bundle</td><td class="hi">Single static Go binary, 0 deps, 125.1 KiB gz UI</td></tr>
             <tr><td>Source of truth</td><td>Opaque DB; panel lock-in</td><td class="hi">Plain files + secrets vault + optional Git</td></tr>
             <tr><td>SSH manual edits</td><td>Silently overwritten</td><td class="hi">SHA-256 drift detection + one-click adopt</td></tr>
             <tr><td>Firewall safety</td><td>Easy to lock out SSH</td><td class="hi">Real nft/ufw/iptables + protected ports + 60s Deadman</td></tr>
@@ -139,7 +139,7 @@ make build
   </main>
 
   <footer class="footer container">
-    <span>Keel v1.0.1 · Apache License 2.0</span>
+    <span>Keel v1.1.0 · Apache License 2.0</span>
     <div class="links">
       <a href="https://github.com/Bistutu/keel/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noreferrer">Architecture</a>
       <a href="https://github.com/Bistutu/keel/blob/main/docs/API.md" target="_blank" rel="noreferrer">API</a>

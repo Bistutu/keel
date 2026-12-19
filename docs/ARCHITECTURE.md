@@ -1,6 +1,6 @@
-# Keel Architecture (v1.0.1)
+# Keel Architecture (v1.1.0)
 
-Keel follows five core invariants: **Config-as-Source**, **Diff Before Apply**, **Always Reversible**, **Agent Proposes / Human Approves**, and **Zero Lock-in**. Everything compiles into a single static Go binary (`CGO_ENABLED=0`, **zero third-party Go dependencies**) with an embedded **`100.8 KiB` gzipped** zero-runtime-dep ES2022 Web UI (`45.7 KiB` boot shell + 15 lazy-loaded view modules).
+Keel follows five core invariants: **Config-as-Source**, **Diff Before Apply**, **Always Reversible**, **Agent Proposes / Human Approves**, and **Zero Lock-in**. Everything compiles into a single static Go binary (`CGO_ENABLED=0`, **zero third-party Go dependencies**) with an embedded **`125.1 KiB` gzipped** zero-runtime-dep ES2022 Web UI (`52.4 KiB` boot shell + **17** lazy-loaded view modules).
 
 ```mermaid
 flowchart LR
@@ -66,12 +66,15 @@ Keel auto-generates a `.gitignore` excluding `auth/`, `secrets/`, `revisions/`, 
 | `internal/proxy` | Caddy/Nginx rendering, conflict check, real drivers, `netguard` upstream probe |
 | `internal/runtime` | Compose stacks, Docker Explorer, `docker run` converter, `systemd`, logs, OS updates, allow-list console |
 | `internal/firewall` | `nftables`/`ufw`/`iptables`/`dryrun` drivers, `keel_docker_guard`, Deadman timer |
-| `internal/catalog` | 16 offline embedded self-hosted Compose templates |
+| `internal/catalog` | 24 bilingual offline embedded self-hosted Compose templates |
+| `internal/dbmgr` | MySQL/MariaDB/PostgreSQL/Redis/SQLite management, vaulted creds, read-only default workbench & gzip SHA-256 dumps |
+| `internal/acme` | Pure-stdlib RFC 8555 ES256 JWS Let's Encrypt v2 client (HTTP-01 + DNS-01/Cloudflare + renewal logs) |
+| `internal/syssec` | `sshd_config` diff/validate, `authorized_keys`, Fail2ban, host sessions, `/etc/hosts` & toolbox |
 | `internal/tlsinfo` | Live TLS inspection, PEM validator, ECDSA P-256 self-signed generator, local cert discovery |
 | `internal/alerts` | 8-type rule engine, cooldown, quiet hours, HMAC webhook & Slack/Discord/Telegram notifiers |
 | `internal/backup` | Streaming `KEELENC2` (compat `KEELENC1`) backups, two-pass restore, drift-free cron scheduler |
 | `internal/plans` | Change Plan lifecycle, `steps[]` batching, LIFO compensating rollback, secret vaulting |
 | `internal/topology` | `Domain → Proxy → Upstream → Stack/Container/Service` graph with TLS & probe status |
 | `internal/mcp` | JSON-RPC 2.0 server (`stdio` + HTTP), 18 tools, 6 resources, 4 URI templates, 6 prompts |
-| `internal/server` | `net/http` API, middleware, RFC 6455 WS, pipe-mode shell, jailed File Manager, embedded SPA |
+| `internal/server` | `net/http` API, middleware, RFC 6455 WS, zero-CGO Linux PTY (`pty_linux.go` + `pipe` fallback), jailed File Manager, embedded SPA |
 | `cmd/keel` | Single binary CLI (`serve`, `mcp`, `doctor`, `plan`, `reset-password`, `healthcheck`, `upgrade`, ...) |

@@ -2,6 +2,20 @@
 
 All notable changes to Keel are documented in this file.
 
+## [1.1.0] - 2026-12-19
+
+Major feature-parity release delivering BT/1Panel-class everyday ops alongside Keel's Config-as-Source & AI-approval safety model — still **zero third-party Go deps**, **zero runtime npm deps**, `CGO_ENABLED=0`, and pure **Apache-2.0** (`21` Go packages tested with `-race`).
+
+### Added
+- **24 Bilingual App Store Templates (`internal/catalog`)**: Added `mongodb`, `rabbitmq`, `traefik`, `nextcloud`, `alist`, `phpmyadmin`, `adminer`, and `syncthing` plus `navigator.language` auto-detection.
+- **Database Manager (`#/databases`, `internal/dbmgr`)**: MySQL / MariaDB / PostgreSQL / Redis / SQLite connections with vaulted passwords, read-only SQL/Redis workbench by default, DB-scoped user creation, `0600` gzip + SHA-256 dumps, and honest CLI fallback.
+- **ACME / Let's Encrypt v2 (`internal/acme`)**: Pure-stdlib RFC 8555 ES256 JWS client, native `/.well-known/acme-challenge/{token}` HTTP-01 handler, manual DNS-01 + Cloudflare vault token, renewal scheduling, and logs.
+- **SSH Hardening, Fail2ban & Toolbox (`#/security`, `internal/syssec`)**: `sshd_config` diff/backup/`sshd -t`, `authorized_keys` CRUD, Fail2ban status/unban, active sessions, `/etc/hosts` diff editor, and Hostname/DNS/Timezone/Swap/Kernel inspection.
+- **Site Parity & Access Stats (`internal/proxy/accesslog.go`)**: Multi-upstream load balancing, redirects, IP allow/deny, `basic_auth`, gzip compression, rate-limiting, custom snippets, and mixed Nginx combined + Caddy JSON analytics.
+- **File Manager Parity**: Multi-select batch copy/move/compress (`.tar.gz`/`.zip`), `.keel-trash` soft-delete/restore/empty, tar-slip/zip-slip safe extract, and SSRF-guarded remote URL fetch.
+- **Pure-Go Zero-CGO Linux PTY (`internal/server/pty_linux.go`)**: Native Linux PTY with graceful `pipe` fallback on non-Linux hosts + Quick Command Snippets bar in Terminal.
+- **UI & Docker Explorer Polish (`52.4 KiB` gz boot / `125.1 KiB` gz total)**: **17** modular lazy-loaded views (added `databases.js` & `security.js`, `g k` chord), full-width Stack rows with segmented `Up`/`Restart`/`Down`, and `+ Create Network` / `+ Create Volume` modals.
+
 ## [1.0.1] - 2026-12-19
 
 Full architecture, security, runtime, MCP, packaging, and UI overhaul keeping **zero third-party Go dependencies**, **zero runtime npm dependencies**, `CGO_ENABLED=0`, and pure **Apache-2.0**.
