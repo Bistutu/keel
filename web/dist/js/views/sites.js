@@ -1,0 +1,350 @@
+// View 5: Sites & SSL/TLS Certificates — Dual-engine proxy CRUD with Diff + TLS cert management.
+
+import { keelAPI } from '../api.js';
+import {
+  esc,
+  asArray,
+  openDrawer,
+  confirmDialog,
+  toast,
+  withBusy,
+  formatTime,
+  badgeForRisk,
+  badgeForStatus,
+} from '../core/dom.js';
+import { renderDiff, renderCommands, bindDiffControls } from '../core/diff.js';
+import { icon } from '../icons.js';
+import { cardHead, tabsBar, emptyState, splitHeadersText } from '../core/widgets.js';
+
+export async function mount(el, ctx) {
+  const t = ctx.t;
+  let tab = ctx.route.params?.tab === 'certs' ? 'certs' : 'sites';
+
+  const render = async () => {
+    el.innerHTML = `<div class="card">
+      ${tabsBar(
+        [
+          { id: 'sites', label: t('sitesTabSites'), icon: 'sites' },
+          { id: 'certs', label: t('sitesTabCerts'), icon: 'lock' },
+        ],
+        tab,
+        'sites-tabs'
+      )}
+      <div id="sites-tab-body"></div>
+    </div>`;
+    el.querySelectorAll('#sites-tabs .tab-btn').forEach((b) =>
+      b.addEventListener('click', () => {
+        tab = b.dataset.tab;
+        render();
+      })
+    );
+    const body = el.querySelector('#sites-tab-body');
+    if (tab === 'certs') await renderCerts(body, ctx, render);
+    else await renderSitesList(body, ctx, render);
+  };
+
+  await render();
+}
+
+async function renderSitesList(body, ctx, reload) {
+  const t = ctx.t;
+  const [sitesResp, certsResp] = await Promise.all([
+    keelAPI.sites(ctx.scope.signal),
+    keelAPI.certs(ctx.scope.signal).catch(() => []),
+  ]);
+  const sites = asArray(sitesResp);
+  const certs = asArray(certsResp);
+
+  body.innerHTML = `
+    ${cardHead({
+      title: t('sitesTitle'),
+      subtitle: t('sitesSub'),
+      actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="btn-new-site">${icon('plus', 13)}<span>${esc(t('quickNewSite'))}</span></button>`,
+    })}
+    <div class="table-wrap is-cards">
+      <table class="responsive-table">
+        <thead><tr><th>${esc(t('colName'))}</th><th>${esc(t('colDomains'))}</th><th>${esc(t('colUpstream'))}</th><th>${esc(t('colEngine'))}</th><th>${esc(t('colTLS'))}</th><th>${esc(t('colStatus'))}</th><th>${esc(t('colActions'))}</th></tr></thead>
+        <tbody>
+          ${
+            sites.length === 0
+              ? `<tr><td colspan="7" class="empty-cell">${emptyState({ iconName: 'sites', title: t('sitesEmpty'), ctaLabel: t('quickNewSite'), ctaAttr: 'id="empty-new-site"' })}</td></tr>`
+              : sites
+                  .map(
+                    (s) => `<tr>
+                      <td class="col-primary mono bold">${esc(s.name)}</td>
+                      <td class="mono text-xs" data-label="Domains">${asArray(s.domains).map(esc).join(', ') || '-'}</td>
+                      <td class="mono text-xs truncate max-w-220" data-label="Target">${esc(s.upstream || s.static_root || '-')}</td>
+                      <td data-label="Engine"><span class="badge info">${esc(s.proxy_engine || 'caddy')}</span></td>
+                      <td data-label="TLS"><span class="badge ${s.tls_mode === 'off' || (!s.tls_mode && !s.auto_https) ? '' : 'ok'}">${esc(s.tls_mode || (s.auto_https ? 'auto' : 'off'))}</span></td>
+                      <td data-label="Status">${badgeForStatus(s.enabled ? 'enabled' : 'disabled')} ${s.last_probe ? `<span class="badge ${s.last_probe.ok ? 'ok' : 'danger'} num">${esc(s.last_probe.status || 'ERR')} · ${esc(s.last_probe.latency_ms)}ms</span>` : ''}</td>
+                      <td class="col-actions"><div class="table-actions">
+                        ${s.upstream ? `<button type="button" class="btn btn-sm" data-probe="${esc(s.name)}">${esc(t('probe'))}</button>` : ''}
+                        <button type="button" class="btn btn-sm" data-edit="${esc(s.name)}">${esc(t('edit'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-del="${esc(s.name)}">${esc(t('delete'))}</button>
+                      </div></td>
+                    </tr>`
+                  )
+                  .join('')
+          }
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  const openEditor = (existing) => {
+    const s = existing || {
+      name: '',
+      domains: [],
+      upstream: 'http://127.0.0.1:3000',
+      static_root: '',
+      tls_mode: 'auto',
+      tls_cert_id: '',
+      health_path: '',
+      auto_https: true,
+      force_https: true,
+      websocket: true,
+      proxy_engine: 'caddy',
+      max_body_mb: 0,
+      enabled: true,
+      headers: {},
+    };
+    const headersText = Object.entries(s.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
+    const tlsMode = s.tls_mode || (s.auto_https ? 'auto' : 'off');
+    openDrawer({
+      title: existing ? `${t('edit')}: ${s.name}` : t('quickNewSite'),
+      size: 'lg',
+      bodyHTML: `
+        <div class="form-row">
+          <div class="field"><label for="f-name">ID (a-z0-9_-)</label><input class="input mono" id="f-name" value="${esc(s.name)}" ${existing ? 'readonly' : ''} placeholder="blog" /></div>
+          <div class="field"><label for="f-engine">Proxy Engine</label><select class="select" id="f-engine"><option value="caddy"${s.proxy_engine !== 'nginx' ? ' selected' : ''}>Caddy</option><option value="nginx"${s.proxy_engine === 'nginx' ? ' selected' : ''}>Nginx</option></select></div>
+        </div>
+        <div class="field"><label for="f-domains">Domains (,)</label><input class="input mono" id="f-domains" value="${esc(asArray(s.domains).join(', '))}" placeholder="blog.example.com" /></div>
+        <div class="form-row">
+          <div class="field"><label for="f-upstream">Upstream</label><input class="input mono" id="f-upstream" value="${esc(s.upstream || '')}" placeholder="http://127.0.0.1:3000" /></div>
+          <div class="field"><label for="f-static">Static Root</label><input class="input mono" id="f-static" value="${esc(s.static_root || '')}" placeholder="/srv/www/blog" /></div>
+        </div>
+        <div class="form-row-3">
+          <div class="field"><label for="f-tlsmode">TLS Mode</label><select class="select" id="f-tlsmode"><option value="auto"${tlsMode === 'auto' ? ' selected' : ''}>auto</option><option value="custom"${tlsMode === 'custom' ? ' selected' : ''}>custom</option><option value="off"${tlsMode === 'off' ? ' selected' : ''}>off</option></select></div>
+          <div class="field"><label for="f-cert">Cert ID</label><select class="select" id="f-cert"><option value="">-</option>${certs.map((c) => `<option value="${esc(c.id || c.name)}"${(s.tls_cert_id || '') === (c.id || c.name) ? ' selected' : ''}>${esc(c.name || c.subject || c.id)}</option>`).join('')}</select></div>
+          <div class="field"><label for="f-health">Health Path</label><input class="input mono" id="f-health" value="${esc(s.health_path || '')}" placeholder="/healthz" /></div>
+        </div>
+        <div class="form-row">
+          <div class="field"><label for="f-maxbody">Max Body (MB)</label><input class="input num" type="number" min="0" id="f-maxbody" value="${esc(s.max_body_mb || 0)}" /></div>
+          <div class="field"><label for="f-notes">Notes</label><input class="input" id="f-notes" value="${esc(s.notes || '')}" /></div>
+        </div>
+        <div class="field"><label for="f-headers">Headers (Key: Value)</label><textarea class="textarea ta-sm" id="f-headers">${esc(headersText)}</textarea></div>
+        <div class="row mb-md">
+          <label class="checkbox"><input type="checkbox" id="f-forcehttps"${s.force_https ? ' checked' : ''} /> Force HTTPS</label>
+          <label class="checkbox"><input type="checkbox" id="f-ws"${s.websocket ? ' checked' : ''} /> WebSocket</label>
+          <label class="checkbox"><input type="checkbox" id="f-enabled"${s.enabled ? ' checked' : ''} /> ${esc(t('enabled'))}</label>
+        </div>
+        <div id="site-preview-area"></div>
+      `,
+      footerHTML: `
+        <button type="button" class="btn" id="btn-site-preview">${esc(t('previewDiff'))}</button>
+        <button type="button" class="btn btn-primary" id="btn-site-save">${esc(t('apply'))}</button>
+      `,
+      onMount: (root, close) => {
+        const readForm = () => {
+          const mode = root.querySelector('#f-tlsmode').value;
+          const payload = {
+            name: root.querySelector('#f-name').value.trim(),
+            proxy_engine: root.querySelector('#f-engine').value,
+            domains: root.querySelector('#f-domains').value.split(',').map((x) => x.trim()).filter(Boolean),
+            upstream: root.querySelector('#f-upstream').value.trim(),
+            static_root: root.querySelector('#f-static').value.trim(),
+            tls_mode: mode,
+            tls_cert_id: root.querySelector('#f-cert').value,
+            health_path: root.querySelector('#f-health').value.trim(),
+            max_body_mb: Number(root.querySelector('#f-maxbody').value) || 0,
+            notes: root.querySelector('#f-notes').value.trim(),
+            auto_https: mode !== 'off',
+            force_https: root.querySelector('#f-forcehttps').checked,
+            websocket: root.querySelector('#f-ws').checked,
+            enabled: root.querySelector('#f-enabled').checked,
+          };
+          const headers = splitHeadersText(root.querySelector('#f-headers').value);
+          if (Object.keys(headers).length) payload.headers = headers;
+          return payload;
+        };
+
+        root.querySelector('#btn-site-preview')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            try {
+              const p = await keelAPI.previewSite(readForm(), existing ? 'update' : 'create');
+              const box = root.querySelector('#site-preview-area');
+              box.innerHTML = `<div class="stack-v mt-md">
+                <div class="row">${badgeForStatus(p.valid ? 'ok' : 'error')} ${badgeForRisk(p.risk)} ${asArray(p.messages).map((m) => `<span class="text-xs muted">${esc(m)}</span>`).join('')}</div>
+                ${renderDiff(p.diff, { path: p.target_path || '' })}
+                ${p.rendered_config ? `<pre class="code-block">${esc(p.rendered_config)}</pre>` : ''}
+                ${renderCommands(p.equivalent_commands, '', { dryRun: p.dry_run })}
+              </div>`;
+              bindDiffControls(box);
+            } catch (err) { toast(err.message, 'error'); }
+          })
+        );
+
+        root.querySelector('#btn-site-save')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            try {
+              const payload = readForm();
+              await keelAPI.saveSite(payload, Boolean(existing));
+              toast(payload.name, 'ok');
+              close();
+              reload();
+            } catch (err) { toast(err.message, 'error'); }
+          })
+        );
+      },
+    });
+  };
+
+  body.querySelector('#btn-new-site')?.addEventListener('click', () => openEditor(null));
+  body.querySelector('#empty-new-site')?.addEventListener('click', () => openEditor(null));
+  body.querySelectorAll('[data-edit]').forEach((b) =>
+    b.addEventListener('click', () => openEditor(sites.find((s) => s.name === b.dataset.edit)))
+  );
+  body.querySelectorAll('[data-probe]').forEach((b) =>
+    b.addEventListener('click', () =>
+      withBusy(b, async () => {
+        try {
+          const res = await keelAPI.probeSite(b.dataset.probe);
+          toast(`${res.site}: HTTP ${res.status} · ${res.latency_ms}ms`, res.ok ? 'ok' : 'error');
+          reload();
+        } catch (err) { toast(err.message, 'error'); }
+      })
+    )
+  );
+  body.querySelectorAll('[data-del]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      const name = b.dataset.del;
+      const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name }), message: t('confirmDeleteReversible'), danger: true });
+      if (!ok) return;
+      withBusy(b, async () => {
+        try {
+          await keelAPI.deleteSite(name);
+          toast(name, 'ok');
+          reload();
+        } catch (err) { toast(err.message, 'error'); }
+      });
+    })
+  );
+
+  if (ctx.route.id) {
+    const match = sites.find((s) => s.name === ctx.route.id);
+    if (match) openEditor(match);
+  }
+}
+
+async function renderCerts(body, ctx, reload) {
+  const t = ctx.t;
+  const certs = asArray(await keelAPI.certs(ctx.scope.signal).catch(() => []));
+
+  body.innerHTML = `
+    ${cardHead({
+      title: t('certsTitle'),
+      actionsHTML: `
+        <button type="button" class="btn btn-sm" id="cert-inspect">${icon('search', 13)}<span>TLS Inspect</span></button>
+        <button type="button" class="btn btn-sm" id="cert-import">${icon('upload', 13)}<span>${esc(t('certImport'))}</span></button>
+        <button type="button" class="btn btn-primary btn-sm" id="cert-self">${icon('plus', 13)}<span>${esc(t('certSelfSigned'))}</span></button>
+      `,
+    })}
+    <div class="table-wrap is-cards">
+      <table class="responsive-table">
+        <thead><tr><th>Subject / Name</th><th>Issuer</th><th>SANs</th><th>Expires</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          ${
+            certs.length === 0
+              ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'lock', title: t('certsEmpty') })}</td></tr>`
+              : certs
+                  .map(
+                    (c) => `<tr>
+                      <td class="col-primary mono fw-500">${esc(c.name || c.subject || c.id)}</td>
+                      <td class="text-xs muted" data-label="Issuer">${esc(c.issuer || '-')}</td>
+                      <td class="mono text-xs" data-label="SANs">${asArray(c.dns_names || c.sans).join(', ') || '-'}</td>
+                      <td class="num text-xs nowrap" data-label="Expires">${c.not_after ? formatTime(c.not_after, ctx.lang()) : '-'}${c.days_remaining !== undefined ? ` (${esc(c.days_remaining)}d)` : ''}</td>
+                      <td data-label="Status">${badgeForStatus(c.status || 'ok')} ${c.self_signed ? '<span class="badge">self-signed</span>' : ''}</td>
+                      <td class="col-actions">${c.id ? `<button type="button" class="btn btn-sm btn-danger" data-cert-del="${esc(c.id)}">${esc(t('delete'))}</button>` : ''}</td>
+                    </tr>`
+                  )
+                  .join('')
+          }
+        </tbody>
+      </table>
+    </div>
+  `;
+
+  body.querySelector('#cert-inspect')?.addEventListener('click', () => {
+    openDrawer({
+      title: 'TLS Inspect',
+      size: 'sm',
+      bodyHTML: `<div class="form-row"><div class="field"><label>Host</label><input class="input mono" id="ci-host" placeholder="example.com" /></div><div class="field"><label>Port</label><input class="input num" id="ci-port" type="number" value="443" /></div></div><div id="ci-out" class="mt-md"></div>`,
+      footerHTML: `<button type="button" class="btn btn-primary" id="ci-go">${esc(t('probe'))}</button>`,
+      onMount: (root) => {
+        root.querySelector('#ci-go')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            try {
+              const r = await keelAPI.inspectCert({ host: root.querySelector('#ci-host').value.trim(), port: Number(root.querySelector('#ci-port').value) || 443 });
+              root.querySelector('#ci-out').innerHTML = `<pre class="code-block">${esc(JSON.stringify(r, null, 2))}</pre>`;
+            } catch (err) { toast(err.message, 'error'); }
+          })
+        );
+      },
+    });
+  });
+
+  body.querySelector('#cert-import')?.addEventListener('click', () => {
+    openDrawer({
+      title: t('certImport'),
+      bodyHTML: `<div class="field"><label>Name</label><input class="input mono" id="cp-name" placeholder="prod-wildcard" /></div><div class="field"><label>Certificate PEM</label><textarea class="textarea ta-md" id="cp-cert"></textarea></div><div class="field"><label>Private Key PEM</label><textarea class="textarea ta-md" id="cp-key"></textarea></div>`,
+      footerHTML: `<button type="button" class="btn btn-primary" id="cp-go">${esc(t('save'))}</button>`,
+      onMount: (root, close) => {
+        root.querySelector('#cp-go')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            try {
+              await keelAPI.importCert({ name: root.querySelector('#cp-name').value.trim(), cert_pem: root.querySelector('#cp-cert').value, key_pem: root.querySelector('#cp-key').value });
+              toast(t('save'), 'ok');
+              close();
+              reload();
+            } catch (err) { toast(err.message, 'error'); }
+          })
+        );
+      },
+    });
+  });
+
+  body.querySelector('#cert-self')?.addEventListener('click', () => {
+    openDrawer({
+      title: t('certSelfSigned'),
+      size: 'sm',
+      bodyHTML: `<div class="field"><label>Name</label><input class="input mono" id="cs-name" value="local-dev" /></div><div class="field"><label>Hosts (,)</label><input class="input mono" id="cs-hosts" value="localhost, 127.0.0.1" /></div><div class="field"><label>Days</label><input class="input num" type="number" id="cs-days" value="365" /></div>`,
+      footerHTML: `<button type="button" class="btn btn-primary" id="cs-go">${esc(t('create'))}</button>`,
+      onMount: (root, close) => {
+        root.querySelector('#cs-go')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            try {
+              await keelAPI.selfSignedCert({ name: root.querySelector('#cs-name').value.trim(), hosts: root.querySelector('#cs-hosts').value.split(',').map((x) => x.trim()).filter(Boolean), days: Number(root.querySelector('#cs-days').value) || 365 });
+              toast(t('create'), 'ok');
+              close();
+              reload();
+            } catch (err) { toast(err.message, 'error'); }
+          })
+        );
+      },
+    });
+  });
+
+  body.querySelectorAll('[data-cert-del]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name: b.dataset.certDel }), message: t('confirmDeleteIrreversible'), danger: true });
+      if (!ok) return;
+      withBusy(b, async () => {
+        try {
+          await keelAPI.deleteCert(b.dataset.certDel);
+          toast(t('delete'), 'ok');
+          reload();
+        } catch (err) { toast(err.message, 'error'); }
+      });
+    })
+  );
+}

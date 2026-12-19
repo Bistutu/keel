@@ -1,0 +1,262 @@
+// Keel v1.0.1 Diff Viewer v2: unified + split side-by-side, context folding, large-diff cap.
+// Uses clipboard registry refs instead of embedding giant raw payloads into data-* attributes.
+
+import { esc, nextID, registerCopyPayload, bindCopyHandlers } from './dom.js';
+
+let diffLabels = {
+  unified: '统一',
+  split: '并排',
+  wrap: '换行',
+  copy: '复制',
+  empty: '无变更差异',
+  fold: '展开 {n} 行未变更上下文',
+  truncated: '已截断显示前 {shown} 行，展开剩余 {rest} 行',
+  commands: '等效原生命令',
+  dryRun: 'Dry-run',
+};
+
+export function setDiffLabels(next) {
+  diffLabels = { ...diffLabels, ...next };
+}
+
+function fmt(tpl, vars) {
+  return String(tpl || '').replace(/\{(\w+)\}/g, (_, k) => (vars[k] !== undefined ? String(vars[k]) : `{${k}}`));
+}
+
+export function parseUnifiedDiff(diffText) {
+  if (!diffText || typeof diffText !== 'string') return [];
+  let oldLine = 0;
+  let newLine = 0;
+  return diffText.split('\n').map((line) => {
+    let type = 'ctx';
+    let o = '';
+    let n = '';
+    if (line.startsWith('+++') || line.startsWith('---')) {
+      type = 'meta';
+    } else if (line.startsWith('@@')) {
+      type = 'hunk';
+      const m = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (m) {
+        oldLine = Number(m[1]);
+        newLine = Number(m[2]);
+      }
+    } else if (line.startsWith('+')) {
+      type = 'add';
+      n = String(newLine++);
+    } else if (line.startsWith('-')) {
+      type = 'del';
+      o = String(oldLine++);
+    } else if (line !== '') {
+      o = String(oldLine++);
+      n = String(newLine++);
+    }
+    return { type, text: line, oldLine: o, newLine: n };
+  });
+}
+
+export function diffStats(diffText) {
+  let added = 0;
+  let removed = 0;
+  for (const l of parseUnifiedDiff(diffText)) {
+    if (l.type === 'add') added++;
+    else if (l.type === 'del') removed++;
+  }
+  return { added, removed };
+}
+
+export function pairSideBySide(diffText) {
+  const rows = [];
+  const lines = parseUnifiedDiff(diffText).filter(
+    (l, i, arr) => l.type !== 'meta' && !(i === arr.length - 1 && l.text === '')
+  );
+  let i = 0;
+  while (i < lines.length) {
+    const cur = lines[i];
+    if (cur.type === 'hunk') {
+      rows.push({ kind: 'hunk', text: cur.text });
+      i++;
+      continue;
+    }
+    if (cur.type === 'del') {
+      const dels = [];
+      const adds = [];
+      while (i < lines.length && lines[i].type === 'del') dels.push(lines[i++]);
+      while (i < lines.length && lines[i].type === 'add') adds.push(lines[i++]);
+      const n = Math.max(dels.length, adds.length);
+      for (let k = 0; k < n; k++) {
+        rows.push({ kind: 'pair', left: dels[k] || null, right: adds[k] || null });
+      }
+    } else if (cur.type === 'add') {
+      rows.push({ kind: 'pair', left: null, right: cur });
+      i++;
+    } else {
+      rows.push({ kind: 'pair', left: cur, right: cur });
+      i++;
+    }
+  }
+  return rows;
+}
+
+/**
+ * Collapses long runs of unchanged context lines into foldable blocks.
+ */
+export function foldContext(lines, { minRun = 10, keep = 3 } = {}) {
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].type !== 'ctx') {
+      out.push(lines[i]);
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < lines.length && lines[j].type === 'ctx') j++;
+    const runLen = j - i;
+    if (runLen >= minRun && runLen > keep * 2) {
+      for (let k = i; k < i + keep; k++) out.push(lines[k]);
+      out.push({ type: 'fold', lines: lines.slice(i + keep, j - keep), count: runLen - keep * 2 });
+      for (let k = j - keep; k < j; k++) out.push(lines[k]);
+    } else {
+      for (let k = i; k < j; k++) out.push(lines[k]);
+    }
+    i = j;
+  }
+  return out;
+}
+
+function renderUnifiedLine(l) {
+  return `<div class="diff-line ${l.type}"><span class="diff-ln">${esc(l.oldLine)}</span><span class="diff-ln">${esc(l.newLine)}</span><span class="diff-txt">${esc(l.text || ' ')}</span></div>`;
+}
+
+// Store folded / overflow line blocks in memory so HTML stays tiny.
+const deferredBlocks = new Map();
+const MAX_DEFERRED = 128;
+
+function stashDeferred(html) {
+  const key = nextID('dfb');
+  deferredBlocks.set(key, html);
+  if (deferredBlocks.size > MAX_DEFERRED) {
+    deferredBlocks.delete(deferredBlocks.keys().next().value);
+  }
+  return key;
+}
+
+export function renderDiff(diffText, { emptyLabel = '', path = '', maxLines = 600, foldMinRun = 10 } = {}) {
+  const raw = String(diffText || '');
+  const empty = emptyLabel || diffLabels.empty;
+  const parsed = parseUnifiedDiff(raw).filter((l, i, arr) => !(i === arr.length - 1 && l.text === ''));
+  if (parsed.length === 0) {
+    return `<div class="diff-shell"><div class="diff-empty">${esc(empty)}</div></div>`;
+  }
+
+  const stats = diffStats(raw);
+  const id = nextID('df');
+  const copyRef = registerCopyPayload(raw);
+
+  const visibleSlice = parsed.length > maxLines ? parsed.slice(0, maxLines) : parsed;
+  const overflowSlice = parsed.length > maxLines ? parsed.slice(maxLines) : [];
+
+  const folded = foldContext(visibleSlice, { minRun: foldMinRun, keep: 3 });
+  const unifiedParts = folded.map((item) => {
+    if (item.type === 'fold') {
+      const fKey = stashDeferred(item.lines.map(renderUnifiedLine).join(''));
+      return `<button type="button" class="diff-fold-btn" data-expand-block="${fKey}">··· ${esc(fmt(diffLabels.fold, { n: item.count }))} ···</button>`;
+    }
+    return renderUnifiedLine(item);
+  });
+
+  if (overflowSlice.length > 0) {
+    const restKey = stashDeferred(overflowSlice.map(renderUnifiedLine).join(''));
+    unifiedParts.push(
+      `<button type="button" class="diff-fold-btn" data-expand-block="${restKey}">${esc(fmt(diffLabels.truncated, { shown: maxLines, rest: overflowSlice.length }))}</button>`
+    );
+  }
+
+  const splitRows = pairSideBySide(raw).slice(0, maxLines);
+  const splitHTML = splitRows
+    .map((row) => {
+      if (row.kind === 'hunk') {
+        return `<div class="diff-split-cell hunk-span">${esc(row.text)}</div>`;
+      }
+      const { left, right } = row;
+      const lCls = !left ? 'is-empty' : left.type === 'del' ? 'del' : '';
+      const rCls = !right ? 'is-empty' : right.type === 'add' ? 'add' : '';
+      return `<div class="diff-split-cell ${lCls}"><span class="diff-ln">${esc(left?.oldLine || '')}</span><span class="diff-txt">${esc(left ? left.text : '')}</span></div><div class="diff-split-cell ${rCls}"><span class="diff-ln">${esc(right?.newLine || '')}</span><span class="diff-txt">${esc(right ? right.text : '')}</span></div>`;
+    })
+    .join('');
+
+  return `<div class="diff-shell" data-diff-id="${id}">
+    <div class="diff-toolbar">
+      <div class="row gap-sm">
+        ${path ? `<span class="diff-path">${esc(path)}</span>` : ''}
+        <span class="diff-stats"><span class="diff-stat-add">+${stats.added}</span><span class="diff-stat-del">-${stats.removed}</span></span>
+      </div>
+      <div class="row gap-xs">
+        <button type="button" class="btn btn-sm" data-diff-mode="unified" data-target="${id}">${esc(diffLabels.unified)}</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-diff-mode="split" data-target="${id}">${esc(diffLabels.split)}</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-diff-wrap="${id}">${esc(diffLabels.wrap)}</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-copy-ref="${copyRef}">${esc(diffLabels.copy)}</button>
+      </div>
+    </div>
+    <div class="diff-box" data-diff-view="unified">${unifiedParts.join('')}</div>
+    <div class="diff-split" data-diff-view="split" hidden>${splitHTML}</div>
+  </div>`;
+}
+
+export function bindDiffControls(scope = document) {
+  if (!scope || typeof scope.querySelectorAll !== 'function') return;
+  bindCopyHandlers(scope);
+
+  scope.querySelectorAll('[data-diff-mode]').forEach((btn) => {
+    if (btn.dataset.diffBound === '1') return;
+    btn.dataset.diffBound = '1';
+    btn.addEventListener('click', () => {
+      const shell = scope.querySelector(`[data-diff-id="${btn.dataset.target}"]`) || document.querySelector(`[data-diff-id="${btn.dataset.target}"]`);
+      if (!shell) return;
+      const mode = btn.dataset.diffMode;
+      shell.querySelectorAll('[data-diff-view]').forEach((v) => { v.hidden = v.dataset.diffView !== mode; });
+      shell.querySelectorAll('[data-diff-mode]').forEach((b) => { b.classList.toggle('btn-ghost', b.dataset.diffMode !== mode); });
+    });
+  });
+
+  scope.querySelectorAll('[data-diff-wrap]').forEach((btn) => {
+    if (btn.dataset.wrapBound === '1') return;
+    btn.dataset.wrapBound = '1';
+    btn.addEventListener('click', () => {
+      const shell = scope.querySelector(`[data-diff-id="${btn.dataset.diffWrap}"]`);
+      if (!shell) return;
+      const wrapped = shell.classList.toggle('is-wrap');
+      btn.classList.toggle('btn-ghost', !wrapped);
+    });
+  });
+
+  scope.querySelectorAll('[data-expand-block]').forEach((btn) => {
+    if (btn.dataset.expandBound === '1') return;
+    btn.dataset.expandBound = '1';
+    btn.addEventListener('click', () => {
+      const html = deferredBlocks.get(btn.dataset.expandBlock);
+      if (!html) return;
+      const tpl = document.createElement('template');
+      tpl.innerHTML = html;
+      btn.replaceWith(tpl.content);
+      deferredBlocks.delete(btn.dataset.expandBlock);
+    });
+  });
+}
+
+export function renderCommands(cmds, title = '', { dryRun = false } = {}) {
+  if (!Array.isArray(cmds) || cmds.length === 0) return '';
+  const heading = title || diffLabels.commands;
+  return `<div class="stack-v gap-sm">
+    <div class="row-between">
+      <span class="text-xs bold subtle">${esc(heading)}</span>
+      ${dryRun ? `<span class="badge warn">${esc(diffLabels.dryRun)}</span>` : ''}
+    </div>
+    <div class="cmd-drawer">${cmds
+      .map((c) => {
+        const ref = registerCopyPayload(c);
+        return `<div class="cmd-line"><code>$ ${esc(c)}</code><button type="button" class="btn btn-sm" data-copy-ref="${ref}">${esc(diffLabels.copy)}</button></div>`;
+      })
+      .join('')}</div>
+  </div>`;
+}
