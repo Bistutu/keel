@@ -7,36 +7,199 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Bistutu/keel/internal/diff"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/netguard"
 	"github.com/Bistutu/keel/internal/store"
 )
 
-var (
-	domainRe    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
-	headerKeyRe = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
-)
+var headerKeyRe = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
 
-// Manager manages declarative Site specs and renders both Caddyfile and Nginx dialects.
+// Driver abstracts real reverse-proxy validation & hot-reload backends.
+type Driver interface {
+	Name() string // "caddy" | "nginx" | "dryrun"
+	Available() bool
+	Validate(ctx context.Context, cfgPath string) error
+	Reload(ctx context.Context, cfgPath string) error
+}
+
+// ApplyResult reports honest validation/reload outcomes (never lies on dry-run).
+type ApplyResult struct {
+	Driver     string `json:"driver"`
+	Applied    bool   `json:"applied"`
+	DryRun     bool   `json:"dry_run"`
+	Validated  bool   `json:"validated"`
+	Reloaded   bool   `json:"reloaded"`
+	RolledBack bool   `json:"rolled_back,omitempty"`
+	Output     string `json:"output"`
+	Error      string `json:"error,omitempty"`
+}
+
+// CertPathResolver maps a TLSCertID to on-disk certificate and key PEM paths.
+type CertPathResolver func(certID string) (certPath, keyPath string, ok bool)
+
+type caddyDriver struct{}
+
+func (caddyDriver) Name() string { return "caddy" }
+func (caddyDriver) Available() bool {
+	_, err := exec.LookPath("caddy")
+	return err == nil
+}
+func (caddyDriver) Validate(ctx context.Context, cfgPath string) error {
+	rctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(rctx, "caddy", "validate", "--config", cfgPath, "--adapter", "caddyfile").CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+func (caddyDriver) Reload(ctx context.Context, cfgPath string) error {
+	rctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(rctx, "caddy", "reload", "--config", cfgPath, "--adapter", "caddyfile").CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+
+type nginxDriver struct{}
+
+func (nginxDriver) Name() string { return "nginx" }
+func (nginxDriver) Available() bool {
+	_, err := exec.LookPath("nginx")
+	return err == nil
+}
+func (nginxDriver) Validate(ctx context.Context, cfgPath string) error {
+	// Wrap single server block snippets inside a minimal events/http harness.
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return err
+	}
+	target := cfgPath
+	if !strings.Contains(string(raw), "events") {
+		tmp, tErr := os.CreateTemp("", "keel-nginx-test-*.conf")
+		if tErr != nil {
+			return tErr
+		}
+		defer os.Remove(tmp.Name())
+		wrapped := "events {}\nhttp {\n" + string(raw) + "\n}\n"
+		if _, wErr := tmp.WriteString(wrapped); wErr != nil {
+			_ = tmp.Close()
+			return wErr
+		}
+		_ = tmp.Close()
+		target = tmp.Name()
+	}
+	rctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(rctx, "nginx", "-t", "-c", target).CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+func (nginxDriver) Reload(ctx context.Context, _ string) error {
+	rctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(rctx, "nginx", "-s", "reload").CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return errors.New(msg)
+	}
+	return nil
+}
+
+type dryRunDriver struct{}
+
+func (dryRunDriver) Name() string                           { return "dryrun" }
+func (dryRunDriver) Available() bool                        { return false }
+func (dryRunDriver) Validate(context.Context, string) error { return nil }
+func (dryRunDriver) Reload(context.Context, string) error   { return nil }
+
+// Manager manages declarative Site specs, renders Caddyfile and Nginx dialects,
+// performs real validation/reload with rollback, and caches upstream probes without revision spam.
 type Manager struct {
-	store *store.Store
+	store        *store.Store
+	mu           sync.RWMutex
+	driver       Driver
+	certResolver CertPathResolver
+	probes       map[string]model.ProbeResult
+	probeClient  *http.Client
 }
 
 func New(st *store.Store) *Manager {
-	return &Manager{store: st}
+	return &Manager{
+		store:       st,
+		probes:      make(map[string]model.ProbeResult),
+		probeClient: netguard.NewSafeClient(5*time.Second, true), // allow local loopback upstreams, always block metadata IPs
+	}
+}
+
+func (m *Manager) SetDriver(d Driver) {
+	m.mu.Lock()
+	m.driver = d
+	m.mu.Unlock()
+}
+
+func (m *Manager) SetCertResolver(fn CertPathResolver) {
+	m.mu.Lock()
+	m.certResolver = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) activeDriver(engine string) Driver {
+	m.mu.RLock()
+	custom := m.driver
+	m.mu.RUnlock()
+	if custom != nil {
+		return custom
+	}
+	switch engine {
+	case "nginx":
+		if (nginxDriver{}).Available() {
+			return nginxDriver{}
+		}
+		return dryRunDriver{}
+	case "caddy":
+		if (caddyDriver{}).Available() {
+			return caddyDriver{}
+		}
+		return dryRunDriver{}
+	default:
+		return dryRunDriver{}
+	}
 }
 
 func (m *Manager) DetectEngine() string {
-	if _, err := exec.LookPath("caddy"); err == nil {
+	if (caddyDriver{}).Available() {
 		return "caddy"
 	}
-	if _, err := exec.LookPath("nginx"); err == nil {
+	if (nginxDriver{}).Available() {
 		return "nginx"
 	}
 	if s, err := m.store.LoadSettings(); err == nil && (s.ProxyEngine == "caddy" || s.ProxyEngine == "nginx") {
@@ -45,7 +208,12 @@ func (m *Manager) DetectEngine() string {
 	return "caddy"
 }
 
-// ValidateSite rigorously rejects CRLF, config block delimiters, and unsafe URLs/roots.
+func (m *Manager) DriverName() string {
+	return m.activeDriver(m.DetectEngine()).Name()
+}
+
+// ValidateSite rigorously rejects CRLF, config block delimiters, invalid TLS modes,
+// unsafe HealthPath/StaticRoot, and malformed headers or upstreams.
 func ValidateSite(s model.Site) []string {
 	var msgs []string
 	if err := model.ValidateName(s.Name); err != nil {
@@ -55,17 +223,8 @@ func ValidateSite(s model.Site) []string {
 		msgs = append(msgs, "at least one domain is required")
 	}
 	for _, d := range s.Domains {
-		d = strings.TrimSpace(d)
-		if d == "" || strings.ContainsAny(d, "\r\n\t ;{}'\"`\\") {
-			msgs = append(msgs, fmt.Sprintf("domain %q contains forbidden characters", d))
-			continue
-		}
-		if d == "localhost" {
-			continue
-		}
-		bare := strings.TrimPrefix(d, "*.")
-		if !domainRe.MatchString(bare) {
-			msgs = append(msgs, fmt.Sprintf("domain %q is not a valid hostname", d))
+		if err := model.ValidateDomain(d); err != nil {
+			msgs = append(msgs, err.Error())
 		}
 	}
 	hasUpstream := strings.TrimSpace(s.Upstream) != ""
@@ -90,6 +249,23 @@ func ValidateSite(s model.Site) []string {
 			msgs = append(msgs, fmt.Sprintf("static_root %q must be a safe absolute path", root))
 		}
 	}
+	if hp := strings.TrimSpace(s.HealthPath); hp != "" {
+		if !strings.HasPrefix(hp, "/") || strings.ContainsAny(hp, "\r\n\t ;{}'\"`\\") {
+			msgs = append(msgs, fmt.Sprintf("health_path %q must start with '/' and contain no control characters", hp))
+		}
+	}
+	if s.TLSMode != "" && s.TLSMode != "auto" && s.TLSMode != "custom" && s.TLSMode != "off" {
+		msgs = append(msgs, "tls_mode must be auto, custom, or off")
+	}
+	if s.TLSMode == "custom" && strings.TrimSpace(s.TLSCertID) == "" {
+		msgs = append(msgs, "tls_cert_id is required when tls_mode is custom")
+	}
+	if s.ForceHTTPS && s.TLSMode == "off" {
+		msgs = append(msgs, "force_https cannot be enabled when tls_mode is off")
+	}
+	if s.ForceHTTPS && !s.AutoHTTPS && s.TLSMode != "custom" && s.TLSMode != "auto" {
+		msgs = append(msgs, "force_https requires auto_https or custom TLS certificate")
+	}
 	if s.MaxBodyMB < 0 || s.MaxBodyMB > 10240 {
 		msgs = append(msgs, "max_body_mb must be between 0 and 10240")
 	}
@@ -107,10 +283,56 @@ func ValidateSite(s model.Site) []string {
 	return msgs
 }
 
+// ValidateDomainsConflict detects duplicate enabled domain bindings across distinct sites.
+func ValidateDomainsConflict(existing []model.Site, next model.Site) []string {
+	if !next.Enabled {
+		return nil
+	}
+	want := make(map[string]bool, len(next.Domains))
+	for _, d := range next.Domains {
+		want[strings.ToLower(strings.TrimSpace(d))] = true
+	}
+	var conflicts []string
+	for _, s := range existing {
+		if !s.Enabled || s.Name == next.Name {
+			continue
+		}
+		for _, d := range s.Domains {
+			ld := strings.ToLower(strings.TrimSpace(d))
+			if want[ld] {
+				conflicts = append(conflicts, fmt.Sprintf("domain %q is already bound by site %q", d, s.Name))
+			}
+		}
+	}
+	sort.Strings(conflicts)
+	return conflicts
+}
+
+func effectiveTLSMode(s model.Site) string {
+	if s.TLSMode != "" {
+		return s.TLSMode
+	}
+	if s.AutoHTTPS {
+		return "auto"
+	}
+	return "off"
+}
+
 func RenderCaddyfile(sites []model.Site) string {
+	return renderCaddyfileWithResolver(sites, nil)
+}
+
+func (m *Manager) renderCaddyfile(sites []model.Site) string {
+	m.mu.RLock()
+	fn := m.certResolver
+	m.mu.RUnlock()
+	return renderCaddyfileWithResolver(sites, fn)
+}
+
+func renderCaddyfileWithResolver(sites []model.Site, resolver CertPathResolver) string {
 	var sb strings.Builder
 	sb.WriteString("# Generated by Keel Control Plane — Config-as-Source\n")
-	sb.WriteString("# Deleting Keel will NOT break these sites when Caddy is running.\n\n")
+	sb.WriteString("# Deleting Keel will NOT break running Caddy sites.\n\n")
 	sorted := append([]model.Site(nil), sites...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	enabledCount := 0
@@ -119,24 +341,39 @@ func RenderCaddyfile(sites []model.Site) string {
 			continue
 		}
 		enabledCount++
+		tlsMode := effectiveTLSMode(s)
 		domains := make([]string, 0, len(s.Domains))
+		httpRedirects := make([]string, 0, len(s.Domains))
 		for _, d := range s.Domains {
 			d = strings.TrimSpace(d)
-			if !s.AutoHTTPS && !strings.HasPrefix(d, "http://") && !strings.HasPrefix(d, "https://") {
-				d = "http://" + d
+			if tlsMode == "off" && !strings.HasPrefix(d, "http://") && !strings.HasPrefix(d, "https://") {
+				domains = append(domains, "http://"+d)
+			} else {
+				domains = append(domains, d)
+				if s.ForceHTTPS && (tlsMode == "auto" || tlsMode == "custom") && !strings.HasPrefix(d, "http://") {
+					httpRedirects = append(httpRedirects, "http://"+strings.TrimPrefix(d, "https://"))
+				}
 			}
-			domains = append(domains, d)
 		}
-		fmt.Fprintf(&sb, "# site: %s\n", s.Name)
+		fmt.Fprintf(&sb, "# site: %s (tls=%s)\n", s.Name, tlsMode)
+		if len(httpRedirects) > 0 {
+			fmt.Fprintf(&sb, "%s {\n    redir https://{host}{uri} permanent\n}\n", strings.Join(httpRedirects, ", "))
+		}
 		fmt.Fprintf(&sb, "%s {\n", strings.Join(domains, ", "))
+		if tlsMode == "custom" && s.TLSCertID != "" && resolver != nil {
+			if certPath, keyPath, ok := resolver(s.TLSCertID); ok {
+				fmt.Fprintf(&sb, "    tls %s %s\n", certPath, keyPath)
+			} else {
+				fmt.Fprintf(&sb, "    # WARNING: custom tls_cert_id %q unresolved\n", s.TLSCertID)
+			}
+		}
 		sb.WriteString("    encode zstd gzip\n")
 		if s.MaxBodyMB > 0 {
 			fmt.Fprintf(&sb, "    request_body {\n        max_size %dMB\n    }\n", s.MaxBodyMB)
 		}
 		if len(s.Headers) > 0 {
-			keys := sortedKeys(s.Headers)
 			sb.WriteString("    header {\n")
-			for _, k := range keys {
+			for _, k := range sortedKeys(s.Headers) {
 				fmt.Fprintf(&sb, "        %s %q\n", k, s.Headers[k])
 			}
 			sb.WriteString("    }\n")
@@ -144,7 +381,7 @@ func RenderCaddyfile(sites []model.Site) string {
 		if s.Upstream != "" {
 			fmt.Fprintf(&sb, "    reverse_proxy %s {\n", s.Upstream)
 			if s.WebSocket {
-				sb.WriteString("        # WebSocket upgrades are supported natively by Caddy\n")
+				sb.WriteString("        # WebSocket upgrades handled natively by Caddy\n")
 			}
 			sb.WriteString("        header_up Host {upstream_hostport}\n")
 			sb.WriteString("    }\n")
@@ -160,33 +397,81 @@ func RenderCaddyfile(sites []model.Site) string {
 	return sb.String()
 }
 
+// RenderNginxSite renders an Nginx server block without emitting broken SSL directives
+// when certificate/key paths are unavailable.
 func RenderNginxSite(s model.Site) string {
+	return renderNginxSiteWithResolver(s, nil)
+}
+
+// RenderNginx is an alias for RenderNginxSite.
+func RenderNginx(s model.Site) string {
+	return RenderNginxSite(s)
+}
+
+func (m *Manager) renderNginxSite(s model.Site) string {
+	m.mu.RLock()
+	fn := m.certResolver
+	m.mu.RUnlock()
+	return renderNginxSiteWithResolver(s, fn)
+}
+
+func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string {
+	tlsMode := effectiveTLSMode(s)
+	var certPath, keyPath string
+	hasCert := false
+	if tlsMode == "custom" && s.TLSCertID != "" && resolver != nil {
+		certPath, keyPath, hasCert = resolver(s.TLSCertID)
+	}
+
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "# Generated by Keel Control Plane — site: %s\n", s.Name)
-	sb.WriteString("server {\n")
-	if s.AutoHTTPS {
+	fmt.Fprintf(&sb, "# Generated by Keel Control Plane — site: %s (tls=%s)\n", s.Name, tlsMode)
+	if hasCert && s.ForceHTTPS {
+		sb.WriteString("server {\n")
 		sb.WriteString("    listen 80;\n")
-		sb.WriteString("    listen 443 ssl http2;\n")
+		fmt.Fprintf(&sb, "    server_name %s;\n", strings.Join(s.Domains, " "))
+		sb.WriteString("    return 301 https://$host$request_uri;\n")
+		sb.WriteString("}\n\n")
+	}
+
+	sb.WriteString("server {\n")
+	if hasCert {
+		if !s.ForceHTTPS {
+			sb.WriteString("    listen 80;\n")
+		}
+		sb.WriteString("    listen 443 ssl;\n")
+		sb.WriteString("    http2 on;\n")
+		fmt.Fprintf(&sb, "    ssl_certificate %s;\n", certPath)
+		fmt.Fprintf(&sb, "    ssl_certificate_key %s;\n", keyPath)
 	} else {
+		if tlsMode == "auto" {
+			sb.WriteString("    # NOTE: Nginx requires explicit ssl_certificate/ssl_certificate_key (e.g. Certbot or custom TLS cert).\n")
+			sb.WriteString("    # Serving HTTP until certificate paths are attached so `nginx -t` passes cleanly.\n")
+		} else if tlsMode == "custom" {
+			fmt.Fprintf(&sb, "    # WARNING: custom tls_cert_id %q has no resolved PEM paths; serving HTTP.\n", s.TLSCertID)
+		}
 		sb.WriteString("    listen 80;\n")
 	}
 	fmt.Fprintf(&sb, "    server_name %s;\n", strings.Join(s.Domains, " "))
-	if s.ForceHTTPS && s.AutoHTTPS {
-		sb.WriteString("    if ($scheme != \"https\") { return 301 https://$host$request_uri; }\n")
-	}
 	if s.MaxBodyMB > 0 {
 		fmt.Fprintf(&sb, "    client_max_body_size %dm;\n", s.MaxBodyMB)
 	}
-	for _, k := range sortedKeys(s.Headers) {
-		fmt.Fprintf(&sb, "    add_header %s %q always;\n", k, s.Headers[k])
+
+	writeHeaders := func(indent string) {
+		for _, k := range sortedKeys(s.Headers) {
+			fmt.Fprintf(&sb, "%sadd_header %s %q always;\n", indent, k, s.Headers[k])
+		}
 	}
+
 	if s.Upstream != "" {
 		sb.WriteString("    location / {\n")
+		writeHeaders("        ")
 		fmt.Fprintf(&sb, "        proxy_pass %s;\n", s.Upstream)
 		sb.WriteString("        proxy_set_header Host $host;\n")
 		sb.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
 		sb.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n")
 		sb.WriteString("        proxy_set_header X-Forwarded-Proto $scheme;\n")
+		sb.WriteString("        proxy_read_timeout 60s;\n")
+		sb.WriteString("        proxy_send_timeout 60s;\n")
 		if s.WebSocket {
 			sb.WriteString("        proxy_http_version 1.1;\n")
 			sb.WriteString("        proxy_set_header Upgrade $http_upgrade;\n")
@@ -197,6 +482,7 @@ func RenderNginxSite(s model.Site) string {
 		fmt.Fprintf(&sb, "    root %s;\n", s.StaticRoot)
 		sb.WriteString("    index index.html;\n")
 		sb.WriteString("    location / {\n")
+		writeHeaders("        ")
 		sb.WriteString("        try_files $uri $uri/ =404;\n")
 		sb.WriteString("    }\n")
 	}
@@ -209,6 +495,13 @@ func (m *Manager) ListSites() ([]model.Site, error) {
 	if err != nil {
 		return nil, err
 	}
+	m.mu.RLock()
+	probes := make(map[string]model.ProbeResult, len(m.probes))
+	for k, v := range m.probes {
+		probes[k] = v
+	}
+	m.mu.RUnlock()
+
 	out := make([]model.Site, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir || !strings.HasSuffix(e.Name, ".json") {
@@ -220,6 +513,10 @@ func (m *Manager) ListSites() ([]model.Site, error) {
 		}
 		var s model.Site
 		if json.Unmarshal([]byte(raw), &s) == nil {
+			if p, ok := probes[s.Name]; ok {
+				cp := p
+				s.LastProbe = &cp
+			}
 			out = append(out, s)
 		}
 	}
@@ -239,6 +536,12 @@ func (m *Manager) GetSite(name string) (model.Site, error) {
 	if err := json.Unmarshal([]byte(raw), &s); err != nil {
 		return model.Site{}, err
 	}
+	m.mu.RLock()
+	if p, ok := m.probes[s.Name]; ok {
+		cp := p
+		s.LastProbe = &cp
+	}
+	m.mu.RUnlock()
 	return s, nil
 }
 
@@ -258,24 +561,26 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 		res.Risk = "high"
 		before, _ := m.store.ReadFile(res.TargetPath)
 		res.Before = before
-		res.After = ""
 		res.Diff = diff.Unified(res.TargetPath, before, "", 3)
 		res.Valid = model.ValidateName(s.Name) == nil
 		if !res.Valid {
 			res.Messages = append(res.Messages, "invalid site name")
 		} else {
-			res.Messages = append(res.Messages, "删除将同时保留历史快照，支持一键回滚")
+			res.Messages = append(res.Messages, "Delete preserves a full snapshot for one-click rollback.")
 		}
 		res.EquivalentCommands = m.equivCommands(s.ProxyEngine, s.Name)
 		return res, nil
 	}
 
+	allSites, _ := m.ListSites()
 	errs := ValidateSite(s)
+	errs = append(errs, ValidateDomainsConflict(allSites, s)...)
 	res.Valid = len(errs) == 0
 	res.Messages = append(res.Messages, errs...)
 
 	before, _ := m.store.ReadFile(res.TargetPath)
 	sCopy := s
+	sCopy.LastProbe = nil // never persist transient probe cache into Config-as-Source JSON
 	if sCopy.UpdatedAt.IsZero() {
 		sCopy.UpdatedAt = time.Now().UTC()
 	}
@@ -285,12 +590,14 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 	res.After = after
 	res.Diff = diff.Unified(res.TargetPath, before, after, 3)
 
-	allSites, _ := m.ListSites()
 	merged := mergeSite(allSites, sCopy)
 	if s.ProxyEngine == "nginx" {
-		res.RenderedConfig = RenderNginxSite(sCopy)
+		res.RenderedConfig = m.renderNginxSite(sCopy)
+		if effectiveTLSMode(sCopy) == "auto" {
+			res.Messages = append(res.Messages, "warning: Nginx auto TLS requires certbot/custom PEM paths; serving HTTP until attached")
+		}
 	} else {
-		res.RenderedConfig = RenderCaddyfile(merged)
+		res.RenderedConfig = m.renderCaddyfile(merged)
 	}
 	res.EquivalentCommands = m.equivCommands(s.ProxyEngine, s.Name)
 
@@ -298,16 +605,22 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 		res.Risk = "low"
 	}
 	if res.Valid {
-		res.Messages = append(res.Messages, m.dryRunEngine(s.ProxyEngine))
+		validOK, msg := m.dryRunEngine(context.Background(), s.ProxyEngine, res.RenderedConfig)
+		if !validOK {
+			res.Valid = false
+		}
+		res.Messages = append(res.Messages, msg)
 	}
 	return res, nil
 }
 
+// SaveSite validates and persists site JSON + rendered Caddyfile + Nginx conf in a single batch write.
 func (m *Manager) SaveSite(s model.Site, author, source string) (model.Site, model.Revision, model.PreviewResult, error) {
 	settings, _ := m.store.LoadSettings()
 	if s.ProxyEngine == "" {
 		s.ProxyEngine = settings.ProxyEngine
 	}
+	s.LastProbe = nil
 	s.UpdatedAt = time.Now().UTC()
 	preview, err := m.PreviewSite(s, "update")
 	if err != nil {
@@ -317,67 +630,37 @@ func (m *Manager) SaveSite(s model.Site, author, source string) (model.Site, mod
 		return s, model.Revision{}, preview, errors.New(strings.Join(preview.Messages, "; "))
 	}
 
+	allSites, _ := m.ListSites()
+	merged := mergeSite(allSites, s)
 	raw, _ := json.MarshalIndent(s, "", "  ")
-	rev, err := m.store.AtomicWrite("sites/"+s.Name+".json", string(raw)+"\n", store.WriteMeta{
-		Target:  "site:" + s.Name,
-		Summary: fmt.Sprintf("save site %s (%s)", s.Name, strings.Join(s.Domains, ", ")),
+	revs, err := m.store.AtomicWriteBatch([]store.WriteOp{
+		{
+			Rel:     "sites/" + s.Name + ".json",
+			Content: string(raw) + "\n",
+			Target:  "site:" + s.Name,
+			Summary: fmt.Sprintf("save site %s (%s)", s.Name, strings.Join(s.Domains, ", ")),
+		},
+		{
+			Rel:     "reverse-proxy/Caddyfile",
+			Content: m.renderCaddyfile(merged),
+			Target:  "proxy:caddy",
+			Summary: "regenerate Caddyfile for " + s.Name,
+		},
+		{
+			Rel:     "reverse-proxy/nginx/" + s.Name + ".conf",
+			Content: m.renderNginxSite(s),
+			Target:  "proxy:nginx:" + s.Name,
+			Summary: "regenerate Nginx conf for " + s.Name,
+		},
+	}, store.WriteMeta{
 		Author:  author,
 		Source:  source,
+		Summary: fmt.Sprintf("save site %s", s.Name),
 	})
-	if err != nil {
+	if err != nil || len(revs) == 0 {
 		return s, model.Revision{}, preview, err
 	}
-	allSites, _ := m.ListSites()
-	_, _ = m.store.AtomicWrite("reverse-proxy/Caddyfile", RenderCaddyfile(allSites), store.WriteMeta{
-		Target:  "proxy:caddy",
-		Summary: "regenerate Caddyfile for " + s.Name,
-		Author:  author,
-		Source:  source,
-	})
-	_, _ = m.store.AtomicWrite("reverse-proxy/nginx/"+s.Name+".conf", RenderNginxSite(s), store.WriteMeta{
-		Target:  "proxy:nginx:" + s.Name,
-		Summary: "regenerate Nginx conf for " + s.Name,
-		Author:  author,
-		Source:  source,
-	})
-	return s, rev, preview, nil
-}
-
-// ProbeSite checks live HTTP responsiveness and latency for a site's configured upstream.
-func (m *Manager) ProbeSite(ctx context.Context, name string) (model.SiteProbeResult, error) {
-	s, err := m.GetSite(name)
-	if err != nil {
-		return model.SiteProbeResult{}, err
-	}
-	res := model.SiteProbeResult{Site: s.Name, Upstream: s.Upstream}
-	if strings.TrimSpace(s.Upstream) == "" {
-		res.Error = "static site has no upstream URL to probe"
-		return res, nil
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	client := &http.Client{
-		Timeout: 4 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, s.Upstream, nil)
-	if err != nil {
-		res.Error = err.Error()
-		return res, nil
-	}
-	start := time.Now()
-	resp, err := client.Do(req)
-	res.LatencyMs = time.Since(start).Milliseconds()
-	if err != nil {
-		res.Error = err.Error()
-		return res, nil
-	}
-	_ = resp.Body.Close()
-	res.Status = resp.StatusCode
-	res.OK = resp.StatusCode < 500
-	return res, nil
+	return s, revs[0], preview, nil
 }
 
 func (m *Manager) DeleteSite(name, author, source string) (model.Revision, error) {
@@ -393,20 +676,172 @@ func (m *Manager) DeleteSite(name, author, source string) (model.Revision, error
 	if err != nil {
 		return model.Revision{}, err
 	}
-	allSites, _ := m.ListSites()
-	_, _ = m.store.AtomicWrite("reverse-proxy/Caddyfile", RenderCaddyfile(allSites), store.WriteMeta{
-		Target:  "proxy:caddy",
-		Summary: "regenerate Caddyfile after deleting " + name,
-		Author:  author,
-		Source:  source,
-	})
-	_, _ = m.store.DeleteFile("reverse-proxy/nginx/"+name+".conf", store.WriteMeta{
+	_ = m.ReconcileRenderedConfig(author, source)
+	if _, delErr := m.store.DeleteFile("reverse-proxy/nginx/"+name+".conf", store.WriteMeta{
 		Target:  "proxy:nginx:" + name,
 		Summary: "remove Nginx conf for " + name,
 		Author:  author,
 		Source:  source,
-	})
+	}); delErr != nil && !errors.Is(delErr, store.ErrNotFound) {
+		return rev, delErr
+	}
+	m.mu.Lock()
+	delete(m.probes, name)
+	m.mu.Unlock()
 	return rev, nil
+}
+
+// ReconcileRenderedConfig regenerates Caddyfile and Nginx snippets from current site specs
+// (invoked after rollback or drift adoption).
+func (m *Manager) ReconcileRenderedConfig(author, source string) error {
+	allSites, err := m.ListSites()
+	if err != nil {
+		return err
+	}
+	ops := make([]store.WriteOp, 0, len(allSites)+1)
+	ops = append(ops, store.WriteOp{
+		Rel:     "reverse-proxy/Caddyfile",
+		Content: m.renderCaddyfile(allSites),
+		Target:  "proxy:caddy",
+		Summary: "reconcile Caddyfile",
+	})
+	for _, s := range allSites {
+		ops = append(ops, store.WriteOp{
+			Rel:     "reverse-proxy/nginx/" + s.Name + ".conf",
+			Content: m.renderNginxSite(s),
+			Target:  "proxy:nginx:" + s.Name,
+			Summary: "reconcile Nginx conf for " + s.Name,
+		})
+	}
+	_, err = m.store.AtomicWriteBatch(ops, store.WriteMeta{
+		Author:  author,
+		Source:  source,
+		Summary: "reconcile reverse-proxy configs",
+	})
+	return err
+}
+
+// ApplyConfig validates and reloads the live reverse-proxy driver.
+// Falls back honestly to DryRun: true / Applied: false when no driver binary is available.
+func (m *Manager) ApplyConfig(ctx context.Context, author, source string) (ApplyResult, error) {
+	settings, _ := m.store.LoadSettings()
+	engine := settings.ProxyEngine
+	if engine != "nginx" {
+		engine = "caddy"
+	}
+	drv := m.activeDriver(engine)
+	if !drv.Available() {
+		return ApplyResult{
+			Driver:  "dryrun",
+			Applied: false,
+			DryRun:  true,
+			Output:  fmt.Sprintf("No %s binary detected; configs rendered in %s/reverse-proxy/ for manual apply.", engine, m.store.DataDir()),
+		}, nil
+	}
+
+	cfgRel := "reverse-proxy/Caddyfile"
+	if drv.Name() == "nginx" {
+		entries, _ := m.store.ListFiles("reverse-proxy/nginx")
+		if len(entries) > 0 {
+			cfgRel = entries[0].Path
+		}
+	}
+	cfgPath, err := m.store.SafePath(cfgRel)
+	if err != nil {
+		return ApplyResult{Driver: drv.Name(), Error: err.Error()}, err
+	}
+
+	if err := drv.Validate(ctx, cfgPath); err != nil {
+		_ = m.store.AppendAudit(model.AuditEvent{
+			Actor:   author,
+			Source:  source,
+			Action:  "proxy.apply",
+			Target:  drv.Name(),
+			Status:  "error",
+			Summary: "validation failed: " + err.Error(),
+		})
+		return ApplyResult{Driver: drv.Name(), Validated: false, Error: err.Error(), Output: err.Error()}, err
+	}
+	if err := drv.Reload(ctx, cfgPath); err != nil {
+		rolledBack := false
+		if revs, rErr := m.store.ListRevisions("proxy:"+drv.Name(), 2); rErr == nil && len(revs) >= 2 {
+			if _, rbErr := m.store.RollbackRevision(revs[1].ID, "proxy-rollback", "system"); rbErr == nil {
+				rolledBack = true
+			}
+		}
+		_ = m.store.AppendAudit(model.AuditEvent{
+			Actor:   author,
+			Source:  source,
+			Action:  "proxy.apply",
+			Target:  drv.Name(),
+			Status:  "error",
+			Summary: fmt.Sprintf("reload failed (rolled_back=%v): %s", rolledBack, err.Error()),
+		})
+		return ApplyResult{Driver: drv.Name(), Validated: true, Reloaded: false, RolledBack: rolledBack, Error: err.Error(), Output: err.Error()}, err
+	}
+	_ = m.store.AppendAudit(model.AuditEvent{
+		Actor:   author,
+		Source:  source,
+		Action:  "proxy.apply",
+		Target:  drv.Name(),
+		Status:  "ok",
+		Summary: "validated and reloaded " + drv.Name(),
+	})
+	return ApplyResult{
+		Driver:    drv.Name(),
+		Applied:   true,
+		DryRun:    false,
+		Validated: true,
+		Reloaded:  true,
+		Output:    "validated and reloaded " + drv.Name(),
+	}, nil
+}
+
+// ProbeSite probes Upstream + HealthPath using netguard (allows local loopback upstreams,
+// ALWAYS blocks cloud metadata/link-local/unspecified/multicast) and caches LastProbe in memory.
+func (m *Manager) ProbeSite(ctx context.Context, name string) (model.ProbeResult, error) {
+	s, err := m.GetSite(name)
+	if err != nil {
+		return model.ProbeResult{}, err
+	}
+	res := model.ProbeResult{Site: s.Name, Upstream: s.Upstream}
+	if strings.TrimSpace(s.Upstream) == "" {
+		res.Error = "static site has no upstream URL to probe"
+		return res, nil
+	}
+	probeURL := strings.TrimRight(strings.TrimSpace(s.Upstream), "/")
+	if hp := strings.TrimSpace(s.HealthPath); hp != "" {
+		probeURL += hp
+	}
+	res.Upstream = probeURL
+
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
+	if err != nil {
+		res.Error = err.Error()
+		m.cacheProbe(s.Name, res)
+		return res, nil
+	}
+	start := time.Now()
+	resp, err := m.probeClient.Do(req)
+	res.LatencyMs = time.Since(start).Milliseconds()
+	if err != nil {
+		res.Error = err.Error()
+		m.cacheProbe(s.Name, res)
+		return res, nil
+	}
+	_ = resp.Body.Close()
+	res.Status = resp.StatusCode
+	res.OK = resp.StatusCode < 500
+	m.cacheProbe(s.Name, res)
+	return res, nil
+}
+
+func (m *Manager) cacheProbe(name string, res model.ProbeResult) {
+	m.mu.Lock()
+	m.probes[name] = res
+	m.mu.Unlock()
 }
 
 func (m *Manager) equivCommands(engine, name string) []string {
@@ -423,21 +858,25 @@ func (m *Manager) equivCommands(engine, name string) []string {
 	}
 }
 
-func (m *Manager) dryRunEngine(engine string) string {
-	bin := "caddy"
-	if engine == "nginx" {
-		bin = "nginx"
+func (m *Manager) dryRunEngine(ctx context.Context, engine, rendered string) (bool, string) {
+	drv := m.activeDriver(engine)
+	if !drv.Available() {
+		return true, fmt.Sprintf("dryrun: %s binary not installed; passed static syntax and injection checks", engine)
 	}
-	if _, err := exec.LookPath(bin); err != nil {
-		return fmt.Sprintf("宿主机未安装 %s 二进制，已通过 Keel 静态语法与注入安全校验", bin)
+	tmp, err := os.CreateTemp("", "keel-proxy-validate-*")
+	if err != nil {
+		return true, fmt.Sprintf("%s detected (temp file unavailable for dry-run: %v)", drv.Name(), err)
 	}
-	if bin == "caddy" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = ctx
-		return "已检测到 caddy，应用时可执行等效命令进行热重载"
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(rendered); err != nil {
+		_ = tmp.Close()
+		return true, fmt.Sprintf("%s detected (write temp failed: %v)", drv.Name(), err)
 	}
-	return "已检测到 nginx，应用前建议执行 nginx -t 进行验证"
+	_ = tmp.Close()
+	if err := drv.Validate(ctx, tmp.Name()); err != nil {
+		return false, fmt.Sprintf("%s validation failed: %s", drv.Name(), err.Error())
+	}
+	return true, fmt.Sprintf("%s dry-run validation passed", drv.Name())
 }
 
 func mergeSite(existing []model.Site, next model.Site) []model.Site {

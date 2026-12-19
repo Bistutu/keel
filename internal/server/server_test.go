@@ -4,254 +4,523 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
-func doJSON(t *testing.T, handler http.Handler, method, path string, body any, headers map[string]string, cookies []*http.Cookie) (*http.Response, []byte) {
+type apiResp struct {
+	OK    bool            `json:"ok"`
+	Data  json.RawMessage `json:"data"`
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func newTestServer(t *testing.T, cfgMod func(*Config)) *Server {
 	t.Helper()
-	var rd io.Reader
+	cfg := Config{
+		DataDir:        t.TempDir(),
+		BindAddr:       "127.0.0.1:18090",
+		AllowShell:     false,
+		DeadmanSeconds: 30,
+		Version:        "1.0.1-test",
+	}
+	if cfgMod != nil {
+		cfgMod(&cfg)
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv
+}
+
+func doJSON(t *testing.T, h http.Handler, method, target string, body any, cookie *http.Cookie, csrf, bearer string) (*httptest.ResponseRecorder, apiResp) {
+	t.Helper()
+	var buf io.Reader
 	if body != nil {
-		b, err := json.Marshal(body)
+		raw, err := json.Marshal(body)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("marshal body: %v", err)
 		}
-		rd = bytes.NewReader(b)
+		buf = bytes.NewReader(raw)
 	}
-	req := httptest.NewRequest(method, "http://keel.local"+path, rd)
-	req.RemoteAddr = "127.0.0.1:54321"
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	req := httptest.NewRequest(method, target, buf)
+	req.Header.Set("Content-Type", "application/json")
+	if cookie != nil {
+		req.AddCookie(cookie)
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
+	if csrf != "" {
+		req.Header.Set("X-Keel-CSRF", csrf)
 	}
-	for _, c := range cookies {
-		req.AddCookie(c)
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	resp := rec.Result()
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-	return resp, data
-}
-
-func TestEndToEndLifecycleAndSecurity(t *testing.T) {
-	srv, err := New(Config{DataDir: t.TempDir(), BindAddr: "127.0.0.1:18090", Version: "0.1.0-test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer srv.Close()
-	ts := srv.Handler()
-
-	// 1. Healthz & unauth rejection
-	resp, _ := doJSON(t, ts, "GET", "/healthz", nil, nil, nil)
-	if resp.StatusCode != 200 || resp.Header.Get("X-Frame-Options") != "DENY" {
-		t.Fatalf("bad healthz: status=%d xfo=%q", resp.StatusCode, resp.Header.Get("X-Frame-Options"))
-	}
-	resp, _ = doJSON(t, ts, "GET", "/api/v1/overview", nil, nil, nil)
-	if resp.StatusCode != 401 {
-		t.Fatalf("expected 401 unauth overview, got %d", resp.StatusCode)
-	}
-	resp, _ = doJSON(t, ts, "POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"}, nil, nil)
-	if resp.StatusCode != 401 {
-		t.Fatalf("expected 401 unauth mcp, got %d", resp.StatusCode)
-	}
-
-	// 2. First-run setup
-	resp, raw := doJSON(t, ts, "POST", "/api/v1/auth/setup", map[string]string{"username": "admin", "password": "SuperStrong!Password"}, nil, nil)
-	if resp.StatusCode != 201 {
-		t.Fatalf("setup failed: %d %s", resp.StatusCode, raw)
-	}
-	cookies := resp.Cookies()
-	var setupEnv struct {
-		Data struct {
-			CSRFToken string `json:"csrf_token"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(raw, &setupEnv)
-	csrf := map[string]string{"X-Keel-CSRF": setupEnv.Data.CSRFToken}
-
-	// 3. CSRF rejection on mutation without header
-	site := map[string]any{
-		"name": "blog", "domains": []string{"blog.example.com"}, "upstream": "http://127.0.0.1:8080", "auto_https": true, "enabled": true,
-	}
-	resp, _ = doJSON(t, ts, "POST", "/api/v1/sites", site, nil, cookies)
-	if resp.StatusCode != 403 {
-		t.Fatalf("expected 403 without CSRF, got %d", resp.StatusCode)
-	}
-
-	// 4. Create site with CSRF & verify Caddyfile written
-	resp, raw = doJSON(t, ts, "POST", "/api/v1/sites", site, csrf, cookies)
-	if resp.StatusCode != 200 {
-		t.Fatalf("create site failed: %d %s", resp.StatusCode, raw)
-	}
-	caddy, err := os.ReadFile(filepath.Join(srv.Store().DataDir(), "reverse-proxy", "Caddyfile"))
-	if err != nil || !strings.Contains(string(caddy), "blog.example.com") {
-		t.Fatalf("expected Caddyfile generated, got %q err=%v", caddy, err)
-	}
-
-	// 5. Simulate SSH drift -> detect -> adopt
-	siteAbs := filepath.Join(srv.Store().DataDir(), "sites", "blog.json")
-	_ = os.WriteFile(siteAbs, []byte(`{"name":"blog","domains":["drift.example.com"],"upstream":"http://127.0.0.1:9090","auto_https":true,"enabled":true}`), 0o640)
-	resp, raw = doJSON(t, ts, "GET", "/api/v1/drift", nil, nil, cookies)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), "sites/blog.json") {
-		t.Fatalf("expected drift detected: %d %s", resp.StatusCode, raw)
-	}
-	resp, raw = doJSON(t, ts, "POST", "/api/v1/drift/adopt", map[string]string{"path": "sites/blog.json"}, csrf, cookies)
-	if resp.StatusCode != 200 {
-		t.Fatalf("adopt drift failed: %d %s", resp.StatusCode, raw)
-	}
-
-	// 6. Propose-only AI token via /mcp cannot directly mutate /api/v1/sites, can submit Change Plan
-	resp, raw = doJSON(t, ts, "POST", "/api/v1/tokens", map[string]string{"name": "cursor-ai", "scope": "propose_only"}, csrf, cookies)
-	if resp.StatusCode != 201 {
-		t.Fatalf("create token failed: %d %s", resp.StatusCode, raw)
-	}
-	var tokEnv struct {
-		Data struct {
-			Secret string `json:"secret"`
-		} `json:"data"`
-	}
-	_ = json.Unmarshal(raw, &tokEnv)
-	bearer := map[string]string{"Authorization": "Bearer " + tokEnv.Data.Secret}
-
-	resp, _ = doJSON(t, ts, "POST", "/api/v1/sites", site, bearer, nil)
-	if resp.StatusCode != 403 {
-		t.Fatalf("propose_only token must get 403 on direct POST /sites, got %d", resp.StatusCode)
-	}
-	resp, raw = doJSON(t, ts, "POST", "/mcp", map[string]any{
-		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{
-			"name": "keel_propose_change",
-			"arguments": map[string]any{
-				"title": "Add API site", "resource_type": "site", "resource_name": "api", "action": "create",
-				"payload": map[string]any{"name": "api", "domains": []string{"api.example.com"}, "upstream": "http://127.0.0.1:5000", "auto_https": true, "enabled": true},
-			},
-		},
-	}, bearer, nil)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), "pending") {
-		t.Fatalf("mcp propose failed: %d %s", resp.StatusCode, raw)
-	}
-	var mcpResp struct {
-		Result struct {
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"result"`
-	}
-	_ = json.Unmarshal(raw, &mcpResp)
-	var createdPlan struct {
-		ID string `json:"id"`
-	}
-	_ = json.Unmarshal([]byte(mcpResp.Result.Content[0].Text), &createdPlan)
-	if createdPlan.ID == "" {
-		t.Fatalf("expected plan id from mcp: %s", raw)
-	}
-
-	// Admin approves plan -> site api now exists!
-	resp, raw = doJSON(t, ts, "POST", "/api/v1/plans/"+createdPlan.ID+"/approve", nil, csrf, cookies)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"applied"`) {
-		t.Fatalf("approve plan failed: %d %s", resp.StatusCode, raw)
-	}
-	resp, raw = doJSON(t, ts, "GET", "/api/v1/sites/api", nil, nil, cookies)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), "api.example.com") {
-		t.Fatalf("expected site api after approval: %d %s", resp.StatusCode, raw)
-	}
-
-	// 7. Security probes: traversal & shell injection & auth dir access
-	resp, _ = doJSON(t, ts, "GET", "/api/v1/files/content?path=../../etc/passwd", nil, nil, cookies)
-	if resp.StatusCode != 403 {
-		t.Fatalf("expected 403 for path traversal, got %d", resp.StatusCode)
-	}
-	resp, _ = doJSON(t, ts, "GET", "/api/v1/files/content?path=auth/admin.json", nil, nil, cookies)
-	if resp.StatusCode != 403 {
-		t.Fatalf("expected 403 for auth dir read, got %d", resp.StatusCode)
-	}
-	resp, _ = doJSON(t, ts, "POST", "/api/v1/console/exec", map[string]string{"command": "uptime; id"}, csrf, cookies)
-	if resp.StatusCode != 403 {
-		t.Fatalf("expected 403 for shell injection in safe mode, got %d", resp.StatusCode)
-	}
-
-	// 8. SPA index served with CSP + gzip + ETag 304 on JS assets
-	resp, raw = doJSON(t, ts, "GET", "/", nil, nil, nil)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), "Keel") || resp.Header.Get("Content-Security-Policy") == "" {
-		t.Fatalf("bad SPA response: status=%d len=%d csp=%q", resp.StatusCode, len(raw), resp.Header.Get("Content-Security-Policy"))
-	}
-	resp, _ = doJSON(t, ts, "GET", "/js/app.js", nil, map[string]string{"Accept-Encoding": "gzip"}, nil)
-	etag := resp.Header.Get("ETag")
-	if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != "gzip" || etag == "" {
-		t.Fatalf("expected gzip + ETag on /js/app.js: status=%d ce=%q etag=%q", resp.StatusCode, resp.Header.Get("Content-Encoding"), etag)
-	}
-	resp, _ = doJSON(t, ts, "GET", "/js/app.js", nil, map[string]string{"If-None-Match": etag}, nil)
-	if resp.StatusCode != http.StatusNotModified {
-		t.Fatalf("expected 304 Not Modified for matching ETag, got %d", resp.StatusCode)
-	}
-
-	// 9. Topology, history, sessions, password rotation, and webhook secret-target guard
-	resp, raw = doJSON(t, ts, "GET", "/api/v1/topology", nil, nil, cookies)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), "drift.example.com") {
-		t.Fatalf("topology failed: %d %s", resp.StatusCode, raw)
-	}
-	resp, raw = doJSON(t, ts, "GET", "/api/v1/host/history", nil, nil, cookies)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), "cpu_percent") {
-		t.Fatalf("host history failed: %d %s", resp.StatusCode, raw)
-	}
-	resp, raw = doJSON(t, ts, "GET", "/api/v1/auth/sessions", nil, nil, cookies)
-	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"current":true`) {
-		t.Fatalf("sessions list failed: %d %s", resp.StatusCode, raw)
-	}
-	resp, raw = doJSON(t, ts, "PUT", "/api/v1/settings", map[string]any{
-		"proxy_engine": "caddy", "bind_addr": "127.0.0.1:18090", "deadman_seconds": 60,
-		"git_sync": true, "language": "zh", "instance_name": "Keel",
-		"webhook_url": "https://hooks.a.example/notify", "webhook_secret": "s3cr3t",
-	}, csrf, cookies)
-	if resp.StatusCode != 200 || strings.Contains(string(raw), "s3cr3t") {
-		t.Fatalf("save webhook settings failed or leaked secret: %d %s", resp.StatusCode, raw)
-	}
-	resp, _ = doJSON(t, ts, "PUT", "/api/v1/settings", map[string]any{
-		"proxy_engine": "caddy", "bind_addr": "127.0.0.1:18090", "deadman_seconds": 60,
-		"git_sync": true, "language": "zh", "instance_name": "Keel",
-		"webhook_url": "https://evil.example/steal", "webhook_secret": "********",
-	}, csrf, cookies)
-	if resp.StatusCode != 400 {
-		t.Fatalf("expected 400 refusing masked secret reuse on changed webhook_url, got %d", resp.StatusCode)
-	}
-	resp, _ = doJSON(t, ts, "POST", "/api/v1/auth/password", map[string]string{
-		"current_password": "SuperStrong!Password", "new_password": "EvenStronger!Password2",
-	}, csrf, cookies)
-	if resp.StatusCode != 200 {
-		t.Fatalf("password change failed: %d", resp.StatusCode)
-	}
-}
-
-func BenchmarkOverviewCached(b *testing.B) {
-	srv, err := New(Config{DataDir: b.TempDir(), BindAddr: "127.0.0.1:18090", Version: "1.0.0"})
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer srv.Close()
-	_, sess, _, err := srv.auth.SetupAdmin("admin", "StrongPass!2026")
-	if err != nil {
-		b.Fatal(err)
-	}
-	h := srv.Handler()
-	req := httptest.NewRequest("GET", "http://keel.local/api/v1/overview", nil)
-	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
-	// Warm caches once.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != 200 {
-			b.Fatalf("unexpected code %d", rec.Code)
+	var out apiResp
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	return rec, out
+}
+
+func setupAdmin(t *testing.T, h http.Handler, setupToken string) (*http.Cookie, string) {
+	t.Helper()
+	payload := map[string]string{
+		"username": "admin",
+		"password": "StrongPassword!2026",
+	}
+	if setupToken != "" {
+		payload["setup_token"] = setupToken
+	}
+	rec, resp := doJSON(t, h, http.MethodPost, "/api/v1/auth/setup", payload, nil, "", "")
+	if rec.Code != http.StatusCreated || !resp.OK {
+		t.Fatalf("setup failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var data struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(resp.Data, &data); err != nil {
+		t.Fatalf("unmarshal setup data: %v", err)
+	}
+	var sess *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sess = c
+			break
 		}
+	}
+	if sess == nil || data.CSRFToken == "" {
+		t.Fatalf("missing session cookie or csrf token")
+	}
+	return sess, data.CSRFToken
+}
+
+func TestFullWorkflowAndSecurityBoundaries(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+
+	// 1. Healthz unauthenticated & un-gzipped even with Accept-Encoding: gzip
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("healthz status=%d", rec.Code)
+	}
+	if rec.Header().Get("Content-Encoding") == "gzip" {
+		t.Fatalf("healthz must not be gzipped")
+	}
+	if rec.Header().Get("X-Request-Id") == "" || rec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing security headers on /healthz")
+	}
+
+	// 2. Setup -> logout CSRF check -> login
+	sess, csrf := setupAdmin(t, h, "")
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/auth/logout", nil, sess, "", "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("logout without CSRF must return 403, got %d", rec.Code)
+	}
+
+	// 3. Site preview, save, drift detect & adopt, revision rollback
+	sitePayload := map[string]any{
+		"name":       "blog",
+		"domains":    []string{"blog.example.com"},
+		"upstream":   "http://127.0.0.1:4321",
+		"auto_https": true,
+		"enabled":    true,
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/sites", sitePayload, sess, "", "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("mutation without CSRF must return 403, got %d", rec.Code)
+	}
+	rec, resp := doJSON(t, h, http.MethodPost, "/api/v1/sites/preview", map[string]any{"site": sitePayload, "action": "create"}, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("preview site failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/sites", sitePayload, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("save site failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var savedSite struct {
+		Revision struct {
+			ID string `json:"id"`
+		} `json:"revision"`
+	}
+	_ = json.Unmarshal(resp.Data, &savedSite)
+
+	// Simulate SSH drift
+	siteAbs := filepath.Join(srv.Store().DataDir(), "sites", "blog.json")
+	origBytes, err := os.ReadFile(siteAbs)
+	if err != nil {
+		t.Fatalf("read blog.json: %v", err)
+	}
+	if err := os.WriteFile(siteAbs, append(origBytes, []byte("\n")...), 0o640); err != nil {
+		t.Fatalf("tamper blog.json: %v", err)
+	}
+	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/drift", nil, sess, "", "")
+	if rec.Code != http.StatusOK || !strings.Contains(string(resp.Data), "sites/blog.json") {
+		t.Fatalf("expected drift on sites/blog.json: %d %s", rec.Code, rec.Body.String())
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/drift/adopt", map[string]string{"path": "sites/blog.json"}, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("adopt drift failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/revisions/"+savedSite.Revision.ID+"/rollback", nil, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rollback failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Firewall apply & confirm
+	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/firewall", nil, sess, "", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get firewall failed: %d", rec.Code)
+	}
+	var fwResp struct {
+		State struct {
+			Revision        int    `json:"revision"`
+			Enabled         bool   `json:"enabled"`
+			DefaultInbound  string `json:"default_inbound"`
+			DefaultOutbound string `json:"default_outbound"`
+			ProtectedPorts  []int  `json:"protected_ports"`
+			Rules           []any  `json:"rules"`
+		} `json:"state"`
+	}
+	_ = json.Unmarshal(resp.Data, &fwResp)
+	rec, _ = doJSON(t, h, http.MethodPut, "/api/v1/firewall", map[string]any{
+		"state":             fwResp.State,
+		"expected_revision": fwResp.State.Revision,
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("apply firewall failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/firewall/confirm", nil, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("confirm firewall failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Token scoping: propose_only, read_only, operator (sessionOnly enforcement!)
+	mkTok := func(name, scope string) string {
+		rec, resp := doJSON(t, h, http.MethodPost, "/api/v1/tokens", map[string]any{
+			"name": name, "scope": scope, "expires_in_days": 30,
+		}, sess, csrf, "")
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create token %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Secret string `json:"secret"`
+		}
+		_ = json.Unmarshal(resp.Data, &out)
+		return out.Secret
+	}
+	proposeTok := mkTok("ai-proposer", "propose_only")
+	opTok := mkTok("ci-operator", "operator")
+	roTok := mkTok("ro-viewer", "read_only")
+	sensTok := mkTok("env-reader", "read_sensitive")
+
+	// propose_only cannot mutate live sites
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/sites", sitePayload, nil, "", proposeTok)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("propose_only must not mutate sites directly, got %d", rec.Code)
+	}
+	// operator token cannot hit session-only endpoints
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/tokens"},
+		{http.MethodPut, "/api/v1/settings"},
+		{http.MethodGet, "/api/v1/users"},
+		{http.MethodPost, "/api/v1/console/exec"},
+		{http.MethodGet, "/api/v1/terminal/ws"},
+	} {
+		rec, resp = doJSON(t, h, tc.method, tc.path, map[string]any{}, nil, "", opTok)
+		if rec.Code != http.StatusForbidden || resp.Error.Code != "session_required" {
+			t.Fatalf("operator token on %s %s expected 403 session_required, got %d %s", tc.method, tc.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Secret .env scoping via stack + file manager
+	_, _ = doJSON(t, h, http.MethodPost, "/api/v1/stacks", map[string]any{
+		"name":         "demo",
+		"compose_yaml": "services:\n  app:\n    image: alpine:3.20\n",
+		"env":          map[string]string{"DB_PASS": "super-secret-value"},
+		"enabled":      true,
+	}, sess, csrf, "")
+	rec, _ = doJSON(t, h, http.MethodGet, "/api/v1/files/content?path=stacks/demo/.env", nil, nil, "", roTok)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("read_only token must not read .env, got %d", rec.Code)
+	}
+	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/files/content?path=stacks/demo/.env", nil, nil, "", sensTok)
+	if rec.Code != http.StatusOK || !strings.Contains(string(resp.Data), "super-secret-value") {
+		t.Fatalf("read_sensitive token should read .env, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Malformed JSON must return 400 (never silently ignored!)
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/backups/run", strings.NewReader("{bad json"))
+	badReq.AddCookie(sess)
+	badReq.Header.Set("X-Keel-CSRF", csrf)
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed JSON on backups/run must return 400, got %d", badRec.Code)
+	}
+
+	// 7. Logs SSE validates source BEFORE sending 200 text/event-stream
+	rec, _ = doJSON(t, h, http.MethodGet, "/api/v1/logs/stream?source=invalid:..", nil, sess, "", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid SSE log source must return 400, got %d", rec.Code)
+	}
+
+	// 8. Console blocks shell injection & Terminal WS returns 403 shell_disabled
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/console/exec", map[string]string{"command": "date; id"}, sess, csrf, "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("console must block shell injection when allow_shell=false, got %d", rec.Code)
+	}
+	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/terminal/ws", nil, sess, "", "")
+	if rec.Code != http.StatusForbidden || resp.Error.Code != "shell_disabled" {
+		t.Fatalf("terminal ws expected 403 shell_disabled, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestNonLoopbackRequiresSetupToken(t *testing.T) {
+	srv := newTestServer(t, func(c *Config) {
+		c.BindAddr = "0.0.0.0:18090"
+	})
+	if srv.SetupToken() == "" {
+		t.Fatalf("expected auto-generated setup token on non-loopback bind")
+	}
+	h := srv.Handler()
+	rec, _ := doJSON(t, h, http.MethodPost, "/api/v1/auth/setup", map[string]string{
+		"username": "admin", "password": "StrongPassword!2026",
+	}, nil, "", "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without setup token, got %d", rec.Code)
+	}
+	setupAdmin(t, h, srv.SetupToken())
+}
+
+func TestFileManagerJailAndConflict(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+	sess, csrf := setupAdmin(t, h, "")
+
+	// Protected & traversal paths must be blocked
+	for _, p := range []string{
+		"../../etc/passwd",
+		"./auth/admin.json",
+		"sites/../auth/admin.json",
+		"secrets/webhook_secret",
+		"settings/config.json",
+		"/etc/passwd",
+	} {
+		rec, _ := doJSON(t, h, http.MethodGet, "/api/v1/files/content?path="+p, nil, sess, "", "")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for path %q, got %d %s", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Symlink escape must be blocked
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(outside, []byte("outside"), 0o600)
+	_ = os.Symlink(outside, filepath.Join(srv.Store().DataDir(), "escape.txt"))
+	rec, _ := doJSON(t, h, http.MethodGet, "/api/v1/files/content?path=escape.txt", nil, sess, "", "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for symlink escape, got %d", rec.Code)
+	}
+
+	// Write -> read -> conflict with stale expected_sha256 -> chmod rejects setuid
+	rec, resp := doJSON(t, h, http.MethodPut, "/api/v1/files/content", map[string]string{
+		"path": "notes/hello.txt", "content": "v1",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("write file failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var wOut struct {
+		SHA256 string `json:"sha256"`
+	}
+	_ = json.Unmarshal(resp.Data, &wOut)
+
+	rec, resp = doJSON(t, h, http.MethodPut, "/api/v1/files/content", map[string]string{
+		"path": "notes/hello.txt", "content": "v2", "expected_sha256": strings.Repeat("0", 64),
+	}, sess, csrf, "")
+	if rec.Code != http.StatusConflict || resp.Error.Code != "revision_conflict" {
+		t.Fatalf("expected 409 revision_conflict, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/files/chmod", map[string]string{
+		"path": "notes/hello.txt", "mode": "4755",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("setuid chmod must be rejected, got %d", rec.Code)
+	}
+
+	// Multipart upload + download
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("path", "notes")
+	fw, _ := mw.CreateFormFile("file", "up.txt")
+	_, _ = fw.Write([]byte("uploaded-data"))
+	_ = mw.Close()
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/files/upload", &buf)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.AddCookie(sess)
+	upReq.Header.Set("X-Keel-CSRF", csrf)
+	upRec := httptest.NewRecorder()
+	h.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("upload failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	if wOut.SHA256 == "" {
+		t.Fatalf("expected sha256 on write")
+	}
+}
+
+func TestFeaturesAndSPAGzipRace(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+	sess, csrf := setupAdmin(t, h, "")
+
+	// Capabilities, dashboard snapshot, metrics history, search, apps
+	for _, path := range []string{
+		"/api/v1/meta/capabilities",
+		"/api/v1/dashboard/snapshot?range=1h",
+		"/api/v1/metrics/history?range=10m",
+		"/api/v1/search?q=nginx",
+		"/api/v1/apps",
+		"/api/v1/apps/nginx",
+		"/api/v1/processes?limit=5",
+		"/api/v1/schedules/preview?expr=*/5+*+*+*+*",
+		"/api/v1/logs/sources",
+	} {
+		rec, resp := doJSON(t, h, http.MethodGet, path, nil, sess, "", "")
+		if rec.Code != http.StatusOK || !resp.OK {
+			t.Fatalf("GET %s failed: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Self-signed cert create -> list -> delete
+	rec, resp := doJSON(t, h, http.MethodPost, "/api/v1/certs/self-signed", map[string]any{
+		"name": "localdev", "hosts": []string{"localhost", "127.0.0.1"}, "days": 30,
+	}, sess, csrf, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("self-signed cert failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var cert struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(resp.Data, &cert)
+	rec, _ = doJSON(t, h, http.MethodDelete, "/api/v1/certs/"+cert.ID, nil, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete cert failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Audit CSV export + users RBAC
+	rec, _ = doJSON(t, h, http.MethodGet, "/api/v1/audit/export?format=csv", nil, sess, "", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/csv") {
+		t.Fatalf("audit csv export failed: %d %s", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/users", map[string]string{
+		"username": "viewer1", "password": "ViewerPassword!1", "role": "viewer",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create user failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec, _ = doJSON(t, h, http.MethodDelete, "/api/v1/users/viewer1", nil, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete user failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Concurrent SPA static requests + 304 must NOT race or emit Content-Encoding: gzip
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/css/app.css", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if etag := rec.Header().Get("ETag"); etag != "" {
+				req2 := httptest.NewRequest(http.MethodGet, "/css/app.css", nil)
+				req2.Header.Set("Accept-Encoding", "gzip")
+				req2.Header.Set("If-None-Match", etag)
+				rec2 := httptest.NewRecorder()
+				h.ServeHTTP(rec2, req2)
+				if rec2.Code == http.StatusNotModified && rec2.Header().Get("Content-Encoding") == "gzip" {
+					t.Errorf("304 response must not set Content-Encoding: gzip")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Missing static asset must return 404 (not 200 index.html)
+	rec, _ = doJSON(t, h, http.MethodGet, "/js/does-not-exist.js", nil, nil, "", "")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing .js asset must return 404, got %d", rec.Code)
+	}
+}
+
+func TestStaticAssetETagFastPath(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+
+	// Initial GET returns 200 with ETag.
+	req := httptest.NewRequest(http.MethodGet, "/css/app.css", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /css/app.css status=%d", rec.Code)
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag header")
+	}
+
+	// Conditional GET returns 304 without gzip or body.
+	req304 := httptest.NewRequest(http.MethodGet, "/css/app.css", nil)
+	req304.Header.Set("If-None-Match", etag)
+	req304.Header.Set("Accept-Encoding", "gzip")
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304, got %d", rec304.Code)
+	}
+	if rec304.Header().Get("ETag") != etag {
+		t.Fatalf("304 missing matching ETag: %q", rec304.Header().Get("ETag"))
+	}
+	if rec304.Header().Get("Content-Encoding") == "gzip" {
+		t.Fatal("304 must not set Content-Encoding: gzip")
+	}
+	if rec304.Body.Len() != 0 {
+		t.Fatalf("304 must have empty body, got %d bytes", rec304.Body.Len())
+	}
+
+	// HEAD returns 200 with ETag, Content-Length, and empty body.
+	reqHead := httptest.NewRequest(http.MethodHead, "/css/app.css", nil)
+	reqHead.Header.Set("Accept-Encoding", "gzip")
+	recHead := httptest.NewRecorder()
+	h.ServeHTTP(recHead, reqHead)
+	if recHead.Code != http.StatusOK {
+		t.Fatalf("HEAD /css/app.css status=%d", recHead.Code)
+	}
+	if recHead.Header().Get("ETag") != etag || recHead.Header().Get("Content-Encoding") == "gzip" {
+		t.Fatalf("HEAD unexpected headers: etag=%q enc=%q", recHead.Header().Get("ETag"), recHead.Header().Get("Content-Encoding"))
+	}
+	if recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD must have empty body, got %d bytes", recHead.Body.Len())
+	}
+}
+
+func TestWSComputeAcceptRFC6455Vector(t *testing.T) {
+	// RFC 6455 Section 1.3 official test vector.
+	got := computeWSAccept("dGhlIHNhbXBsZSBub25jZQ==")
+	want := "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+	if got != want {
+		t.Fatalf("computeWSAccept = %q, want %q", got, want)
 	}
 }

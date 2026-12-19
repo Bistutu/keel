@@ -1,0 +1,187 @@
+package server
+
+import (
+	"context"
+
+	"github.com/Bistutu/keel/internal/alerts"
+	"github.com/Bistutu/keel/internal/backup"
+	"github.com/Bistutu/keel/internal/model"
+	kruntime "github.com/Bistutu/keel/internal/runtime"
+	"github.com/Bistutu/keel/internal/store"
+	"github.com/Bistutu/keel/internal/sysinfo"
+	"github.com/Bistutu/keel/internal/tlsinfo"
+)
+
+func (s *Server) wireMCPProviders() {
+	s.mcp.SetBindAddr(s.cfg.BindAddr)
+	s.mcp.SetMetrics(mcpMetricsAdapter{sampler: s.sampler})
+	s.mcp.SetDocker(mcpDockerAdapter{rt: s.runtime})
+	s.mcp.SetCerts(mcpCertAdapter{srv: s})
+	if s.alerts != nil {
+		s.mcp.SetAlerts(mcpAlertAdapter{engine: s.alerts})
+	}
+	s.mcp.SetCron(mcpCronAdapter{bm: s.backup})
+	s.mcp.SetBackup(mcpBackupAdapter{bm: s.backup})
+}
+
+type mcpMetricsAdapter struct {
+	sampler *sysinfo.Sampler
+}
+
+func (a mcpMetricsAdapter) Latest() model.HostMetrics {
+	return a.sampler.Latest()
+}
+
+func (a mcpMetricsAdapter) HistoryRange(rangeSpec string) []model.MetricPoint {
+	return a.sampler.HistoryRange(rangeSpec)
+}
+
+func (a mcpMetricsAdapter) ListProcesses(limit int, sortBy string) ([]model.ProcessInfo, error) {
+	return sysinfo.ListProcesses(limit, sortBy)
+}
+
+type mcpDockerAdapter struct {
+	rt *kruntime.Manager
+}
+
+func (a mcpDockerAdapter) Info(ctx context.Context) (any, error) {
+	if !a.rt.DockerAvailable() {
+		return map[string]any{"available": false}, nil
+	}
+	return a.rt.DockerInfo(ctx)
+}
+
+func (a mcpDockerAdapter) ListContainers(ctx context.Context, all bool) ([]model.DockerContainer, error) {
+	return a.rt.ListContainers(ctx, all)
+}
+
+func (a mcpDockerAdapter) ListImages(ctx context.Context) ([]model.DockerImage, error) {
+	return a.rt.ListImages(ctx)
+}
+
+func (a mcpDockerAdapter) ListVolumes(ctx context.Context) ([]model.DockerVolume, error) {
+	return a.rt.ListVolumes(ctx)
+}
+
+func (a mcpDockerAdapter) ListNetworks(ctx context.Context) ([]model.DockerNetwork, error) {
+	return a.rt.ListNetworks(ctx)
+}
+
+func (a mcpDockerAdapter) Stats(ctx context.Context) (any, error) {
+	return a.rt.ContainerStats(ctx)
+}
+
+func (a mcpDockerAdapter) ConvertRun(cmd string) (model.ComposeConvertResult, error) {
+	return kruntime.ConvertDockerRun(cmd)
+}
+
+type mcpCertAdapter struct {
+	srv *Server
+}
+
+func (a mcpCertAdapter) ListCerts() []model.CertInfo {
+	managed := a.srv.loadCertMeta()
+	for _, rep := range tlsinfo.DiscoverLocalCerts(tlsinfo.DefaultLocalCertDirs()) {
+		managed = append(managed, reportToCertInfo("local_"+shortHashStr(rep.FingerprintSHA256), rep.Target, rep))
+	}
+	return managed
+}
+
+func (a mcpCertAdapter) GetCert(id string) (model.CertInfo, error) {
+	for _, c := range a.ListCerts() {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return model.CertInfo{}, store.ErrNotFound
+}
+
+type mcpAlertAdapter struct {
+	engine *alerts.Engine
+}
+
+func (a mcpAlertAdapter) ListRules() []model.AlertRule {
+	src := a.engine.ListRules()
+	out := make([]model.AlertRule, 0, len(src))
+	for _, r := range src {
+		out = append(out, model.AlertRule{
+			ID:              r.ID,
+			Name:            r.Name,
+			Type:            r.Type,
+			Threshold:       r.Threshold,
+			ForSeconds:      r.ForSeconds,
+			CooldownMinutes: r.CooldownMinutes,
+			QuietHours:      r.QuietHours,
+			Severity:        r.Severity,
+			ChannelIDs:      r.ChannelIDs,
+			Enabled:         r.Enabled,
+		})
+	}
+	return out
+}
+
+func (a mcpAlertAdapter) ListChannels() []model.AlertChannel {
+	src := a.engine.ListChannels()
+	out := make([]model.AlertChannel, 0, len(src))
+	for _, c := range src {
+		out = append(out, model.AlertChannel{
+			ID:        c.ID,
+			Name:      c.Name,
+			Kind:      c.Type,
+			URL:       c.TargetURL,
+			ChatID:    c.ChatID,
+			HasSecret: c.HasSecret,
+			Enabled:   c.Enabled,
+		})
+	}
+	return out
+}
+
+func (a mcpAlertAdapter) ListEvents(limit int) []model.AlertEvent {
+	src := a.engine.ListEvents(limit)
+	out := make([]model.AlertEvent, 0, len(src))
+	for _, e := range src {
+		out = append(out, model.AlertEvent{
+			ID:        e.ID,
+			RuleID:    e.RuleID,
+			Severity:  e.Severity,
+			Title:     e.RuleName,
+			Detail:    e.Message,
+			Status:    e.Status,
+			CreatedAt: e.Timestamp,
+		})
+	}
+	return out
+}
+
+type mcpCronAdapter struct {
+	bm *backup.Manager
+}
+
+func (a mcpCronAdapter) ListSchedules() ([]model.ScheduleTask, error) {
+	return a.bm.ListSchedules()
+}
+
+func (a mcpCronAdapter) ListRuns(taskID string, limit int) ([]model.ScheduleRun, error) {
+	return a.bm.ListScheduleRuns(taskID, limit)
+}
+
+type mcpBackupAdapter struct {
+	bm *backup.Manager
+}
+
+func (a mcpBackupAdapter) ListPolicies() ([]model.BackupPolicy, error) {
+	return a.bm.ListPolicies()
+}
+
+func (a mcpBackupAdapter) ListArchives() ([]model.BackupArchive, error) {
+	return a.bm.ListArchives()
+}
+
+func (a mcpBackupAdapter) VerifyArchive(id, passphrase string) (bool, string, error) {
+	return a.bm.VerifyArchive(id, passphrase)
+}
+
+func (a mcpBackupAdapter) PreviewRestore(id, passphrase string) (model.RestorePreview, error) {
+	return a.bm.PreviewRestore(id, passphrase)
+}

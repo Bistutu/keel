@@ -1,7 +1,10 @@
 package server
 
 import (
+	"bufio"
 	"compress/gzip"
+	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -13,18 +16,23 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
+	"os"
 	"path"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/backup"
-	"github.com/Bistutu/keel/internal/diff"
 	"github.com/Bistutu/keel/internal/firewall"
 	"github.com/Bistutu/keel/internal/mcp"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/netguard"
 	"github.com/Bistutu/keel/internal/plans"
 	"github.com/Bistutu/keel/internal/proxy"
 	"github.com/Bistutu/keel/internal/runtime"
@@ -42,70 +50,36 @@ type Config struct {
 	AllowShell     bool
 	DeadmanSeconds int
 	Version        string
+	SetupToken     string
 }
 
 type Server struct {
-	cfg      Config
-	store    *store.Store
-	auth     *auth.Manager
-	proxy    *proxy.Manager
-	runtime  *runtime.Manager
-	firewall *firewall.Manager
-	backup   *backup.Manager
-	plans    *plans.Manager
-	mcp      *mcp.Server
-	sampler  *sysinfo.Sampler
-	mux      *http.ServeMux
-	limiter  *loginLimiter
-	assetSum map[string]string
+	cfg        Config
+	setupToken string
+	store      *store.Store
+	auth       *auth.Manager
+	proxy      *proxy.Manager
+	runtime    *runtime.Manager
+	firewall   *firewall.Manager
+	backup     *backup.Manager
+	alerts     *alerts.Engine
+	plans      *plans.Manager
+	mcp        *mcp.Server
+	sampler    *sysinfo.Sampler
+	terminals  *terminalRegistry
+	mux        *http.ServeMux
+	limiter    *auth.LoginGuard
+	assetOnce  sync.Once
+	assetSum   map[string]string
 }
 
-type loginLimiter struct {
-	mu       sync.Mutex
-	failures map[string]loginAttempt
-}
+type ctxKey string
 
-type loginAttempt struct {
-	count int
-	until time.Time
-}
-
-func newLoginLimiter() *loginLimiter {
-	return &loginLimiter{failures: make(map[string]loginAttempt)}
-}
-
-func (l *loginLimiter) allow(ip string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	a, ok := l.failures[ip]
-	if !ok {
-		return true
-	}
-	if time.Now().After(a.until) {
-		delete(l.failures, ip)
-		return true
-	}
-	return a.count < 8
-}
-
-func (l *loginLimiter) recordFail(ip string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	a := l.failures[ip]
-	a.count++
-	if a.count >= 5 {
-		a.until = time.Now().Add(time.Duration(a.count-4) * 15 * time.Second)
-	} else {
-		a.until = time.Now().Add(time.Minute)
-	}
-	l.failures[ip] = a
-}
-
-func (l *loginLimiter) reset(ip string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.failures, ip)
-}
+const (
+	ctxClientIPKey  ctxKey = "keel_client_ip"
+	ctxHTTPSKey     ctxKey = "keel_is_https"
+	ctxRequestIDKey ctxKey = "keel_req_id"
+)
 
 func New(cfg Config) (*Server, error) {
 	if cfg.DataDir == "" {
@@ -118,7 +92,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.DeadmanSeconds = 60
 	}
 	if cfg.Version == "" {
-		cfg.Version = "1.0.0"
+		cfg.Version = "1.0.1"
 	}
 
 	st, err := store.New(cfg.DataDir)
@@ -126,45 +100,194 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	am := auth.New(st)
+	if settings, sErr := st.LoadSettings(); sErr == nil {
+		ttl := time.Duration(settings.SessionTTLMinutes) * time.Minute
+		idle := time.Duration(settings.SessionIdleMinutes) * time.Minute
+		if ttl > 0 || idle > 0 {
+			am.SetSessionPolicy(ttl, idle)
+		}
+	}
 	pr := proxy.New(st)
 	rt := runtime.New(st)
 	fw := firewall.New(st)
 	bm := backup.New(st)
+	bm.SetAllowShell(cfg.AllowShell)
 	pm := plans.New(st, pr, rt, fw)
 	mc := mcp.New(st, pr, rt, fw, pm, cfg.Version, cfg.BindAddr)
+
+	al, err := alerts.New(alerts.Options{
+		DataDir:        st.DataDir(),
+		HTTPClient:     netguard.NewSafeClient(10*time.Second, false),
+		SecretResolver: st.GetSecret,
+	})
+	if err != nil {
+		return nil, err
+	}
+	bm.SetEventCallback(func(kind, target, detail string) {
+		if kind == "backup_failed" && al != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = al.Evaluate(ctx, alerts.Snapshot{BackupFailed: true})
+		}
+	})
+
 	sampler := sysinfo.NewSampler()
 	sampler.Start(3 * time.Second)
 	bm.StartScheduler()
 
-	s := &Server{
-		cfg:      cfg,
-		store:    st,
-		auth:     am,
-		proxy:    pr,
-		runtime:  rt,
-		firewall: fw,
-		backup:   bm,
-		plans:    pm,
-		mcp:      mc,
-		sampler:  sampler,
-		mux:      http.NewServeMux(),
-		limiter:  newLoginLimiter(),
-		assetSum: make(map[string]string),
+	setupTok := strings.TrimSpace(cfg.SetupToken)
+	if setupTok == "" {
+		setupTok = strings.TrimSpace(os.Getenv("KEEL_SETUP_TOKEN"))
 	}
+	if setupTok == "" && sysinfo.IsNonLoopbackBind(cfg.BindAddr) && !am.IsInitialized() {
+		var buf [16]byte
+		if _, rErr := rand.Read(buf[:]); rErr == nil {
+			setupTok = hex.EncodeToString(buf[:])
+			fmt.Fprintf(os.Stderr, "[keel] non-loopback bind detected on uninitialized node; one-time setup token: %s\n", setupTok)
+		}
+	}
+
+	s := &Server{
+		cfg:        cfg,
+		setupToken: setupTok,
+		store:      st,
+		auth:       am,
+		proxy:      pr,
+		runtime:    rt,
+		firewall:   fw,
+		backup:     bm,
+		alerts:     al,
+		plans:      pm,
+		mcp:        mc,
+		sampler:    sampler,
+		terminals:  newTerminalRegistry(),
+		mux:        http.NewServeMux(),
+		limiter:    auth.NewLoginGuard(2048),
+	}
+	pr.SetCertResolver(s.resolveCertPaths)
+	s.wireMCPProviders()
+	s.precomputeAssetETags()
 	s.registerRoutes()
 	return s, nil
 }
 
 func (s *Server) Store() *store.Store { return s.store }
+func (s *Server) SetupToken() string  { return s.setupToken }
+
 func (s *Server) Close() error {
+	s.terminals.closeAll()
 	s.sampler.Close()
 	s.backup.Close()
 	s.firewall.Close()
+	_ = s.auth.Close()
+	_ = s.store.Close()
 	return nil
 }
 
 func (s *Server) Handler() http.Handler {
-	return securityHeaders(gzipMiddleware(s.mux))
+	return requestIDMiddleware(
+		recoverJSON(
+			securityHeaders(
+				s.trustedProxyMiddleware(
+					conditionalGzip(s.mux),
+				),
+			),
+		),
+	)
+}
+
+func (s *Server) resolveCertPaths(certID string) (certPath, keyPath string, ok bool) {
+	if certID == "" || strings.ContainsAny(certID, "/\\.") {
+		return "", "", false
+	}
+	certAbs, err1 := s.store.SafePath("certs/public/" + certID + ".pem")
+	keyAbs, err2 := s.store.SafePath("certs/private/" + certID + ".key")
+	if err1 != nil || err2 != nil {
+		return "", "", false
+	}
+	if _, err := os.Stat(certAbs); err != nil {
+		return "", "", false
+	}
+	if _, err := os.Stat(keyAbs); err != nil {
+		return "", "", false
+	}
+	return certAbs, keyAbs, true
+}
+
+func (s *Server) precomputeAssetETags() {
+	s.assetOnce.Do(func() {
+		sums := make(map[string]string)
+		dist := web.DistFS()
+		_ = fs.WalkDir(dist, ".", func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			data, rErr := fs.ReadFile(dist, p)
+			if rErr != nil {
+				return nil
+			}
+			h := sha256.Sum256(data)
+			sums[p] = `W/"` + hex.EncodeToString(h[:8]) + `"`
+			return nil
+		})
+		s.assetSum = sums
+	})
+}
+
+// ---- Middleware ----
+
+func requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf [8]byte
+		_, _ = rand.Read(buf[:])
+		rid := "req_" + hex.EncodeToString(buf[:])
+		w.Header().Set("X-Request-Id", rid)
+		ctx := context.WithValue(r.Context(), ctxRequestIDKey, rid)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func recoverJSON(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				fmt.Fprintf(os.Stderr, "[keel] panic handling %s %s: %v\n", r.Method, r.URL.Path, rec)
+				writeErr(w, http.StatusInternalServerError, "internal_error", "internal server error")
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) trustedProxyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteHost := splitHost(r.RemoteAddr)
+		ip := remoteHost
+		isHTTPS := r.TLS != nil
+		if settings, err := s.store.LoadSettings(); err == nil && len(settings.TrustedProxies) > 0 {
+			if ipInCIDRs(remoteHost, settings.TrustedProxies) {
+				if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+					first := strings.TrimSpace(strings.Split(xff, ",")[0])
+					if _, pErr := netip.ParseAddr(first); pErr == nil {
+						ip = first
+					}
+				} else if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+					if _, pErr := netip.ParseAddr(xri); pErr == nil {
+						ip = xri
+					}
+				}
+				if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+					isHTTPS = true
+				}
+			}
+		}
+		if isHTTPS {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		ctx := context.WithValue(r.Context(), ctxClientIPKey, ip)
+		ctx = context.WithValue(ctx, ctxHTTPSKey, isHTTPS)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 var gzipPool = sync.Pool{
@@ -176,34 +299,114 @@ var gzipPool = sync.Pool{
 
 type gzipResponseWriter struct {
 	http.ResponseWriter
-	gz *gzip.Writer
+	gz          *gzip.Writer
+	wroteHeader bool
+	bypass      bool
 }
 
-func (g *gzipResponseWriter) Write(p []byte) (int, error) { return g.gz.Write(p) }
+func (g *gzipResponseWriter) shouldBypass(status int) bool {
+	if status == http.StatusNoContent || status == http.StatusNotModified || (status >= 100 && status < 200) {
+		return true
+	}
+	if g.Header().Get("Content-Encoding") != "" {
+		return true
+	}
+	ct := strings.ToLower(g.Header().Get("Content-Type"))
+	switch {
+	case strings.HasPrefix(ct, "text/event-stream"),
+		strings.HasPrefix(ct, "application/octet-stream"),
+		strings.HasPrefix(ct, "application/gzip"),
+		strings.HasPrefix(ct, "application/zip"),
+		strings.HasPrefix(ct, "image/png"),
+		strings.HasPrefix(ct, "image/jpeg"),
+		strings.HasPrefix(ct, "image/webp"),
+		strings.HasPrefix(ct, "font/"):
+		return true
+	}
+	return false
+}
+
+func (g *gzipResponseWriter) WriteHeader(status int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if g.shouldBypass(status) {
+		g.bypass = true
+		g.ResponseWriter.WriteHeader(status)
+		return
+	}
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.Header().Del("Content-Length")
+	g.ResponseWriter.WriteHeader(status)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		if g.Header().Get("Content-Type") == "" {
+			g.Header().Set("Content-Type", http.DetectContentType(p))
+		}
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.bypass {
+		return g.ResponseWriter.Write(p)
+	}
+	if g.gz == nil {
+		g.gz = gzipPool.Get().(*gzip.Writer)
+		g.gz.Reset(g.ResponseWriter)
+	}
+	return g.gz.Write(p)
+}
+
 func (g *gzipResponseWriter) Flush() {
-	_ = g.gz.Flush()
+	if g.gz != nil && !g.bypass {
+		_ = g.gz.Flush()
+	}
 	if f, ok := g.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
 }
 
-func gzipMiddleware(next http.Handler) http.Handler {
+func (g *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	hj, ok := g.ResponseWriter.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("hijacking unsupported")
+	}
+	g.bypass = true
+	return hj.Hijack()
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *gzipResponseWriter) close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		gzipPool.Put(g.gz)
+		g.gz = nil
+	}
+}
+
+func conditionalGzip(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
-			strings.HasPrefix(r.URL.Path, "/api/v1/logs/stream") ||
-			strings.HasSuffix(r.URL.Path, "/download") {
+		p := r.URL.Path
+		if r.Method == http.MethodHead ||
+			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
+			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
+			p == "/healthz" ||
+			p == "/api/v1/logs/stream" ||
+			p == "/api/v1/terminal/ws" ||
+			strings.HasSuffix(p, "/download") ||
+			strings.HasSuffix(p, "/upload") ||
+			strings.HasSuffix(p, "/export") {
 			next.ServeHTTP(w, r)
 			return
 		}
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Add("Vary", "Accept-Encoding")
-		gz := gzipPool.Get().(*gzip.Writer)
-		gz.Reset(w)
-		defer func() {
-			_ = gz.Close()
-			gzipPool.Put(gz)
-		}()
-		next.ServeHTTP(&gzipResponseWriter{ResponseWriter: w, gz: gz}, r)
+		gw := &gzipResponseWriter{ResponseWriter: w}
+		defer gw.close()
+		next.ServeHTTP(gw, r)
 	})
 }
 
@@ -212,15 +415,18 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
 
+// ---- Routes ----
+
 func (s *Server) registerRoutes() {
 	m := s.mux
 
-	// Liveness (unauthenticated)
+	// Liveness (unauthenticated, un-gzipped)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -251,19 +457,26 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("DELETE /api/v1/auth/sessions/{id}", s.withAuth(model.ScopeOperator, true, s.handleRevokeSession))
 	m.HandleFunc("POST /api/v1/auth/sessions/revoke-others", s.withAuth(model.ScopeOperator, true, s.handleRevokeOtherSessions))
 
-	// Tokens
-	m.HandleFunc("GET /api/v1/tokens", s.withAuth(model.ScopeOperator, false, s.handleListTokens))
-	m.HandleFunc("POST /api/v1/tokens", s.withAuth(model.ScopeOperator, false, s.handleCreateToken))
-	m.HandleFunc("DELETE /api/v1/tokens/{id}", s.withAuth(model.ScopeOperator, false, s.handleRevokeToken))
+	// Users (admin-only, session-only)
+	m.HandleFunc("GET /api/v1/users", s.withAuth(model.ScopeOperator, true, s.handleListUsers))
+	m.HandleFunc("POST /api/v1/users", s.withAuth(model.ScopeOperator, true, s.handleCreateUser))
+	m.HandleFunc("DELETE /api/v1/users/{username}", s.withAuth(model.ScopeOperator, true, s.handleDeleteUser))
 
-	// Overview, metrics, history, topology
+	// Tokens (session-only so compromised API tokens cannot mint persistent tokens!)
+	m.HandleFunc("GET /api/v1/tokens", s.withAuth(model.ScopeOperator, true, s.handleListTokens))
+	m.HandleFunc("POST /api/v1/tokens", s.withAuth(model.ScopeOperator, true, s.handleCreateToken))
+	m.HandleFunc("DELETE /api/v1/tokens/{id}", s.withAuth(model.ScopeOperator, true, s.handleRevokeToken))
+
+	// UX Batch, Capabilities, Metrics, Search & Topology
+	m.HandleFunc("GET /api/v1/meta/capabilities", s.withAuth(model.ScopeReadOnly, false, s.handleCapabilities))
+	m.HandleFunc("GET /api/v1/dashboard/snapshot", s.withAuth(model.ScopeReadOnly, false, s.handleDashboardSnapshot))
+	m.HandleFunc("GET /api/v1/metrics/history", s.withAuth(model.ScopeReadOnly, false, s.handleMetricsHistory))
+	m.HandleFunc("GET /api/v1/search", s.withAuth(model.ScopeReadOnly, false, s.handleGlobalSearch))
 	m.HandleFunc("GET /api/v1/overview", s.withAuth(model.ScopeReadOnly, false, s.handleOverview))
 	m.HandleFunc("GET /api/v1/host/metrics", s.withAuth(model.ScopeReadOnly, false, func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 		writeOK(w, http.StatusOK, s.sampler.Latest())
 	}))
-	m.HandleFunc("GET /api/v1/host/history", s.withAuth(model.ScopeReadOnly, false, func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-		writeOK(w, http.StatusOK, s.sampler.History())
-	}))
+	m.HandleFunc("GET /api/v1/host/history", s.withAuth(model.ScopeReadOnly, false, s.handleMetricsHistory))
 	m.HandleFunc("GET /api/v1/topology", s.withAuth(model.ScopeReadOnly, false, s.handleTopology))
 
 	// Sites
@@ -287,6 +500,28 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/stacks/{name}/adopt", s.withAuth(model.ScopeOperator, false, s.handleStackAdopt))
 	m.HandleFunc("GET /api/v1/stacks/{name}/env", s.withAuth(model.ScopeReadSensitive, false, s.handleGetStackSecretEnv))
 
+	// App Store (offline embedded catalog)
+	m.HandleFunc("GET /api/v1/apps", s.withAuth(model.ScopeReadOnly, false, s.handleListApps))
+	m.HandleFunc("GET /api/v1/apps/{id}", s.withAuth(model.ScopeReadOnly, false, s.handleGetApp))
+	m.HandleFunc("POST /api/v1/apps/{id}/preview", s.withAuth(model.ScopeReadOnly, false, s.handlePreviewApp))
+	m.HandleFunc("POST /api/v1/apps/{id}/deploy", s.withAuth(model.ScopeProposeOnly, false, s.handleDeployApp))
+
+	// Docker Explorer & `docker run` converter
+	m.HandleFunc("GET /api/v1/docker/info", s.withAuth(model.ScopeReadOnly, false, s.handleDockerInfo))
+	m.HandleFunc("GET /api/v1/docker/containers", s.withAuth(model.ScopeReadOnly, false, s.handleDockerContainers))
+	m.HandleFunc("GET /api/v1/docker/containers/{id}/inspect", s.withAuth(model.ScopeReadOnly, false, s.handleDockerContainerInspect))
+	m.HandleFunc("POST /api/v1/docker/containers/{id}/{action}", s.withAuth(model.ScopeOperator, false, s.handleDockerContainerAction))
+	m.HandleFunc("GET /api/v1/docker/stats", s.withAuth(model.ScopeReadOnly, false, s.handleDockerStats))
+	m.HandleFunc("GET /api/v1/docker/images", s.withAuth(model.ScopeReadOnly, false, s.handleDockerImages))
+	m.HandleFunc("POST /api/v1/docker/images/pull", s.withAuth(model.ScopeOperator, false, s.handleDockerPullImage))
+	m.HandleFunc("DELETE /api/v1/docker/images/{id}", s.withAuth(model.ScopeOperator, false, s.handleDockerRemoveImage))
+	m.HandleFunc("GET /api/v1/docker/volumes", s.withAuth(model.ScopeReadOnly, false, s.handleDockerVolumes))
+	m.HandleFunc("DELETE /api/v1/docker/volumes/{name}", s.withAuth(model.ScopeOperator, false, s.handleDockerRemoveVolume))
+	m.HandleFunc("GET /api/v1/docker/networks", s.withAuth(model.ScopeReadOnly, false, s.handleDockerNetworks))
+	m.HandleFunc("GET /api/v1/docker/df", s.withAuth(model.ScopeReadOnly, false, s.handleDockerDF))
+	m.HandleFunc("POST /api/v1/docker/prune", s.withAuth(model.ScopeOperator, true, s.handleDockerPrune))
+	m.HandleFunc("POST /api/v1/docker/convert", s.withAuth(model.ScopeReadOnly, false, s.handleDockerConvert))
+
 	// Native systemd services
 	m.HandleFunc("GET /api/v1/services", s.withAuth(model.ScopeReadOnly, false, s.handleListServices))
 	m.HandleFunc("POST /api/v1/services/preview", s.withAuth(model.ScopeReadOnly, false, s.handlePreviewService))
@@ -295,6 +530,13 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("PUT /api/v1/services/{name}", s.withAuth(model.ScopeOperator, false, s.handleSaveService))
 	m.HandleFunc("DELETE /api/v1/services/{name}", s.withAuth(model.ScopeOperator, false, s.handleDeleteService))
 	m.HandleFunc("POST /api/v1/services/{name}/action", s.withAuth(model.ScopeOperator, false, s.handleServiceAction))
+
+	// SSL/TLS Certificates
+	m.HandleFunc("GET /api/v1/certs", s.withAuth(model.ScopeReadOnly, false, s.handleListCerts))
+	m.HandleFunc("POST /api/v1/certs/inspect", s.withAuth(model.ScopeReadOnly, false, s.handleInspectCert))
+	m.HandleFunc("POST /api/v1/certs/import", s.withAuth(model.ScopeOperator, true, s.handleImportCert))
+	m.HandleFunc("POST /api/v1/certs/self-signed", s.withAuth(model.ScopeOperator, false, s.handleGenerateSelfSignedCert))
+	m.HandleFunc("DELETE /api/v1/certs/{id}", s.withAuth(model.ScopeOperator, false, s.handleDeleteCert))
 
 	// Firewall
 	m.HandleFunc("GET /api/v1/firewall", s.withAuth(model.ScopeReadOnly, false, s.handleGetFirewall))
@@ -309,8 +551,9 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/plans/{id}", s.withAuth(model.ScopeReadOnly, false, s.handleGetPlan))
 	m.HandleFunc("POST /api/v1/plans/{id}/approve", s.withAuth(model.ScopeOperator, false, s.handleApprovePlan))
 	m.HandleFunc("POST /api/v1/plans/{id}/reject", s.withAuth(model.ScopeOperator, false, s.handleRejectPlan))
+	m.HandleFunc("POST /api/v1/plans/{id}/rollback", s.withAuth(model.ScopeOperator, false, s.handleRollbackPlan))
 
-	// Revisions, Drift, Audit
+	// Revisions, Drift, Audit & Export
 	m.HandleFunc("GET /api/v1/revisions", s.withAuth(model.ScopeReadOnly, false, s.handleListRevisions))
 	m.HandleFunc("GET /api/v1/revisions/{id}", s.withAuth(model.ScopeReadOnly, false, s.handleGetRevision))
 	m.HandleFunc("GET /api/v1/revisions/{id}/diff", s.withAuth(model.ScopeReadOnly, false, s.handleDiffRevision))
@@ -318,6 +561,24 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/drift", s.withAuth(model.ScopeReadOnly, false, s.handleListDrift))
 	m.HandleFunc("POST /api/v1/drift/adopt", s.withAuth(model.ScopeOperator, false, s.handleAdoptDrift))
 	m.HandleFunc("GET /api/v1/audit", s.withAuth(model.ScopeReadOnly, false, s.handleListAudit))
+	m.HandleFunc("GET /api/v1/audit/export", s.withAuth(model.ScopeOperator, true, s.handleExportAudit))
+
+	// Alerts & Notifications
+	m.HandleFunc("GET /api/v1/alerts/rules", s.withAuth(model.ScopeReadOnly, false, s.handleListAlertRules))
+	m.HandleFunc("POST /api/v1/alerts/rules", s.withAuth(model.ScopeOperator, false, s.handleSaveAlertRule))
+	m.HandleFunc("PUT /api/v1/alerts/rules/{id}", s.withAuth(model.ScopeOperator, false, s.handleSaveAlertRule))
+	m.HandleFunc("DELETE /api/v1/alerts/rules/{id}", s.withAuth(model.ScopeOperator, false, s.handleDeleteAlertRule))
+	m.HandleFunc("GET /api/v1/alerts/channels", s.withAuth(model.ScopeReadOnly, false, s.handleListAlertChannels))
+	m.HandleFunc("POST /api/v1/alerts/channels", s.withAuth(model.ScopeOperator, true, s.handleSaveAlertChannel))
+	m.HandleFunc("DELETE /api/v1/alerts/channels/{id}", s.withAuth(model.ScopeOperator, true, s.handleDeleteAlertChannel))
+	m.HandleFunc("POST /api/v1/alerts/channels/{id}/test", s.withAuth(model.ScopeOperator, true, s.handleTestAlertChannel))
+	m.HandleFunc("GET /api/v1/alerts/history", s.withAuth(model.ScopeReadOnly, false, s.handleAlertHistory))
+	m.HandleFunc("GET /api/v1/alerts/state", s.withAuth(model.ScopeReadOnly, false, s.handleAlertState))
+
+	// Processes & OS Updates
+	m.HandleFunc("GET /api/v1/processes", s.withAuth(model.ScopeReadOnly, false, s.handleListProcesses))
+	m.HandleFunc("POST /api/v1/processes/{pid}/signal", s.withAuth(model.ScopeOperator, true, s.handleSignalProcess))
+	m.HandleFunc("GET /api/v1/system/updates", s.withAuth(model.ScopeReadOnly, false, s.handleOSUpdates))
 
 	// Backups & Schedules
 	m.HandleFunc("GET /api/v1/backups/policies", s.withAuth(model.ScopeReadOnly, false, s.handleListPolicies))
@@ -331,25 +592,40 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("DELETE /api/v1/backups/archives/{id}", s.withAuth(model.ScopeOperator, false, s.handleDeleteArchive))
 
 	m.HandleFunc("GET /api/v1/schedules", s.withAuth(model.ScopeReadOnly, false, s.handleListSchedules))
+	m.HandleFunc("GET /api/v1/schedules/preview", s.withAuth(model.ScopeReadOnly, false, s.handleSchedulePreview))
 	m.HandleFunc("POST /api/v1/schedules", s.withAuth(model.ScopeOperator, false, s.handleSaveSchedule))
 	m.HandleFunc("PUT /api/v1/schedules/{id}", s.withAuth(model.ScopeOperator, false, s.handleSaveSchedule))
+	m.HandleFunc("GET /api/v1/schedules/{id}/runs", s.withAuth(model.ScopeReadOnly, false, s.handleScheduleRuns))
 	m.HandleFunc("POST /api/v1/schedules/{id}/run", s.withAuth(model.ScopeOperator, true, s.handleRunSchedule))
 	m.HandleFunc("DELETE /api/v1/schedules/{id}", s.withAuth(model.ScopeOperator, false, s.handleDeleteSchedule))
 
-	// Jailed File Browser / Editor
+	// Jailed File Manager
+	m.HandleFunc("GET /api/v1/files/roots", s.withAuth(model.ScopeReadOnly, false, s.handleFileRoots))
 	m.HandleFunc("GET /api/v1/files", s.withAuth(model.ScopeReadOnly, false, s.handleListFiles))
+	m.HandleFunc("GET /api/v1/files/stat", s.withAuth(model.ScopeReadOnly, false, s.handleFileStat))
 	m.HandleFunc("GET /api/v1/files/content", s.withAuth(model.ScopeReadOnly, false, s.handleReadFile))
 	m.HandleFunc("POST /api/v1/files/preview", s.withAuth(model.ScopeReadOnly, false, s.handlePreviewFile))
 	m.HandleFunc("PUT /api/v1/files/content", s.withAuth(model.ScopeOperator, false, s.handleWriteFile))
+	m.HandleFunc("POST /api/v1/files/mkdir", s.withAuth(model.ScopeOperator, false, s.handleFileMkdir))
+	m.HandleFunc("POST /api/v1/files/rename", s.withAuth(model.ScopeOperator, false, s.handleFileRename))
+	m.HandleFunc("POST /api/v1/files/chmod", s.withAuth(model.ScopeOperator, true, s.handleFileChmod))
+	m.HandleFunc("DELETE /api/v1/files", s.withAuth(model.ScopeOperator, false, s.handleFileDelete))
+	m.HandleFunc("POST /api/v1/files/upload", s.withAuth(model.ScopeOperator, false, s.handleFileUpload))
+	m.HandleFunc("GET /api/v1/files/download", s.withAuth(model.ScopeReadOnly, false, s.handleFileDownload))
+	m.HandleFunc("GET /api/v1/files/search", s.withAuth(model.ScopeReadOnly, false, s.handleFileSearch))
 
-	// Logs & SSE & Console
+	// Logs (Delta SSE) & Console & Terminal WS
+	m.HandleFunc("GET /api/v1/logs/sources", s.withAuth(model.ScopeReadOnly, false, s.handleLogSources))
 	m.HandleFunc("GET /api/v1/logs/tail", s.withAuth(model.ScopeReadOnly, false, s.handleTailLogs))
 	m.HandleFunc("GET /api/v1/logs/stream", s.withAuth(model.ScopeReadOnly, false, s.handleStreamLogs))
+	m.HandleFunc("GET /api/v1/logs/download", s.withAuth(model.ScopeOperator, false, s.handleDownloadLogs))
 	m.HandleFunc("POST /api/v1/console/exec", s.withAuth(model.ScopeOperator, true, s.handleConsoleExec))
+	m.HandleFunc("GET /api/v1/terminal/ws", s.withAuth(model.ScopeOperator, true, s.handleTerminalWS))
+	m.HandleFunc("GET /api/v1/terminal/sessions", s.withAuth(model.ScopeOperator, true, s.handleTerminalSessions))
 
-	// Settings
+	// Settings (PUT is session-only!)
 	m.HandleFunc("GET /api/v1/settings", s.withAuth(model.ScopeReadOnly, false, s.handleGetSettings))
-	m.HandleFunc("PUT /api/v1/settings", s.withAuth(model.ScopeOperator, false, s.handleSaveSettings))
+	m.HandleFunc("PUT /api/v1/settings", s.withAuth(model.ScopeOperator, true, s.handleSaveSettings))
 
 	// SPA Static files
 	m.HandleFunc("GET /", s.handleSPA)
@@ -364,12 +640,12 @@ func (s *Server) withAuth(requiredScope string, sessionOnly bool, next authedHan
 		var ok bool
 		if raw := bearerToken(r); raw != "" {
 			if sessionOnly {
-				writeErr(w, http.StatusForbidden, "session_required", "this action requires an interactive administrator session")
+				writeErr(w, http.StatusForbidden, "session_required", "this action requires an interactive browser session")
 				return
 			}
 			id, ok = s.auth.ValidateAPIToken(raw)
 			if !ok {
-				writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid API token")
+				writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid or expired API token")
 				return
 			}
 		} else {
@@ -397,7 +673,7 @@ func (s *Server) withAuth(requiredScope string, sessionOnly bool, next authedHan
 				Status:  "denied",
 				Summary: fmt.Sprintf("scope %q denied (requires %q)", id.Scope, requiredScope),
 			})
-			writeErr(w, http.StatusForbidden, "forbidden", fmt.Sprintf("requires scope %s", requiredScope))
+			writeErr(w, http.StatusForbidden, "scope_denied", fmt.Sprintf("requires scope %s", requiredScope))
 			return
 		}
 		next(w, r, id)
@@ -411,30 +687,48 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil {
 		if id, ok := s.auth.ValidateSession(c.Value); ok {
 			u, _ := s.auth.UserSummary()
+			role := id.Role
+			if role == "" {
+				role = model.RoleAdmin
+			}
 			writeOK(w, http.StatusOK, map[string]any{
-				"initialized":   initialized,
-				"authenticated": true,
-				"user":          u.Username,
-				"totp_enabled":  u.TOTPEnabled,
-				"csrf_token":    id.CSRFToken,
-				"scope":         id.Scope,
+				"initialized":          initialized,
+				"authenticated":        true,
+				"user":                 id.Username,
+				"role":                 role,
+				"totp_enabled":         u.TOTPEnabled,
+				"csrf_token":           id.CSRFToken,
+				"scope":                id.Scope,
+				"setup_token_required": !initialized && s.setupToken != "",
 			})
 			return
 		}
 	}
 	writeOK(w, http.StatusOK, map[string]any{
-		"initialized":   initialized,
-		"authenticated": false,
+		"initialized":          initialized,
+		"authenticated":        false,
+		"setup_token_required": !initialized && s.setupToken != "",
 	})
 }
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Username string `json:"username"`
-		Password string `json:"password"`
+		Username   string `json:"username"`
+		Password   string `json:"password"`
+		SetupToken string `json:"setup_token"`
 	}
 	if !decodeStrict(w, r, &req) {
 		return
+	}
+	if s.setupToken != "" {
+		got := strings.TrimSpace(req.SetupToken)
+		if got == "" {
+			got = strings.TrimSpace(r.Header.Get("X-Keel-Setup-Token"))
+		}
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.setupToken)) != 1 {
+			writeErr(w, http.StatusForbidden, "setup_token_invalid", "valid KEEL_SETUP_TOKEN required to initialize non-loopback panel")
+			return
+		}
 	}
 	summary, rawSess, id, err := s.auth.SetupAdmin(req.Username, req.Password)
 	if err != nil {
@@ -445,7 +739,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "setup_failed", err.Error())
 		return
 	}
-	setSessionCookie(w, rawSess, r)
+	s.setSessionCookie(w, rawSess, r)
 	_ = s.store.AppendAudit(model.AuditEvent{
 		Actor: summary.Username, Source: "web", Action: "auth.setup", Target: "admin", Status: "ok", Summary: "initialized administrator account",
 	})
@@ -453,6 +747,7 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		"initialized":   true,
 		"authenticated": true,
 		"user":          summary.Username,
+		"role":          model.RoleAdmin,
 		"totp_enabled":  summary.TOTPEnabled,
 		"csrf_token":    id.CSRFToken,
 		"scope":         id.Scope,
@@ -461,7 +756,9 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	ip := clientIP(r)
-	if !s.limiter.allow(ip) {
+	if allowed, retryAfter := s.limiter.Allow(ip); !allowed {
+		secs := int(retryAfter.Seconds()) + 1
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		writeErr(w, http.StatusTooManyRequests, "rate_limited", "too many failed attempts; wait before retrying")
 		return
 	}
@@ -473,14 +770,17 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	rawSess, id, err := s.auth.Login(req.Username, req.Password, req.TOTPCode)
+	rawSess, id, err := s.auth.LoginWithMeta(req.Username, req.Password, req.TOTPCode, ip, r.UserAgent())
 	if err != nil {
-		s.limiter.recordFail(ip)
+		s.limiter.RecordFailure(ip)
 		code := http.StatusUnauthorized
 		errCode := "login_failed"
-		if errors.Is(err, auth.ErrTOTPRequired) {
+		switch {
+		case errors.Is(err, auth.ErrTOTPRequired):
 			errCode = "totp_required"
-		} else if errors.Is(err, auth.ErrNotInitialized) {
+		case errors.Is(err, auth.ErrTOTPReplayed):
+			errCode = "totp_invalid"
+		case errors.Is(err, auth.ErrNotInitialized):
 			code = http.StatusConflict
 			errCode = "not_initialized"
 		}
@@ -490,16 +790,21 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, errCode, err.Error())
 		return
 	}
-	s.limiter.reset(ip)
-	setSessionCookie(w, rawSess, r)
+	s.limiter.RecordSuccess(ip)
+	s.setSessionCookie(w, rawSess, r)
 	u, _ := s.auth.UserSummary()
 	_ = s.store.AppendAudit(model.AuditEvent{
-		Actor: u.Username, Source: "web", Action: "auth.login", Target: ip, Status: "ok", Summary: "admin login succeeded",
+		Actor: id.Username, Source: "web", Action: "auth.login", Target: ip, Status: "ok", Summary: "login succeeded",
 	})
+	role := id.Role
+	if role == "" {
+		role = model.RoleAdmin
+	}
 	writeOK(w, http.StatusOK, map[string]any{
 		"initialized":   true,
 		"authenticated": true,
-		"user":          u.Username,
+		"user":          id.Username,
+		"role":          role,
 		"totp_enabled":  u.TOTPEnabled,
 		"csrf_token":    id.CSRFToken,
 		"scope":         id.Scope,
@@ -508,10 +813,18 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookieName); err == nil {
-		_ = s.auth.Logout(c.Value)
+		id, ok := s.auth.ValidateSession(c.Value)
+		if ok {
+			gotCSRF := r.Header.Get("X-Keel-CSRF")
+			if gotCSRF == "" || subtle.ConstantTimeCompare([]byte(gotCSRF), []byte(id.CSRFToken)) != 1 {
+				writeErr(w, http.StatusForbidden, "csrf_invalid", "missing or invalid X-Keel-CSRF header")
+				return
+			}
+			_ = s.auth.Logout(c.Value)
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: isHTTPS(r),
 	})
 	writeOK(w, http.StatusOK, map[string]any{"logged_out": true})
 }
@@ -533,7 +846,8 @@ func (s *Server) handleTOTPVerify(w http.ResponseWriter, r *http.Request, id aut
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	if err := s.auth.EnableTOTP(req.Code); err != nil {
+	cur := currentSessionCookie(r)
+	if err := s.auth.EnableTOTP(req.Code, cur); err != nil {
 		writeErr(w, http.StatusBadRequest, "totp_invalid", err.Error())
 		return
 	}
@@ -548,7 +862,8 @@ func (s *Server) handleTOTPDisable(w http.ResponseWriter, r *http.Request, id au
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	if err := s.auth.DisableTOTP(req.Code); err != nil {
+	cur := currentSessionCookie(r)
+	if err := s.auth.DisableTOTP(req.Code, cur); err != nil {
 		writeErr(w, http.StatusBadRequest, "totp_invalid", err.Error())
 		return
 	}
@@ -562,13 +877,22 @@ func (s *Server) handleListTokens(w http.ResponseWriter, r *http.Request, id aut
 
 func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	var req struct {
-		Name  string `json:"name"`
-		Scope string `json:"scope"`
+		Name          string `json:"name"`
+		Scope         string `json:"scope"`
+		ExpiresInDays int    `json:"expires_in_days"`
 	}
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	pub, secret, err := s.auth.CreateAPIToken(req.Name, req.Scope)
+	var ttl time.Duration
+	if req.ExpiresInDays > 0 {
+		if req.ExpiresInDays > 3650 {
+			writeErr(w, http.StatusBadRequest, "validation_failed", "expires_in_days cannot exceed 3650")
+			return
+		}
+		ttl = time.Duration(req.ExpiresInDays) * 24 * time.Hour
+	}
+	pub, secret, err := s.auth.CreateAPITokenWithExpiry(req.Name, req.Scope, ttl)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "token_error", err.Error())
 		return
@@ -587,9 +911,9 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, id au
 	writeOK(w, http.StatusOK, map[string]any{"revoked": tokID})
 }
 
-// ---- Overview ----
+// ---- Overview & Topology ----
 
-func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+func (s *Server) buildOverview(rng string) model.Overview {
 	metrics := s.sampler.Latest()
 	sites, _ := s.proxy.ListSites()
 	stacks, _ := s.runtime.ListStacks()
@@ -599,12 +923,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, id auth.
 	dm := s.firewall.Deadman()
 	bindWarn := ""
 	if sysinfo.IsNonLoopbackBind(s.cfg.BindAddr) {
-		bindWarn = fmt.Sprintf("当前控制面绑定在非回环地址 %s，建议改为 127.0.0.1 并通过 SSH 隧道或 Tailscale 访问。", s.cfg.BindAddr)
+		bindWarn = fmt.Sprintf("Control plane is bound to non-loopback address %s; prefer 127.0.0.1 with SSH tunnel or Tailscale.", s.cfg.BindAddr)
 	}
 	audit, _ := s.store.ListAudit(10, "")
-	writeOK(w, http.StatusOK, model.Overview{
+	history := s.sampler.HistoryRange(rng)
+	return model.Overview{
 		Host:      metrics,
-		History:   s.sampler.History(),
+		History:   history,
 		Attention: sysinfo.BuildAttention(metrics, sites, stacks, drifts, pending, dm, s.cfg.BindAddr),
 		Counts: map[string]int{
 			"sites":         len(sites),
@@ -620,7 +945,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, id auth.
 		BindWarning:     bindWarn,
 		RecentAudit:     audit,
 		Version:         s.cfg.Version,
-	})
+	}
+}
+
+func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	writeOK(w, http.StatusOK, s.buildOverview("1h"))
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -628,7 +957,17 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request, id auth.
 	stacks, _ := s.runtime.ListStacks()
 	services, _ := s.runtime.ListServices()
 	metrics := s.sampler.Latest()
-	writeOK(w, http.StatusOK, topology.Build(sites, stacks, services, metrics.Ports, s.proxy.DetectEngine()))
+	certs := s.loadCertMeta()
+	var containers []model.DockerContainer
+	if s.runtime.DockerAvailable() {
+		if cs, err := s.runtime.ListContainers(r.Context(), true); err == nil {
+			containers = cs
+		}
+	}
+	writeOK(w, http.StatusOK, topology.BuildWithOptions(sites, stacks, services, metrics.Ports, s.proxy.DetectEngine(), topology.Options{
+		Certs:      certs,
+		Containers: containers,
+	}))
 }
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -639,20 +978,17 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request, id
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	if err := s.auth.ChangePassword(req.CurrentPassword, req.NewPassword); err != nil {
+	cur := currentSessionCookie(r)
+	if err := s.auth.ChangePassword(req.CurrentPassword, req.NewPassword, cur); err != nil {
 		writeErr(w, http.StatusBadRequest, "password_error", err.Error())
 		return
 	}
-	_ = s.store.AppendAudit(model.AuditEvent{Actor: actorOf(id), Source: "web", Action: "auth.password_change", Target: "admin", Status: "ok", Summary: "rotated administrator password"})
+	_ = s.store.AppendAudit(model.AuditEvent{Actor: actorOf(id), Source: "web", Action: "auth.password_change", Target: "admin", Status: "ok", Summary: "rotated administrator password (other sessions revoked)"})
 	writeOK(w, http.StatusOK, map[string]any{"changed": true})
 }
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	cur := ""
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		cur = c.Value
-	}
-	writeOK(w, http.StatusOK, s.auth.ListSessions(cur))
+	writeOK(w, http.StatusOK, s.auth.ListSessions(currentSessionCookie(r)))
 }
 
 func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -665,11 +1001,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request, id 
 }
 
 func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	cur := ""
-	if c, err := r.Cookie(sessionCookieName); err == nil {
-		cur = c.Value
-	}
-	count, err := s.auth.RevokeOtherSessions(cur)
+	count, err := s.auth.RevokeOtherSessions(currentSessionCookie(r))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "session_error", err.Error())
 		return
@@ -677,6 +1009,8 @@ func (s *Server) handleRevokeOtherSessions(w http.ResponseWriter, r *http.Reques
 	_ = s.store.AppendAudit(model.AuditEvent{Actor: actorOf(id), Source: "web", Action: "auth.sessions_revoke_others", Target: "admin", Status: "ok", Summary: fmt.Sprintf("revoked %d other sessions", count)})
 	writeOK(w, http.StatusOK, map[string]any{"revoked_count": count})
 }
+
+// ---- Sites ----
 
 func (s *Server) handleProbeSite(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	res, err := s.proxy.ProbeSite(r.Context(), r.PathValue("name"))
@@ -695,43 +1029,6 @@ func (s *Server) handleSiteRevisions(w http.ResponseWriter, r *http.Request, id 
 	}
 	writeOK(w, http.StatusOK, list)
 }
-
-func (s *Server) handleRestorePreview(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	var req struct {
-		Passphrase string `json:"passphrase"`
-	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
-	prev, err := s.backup.PreviewRestore(r.PathValue("id"), req.Passphrase)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "restore_preview_error", err.Error())
-		return
-	}
-	writeOK(w, http.StatusOK, prev)
-}
-
-func (s *Server) handleRestoreArchive(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	var req struct {
-		Passphrase string `json:"passphrase"`
-	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
-	count, safety, err := s.backup.RestoreArchive(r.PathValue("id"), req.Passphrase, actorOf(id), id.Kind)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "restore_error", err.Error())
-		return
-	}
-	writeOK(w, http.StatusOK, map[string]any{"restored_files": count, "safety_backup": safety})
-}
-
-func (s *Server) handleRunSchedule(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	out, err := s.backup.RunScheduleNow(r.Context(), r.PathValue("id"), actorOf(id), id.Kind)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "schedule_run_error", out)
-		return
-	}
-	writeOK(w, http.StatusOK, map[string]any{"ok": true, "output": out})
-}
-
-// ---- Sites ----
 
 func (s *Server) handleListSites(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	list, err := s.proxy.ListSites()
@@ -817,13 +1114,21 @@ func (s *Server) handleGetStack(w http.ResponseWriter, r *http.Request, id auth.
 }
 
 func (s *Server) handleGetStackSecretEnv(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	st, err := s.runtime.GetStack(r.PathValue("name"))
+	name := r.PathValue("name")
+	env, err := s.runtime.GetStackEnvValues(name)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	_ = s.store.AppendAudit(model.AuditEvent{Actor: actorOf(id), Source: id.Kind, Action: "stack.read_secret_env", Target: st.Name, Status: "ok", Summary: "read plaintext .env values"})
-	writeOK(w, http.StatusOK, st.Env)
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "stack.read_secret_env",
+		Target:  name,
+		Status:  "ok",
+		Summary: fmt.Sprintf("read plaintext .env (%d keys)", len(env)),
+	})
+	writeOK(w, http.StatusOK, env)
 }
 
 func (s *Server) handlePreviewStack(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -967,9 +1272,19 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request, id 
 	}
 	res, err := s.runtime.RunServiceAction(r.Context(), r.PathValue("name"), req.Action)
 	if err != nil {
+		_ = s.store.AppendAudit(model.AuditEvent{
+			Actor: actorOf(id), Source: id.Kind, Action: "service." + req.Action, Target: r.PathValue("name"), Status: "error", Summary: err.Error(),
+		})
 		writeErr(w, http.StatusBadRequest, "action_error", err.Error())
 		return
 	}
+	status := "ok"
+	if !res.OK {
+		status = "error"
+	}
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor: actorOf(id), Source: id.Kind, Action: "service." + req.Action, Target: r.PathValue("name"), Status: status, Summary: res.Command,
+	})
 	writeOK(w, http.StatusOK, res)
 }
 
@@ -984,6 +1299,7 @@ func (s *Server) handleGetFirewall(w http.ResponseWriter, r *http.Request, id au
 	writeOK(w, http.StatusOK, map[string]any{
 		"state":    st,
 		"deadman":  s.firewall.Deadman(),
+		"driver":   s.firewall.DriverName(),
 		"nftables": firewall.RenderNFTables(st),
 		"ufw":      firewall.RenderUFW(st),
 	})
@@ -1004,8 +1320,9 @@ func (s *Server) handlePreviewFirewall(w http.ResponseWriter, r *http.Request, i
 
 func (s *Server) handleApplyFirewall(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	var req struct {
-		State            model.FirewallState `json:"state"`
-		ExpectedRevision int64               `json:"expected_revision"`
+		State                  model.FirewallState `json:"state"`
+		ExpectedRevision       int                 `json:"expected_revision"`
+		AllowProtectedOverride bool                `json:"allow_protected_override"`
 	}
 	if !decodeStrict(w, r, &req) {
 		return
@@ -1015,16 +1332,32 @@ func (s *Server) handleApplyFirewall(w http.ResponseWriter, r *http.Request, id 
 	if dur <= 0 {
 		dur = time.Duration(s.cfg.DeadmanSeconds) * time.Second
 	}
-	applied, rev, dm, err := s.firewall.Apply(req.State, req.ExpectedRevision, actorOf(id), id.Kind, dur)
+	out, err := s.firewall.ApplyWithOptions(req.State, firewall.ApplyOptions{
+		ExpectedRevision:       req.ExpectedRevision,
+		AllowProtectedOverride: req.AllowProtectedOverride,
+		DeadmanDuration:        dur,
+	}, actorOf(id), id.Kind)
 	if err != nil {
 		if errors.Is(err, firewall.ErrRuleStale) {
 			writeErr(w, http.StatusConflict, "rule_stale", err.Error())
 			return
 		}
+		if errors.Is(err, firewall.ErrProtectedBlock) {
+			writeErr(w, http.StatusForbidden, "protected_port_blocked", err.Error())
+			return
+		}
 		writeErr(w, http.StatusBadRequest, "firewall_invalid", err.Error())
 		return
 	}
-	writeOK(w, http.StatusOK, map[string]any{"state": applied, "revision": rev, "deadman": dm})
+	writeOK(w, http.StatusOK, map[string]any{
+		"state":         out.State,
+		"revision":      out.Revision,
+		"prev_revision": out.PrevRevision,
+		"deadman":       out.Deadman,
+		"driver":        out.Driver,
+		"applied":       out.Applied,
+		"dry_run":       out.DryRun,
+	})
 }
 
 func (s *Server) handleConfirmFirewall(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -1061,8 +1394,7 @@ func (s *Server) handleCreatePlan(w http.ResponseWriter, r *http.Request, id aut
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	req.Source = id.Kind
-	if req.Source == "session" {
+	if id.Kind == "session" {
 		req.Source = "manual"
 	} else {
 		req.Source = "api"
@@ -1086,19 +1418,61 @@ func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request, id auth.I
 }
 
 func (s *Server) handleApprovePlan(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	p, err := s.plans.Approve(r.PathValue("id"), actorOf(id), id.Kind)
+	var req struct {
+		ConfirmHighRisk bool `json:"confirm_high_risk"`
+	}
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
+	p, err := s.plans.ApproveWithOptions(r.PathValue("id"), actorOf(id), id.Kind, plans.ApproveOptions{
+		ConfirmHighRisk: req.ConfirmHighRisk,
+	})
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "approve_error", err.Error())
+		writePlanErr(w, "approve_error", err)
 		return
 	}
 	writeOK(w, http.StatusOK, p)
+}
+
+func (s *Server) handleRollbackPlan(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		ConfirmHighRisk bool `json:"confirm_high_risk"`
+	}
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
+	p, err := s.plans.Rollback(r.PathValue("id"), actorOf(id), id.Kind, req.ConfirmHighRisk)
+	if err != nil {
+		writePlanErr(w, "rollback_error", err)
+		return
+	}
+	writeOK(w, http.StatusOK, p)
+}
+
+func writePlanErr(w http.ResponseWriter, fallbackCode string, err error) {
+	switch {
+	case errors.Is(err, plans.ErrPlanConflict):
+		writeErr(w, http.StatusConflict, "plan_conflict", err.Error())
+	case errors.Is(err, plans.ErrPlanNotPending):
+		writeErr(w, http.StatusConflict, "plan_not_pending", err.Error())
+	case errors.Is(err, plans.ErrPlanExpired):
+		writeErr(w, http.StatusGone, "plan_expired", err.Error())
+	case errors.Is(err, plans.ErrHighRiskConfirmationRequired):
+		writeErr(w, http.StatusForbidden, "high_risk_confirmation_required", err.Error())
+	case errors.Is(err, store.ErrNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", "plan not found")
+	default:
+		writeErr(w, http.StatusBadRequest, fallbackCode, err.Error())
+	}
 }
 
 func (s *Server) handleRejectPlan(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
 	p, err := s.plans.Reject(r.PathValue("id"), actorOf(id), id.Kind, req.Reason)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "reject_error", err.Error())
@@ -1143,6 +1517,12 @@ func (s *Server) handleRollbackRevision(w http.ResponseWriter, r *http.Request, 
 		writeStoreErr(w, err)
 		return
 	}
+	switch {
+	case strings.HasPrefix(rev.Path, "sites/"), strings.HasPrefix(rev.Path, "reverse-proxy/"):
+		_ = s.proxy.ReconcileRenderedConfig(actorOf(id), id.Kind)
+	case strings.HasPrefix(rev.Path, "firewall/"):
+		_ = s.firewall.ReconcileRenderedConfig(actorOf(id), id.Kind)
+	}
 	writeOK(w, http.StatusOK, rev)
 }
 
@@ -1170,17 +1550,32 @@ func (s *Server) handleAdoptDrift(w http.ResponseWriter, r *http.Request, id aut
 		writeStoreErr(w, err)
 		return
 	}
+	switch {
+	case strings.HasPrefix(rev.Path, "sites/"):
+		_ = s.proxy.ReconcileRenderedConfig(actorOf(id), id.Kind)
+	case strings.HasPrefix(rev.Path, "firewall/"):
+		_ = s.firewall.ReconcileRenderedConfig(actorOf(id), id.Kind)
+	}
 	writeOK(w, http.StatusOK, rev)
 }
 
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	events, err := s.store.ListAudit(limit, r.URL.Query().Get("action"))
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	action := r.URL.Query().Get("action")
+	events, total, err := s.store.ListAuditPaged(limit, offset, action)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "audit_error", err.Error())
 		return
 	}
-	writeOK(w, http.StatusOK, events)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok":   true,
+		"data": events,
+		"meta": map[string]any{"total": total, "limit": limit, "offset": offset},
+	})
 }
 
 // ---- Backups & Schedules ----
@@ -1221,8 +1616,16 @@ func (s *Server) handleRunBackup(w http.ResponseWriter, r *http.Request, id auth
 		Passphrase string `json:"passphrase"`
 		PolicyID   string `json:"policy_id"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
-	arch, err := s.backup.RunBackup(req.Passphrase, req.PolicyID, actorOf(id), id.Kind)
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
+	pass := req.Passphrase
+	if pass == "" {
+		if stored, err := s.store.GetSecret("backup_passphrase"); err == nil && stored != "" {
+			pass = stored
+		}
+	}
+	arch, err := s.backup.RunBackup(pass, req.PolicyID, actorOf(id), id.Kind)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "backup_error", err.Error())
 		return
@@ -1237,7 +1640,7 @@ func (s *Server) handleDownloadArchive(w http.ResponseWriter, r *http.Request, i
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", path.Base(abs)))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(abs)))
 	http.ServeFile(w, r, abs)
 }
 
@@ -1245,13 +1648,45 @@ func (s *Server) handleVerifyArchive(w http.ResponseWriter, r *http.Request, id 
 	var req struct {
 		Passphrase string `json:"passphrase"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req)
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
 	ok, msg, err := s.backup.VerifyArchive(r.PathValue("id"), req.Passphrase)
 	if err != nil {
 		writeStoreErr(w, err)
 		return
 	}
 	writeOK(w, http.StatusOK, map[string]any{"valid": ok, "message": msg})
+}
+
+func (s *Server) handleRestorePreview(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Passphrase string `json:"passphrase"`
+	}
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
+	prev, err := s.backup.PreviewRestore(r.PathValue("id"), req.Passphrase)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "restore_preview_error", err.Error())
+		return
+	}
+	writeOK(w, http.StatusOK, prev)
+}
+
+func (s *Server) handleRestoreArchive(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Passphrase string `json:"passphrase"`
+	}
+	if !decodeOptionalJSON(w, r, &req) {
+		return
+	}
+	count, safety, err := s.backup.RestoreArchive(r.PathValue("id"), req.Passphrase, actorOf(id), id.Kind)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "restore_error", err.Error())
+		return
+	}
+	writeOK(w, http.StatusOK, map[string]any{"restored_files": count, "safety_backup": safety})
 }
 
 func (s *Server) handleDeleteArchive(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -1287,6 +1722,15 @@ func (s *Server) handleSaveSchedule(w http.ResponseWriter, r *http.Request, id a
 	writeOK(w, http.StatusOK, map[string]any{"schedule": saved, "revision": rev})
 }
 
+func (s *Server) handleRunSchedule(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	out, err := s.backup.RunScheduleNow(r.Context(), r.PathValue("id"), actorOf(id), id.Kind)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "schedule_run_error", out)
+		return
+	}
+	writeOK(w, http.StatusOK, map[string]any{"ok": true, "output": out})
+}
+
 func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	if err := s.backup.DeleteSchedule(r.PathValue("id"), actorOf(id), id.Kind); err != nil {
 		writeStoreErr(w, err)
@@ -1295,90 +1739,17 @@ func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request, id
 	writeOK(w, http.StatusOK, map[string]any{"deleted": r.PathValue("id")})
 }
 
-// ---- Files (jailed to DataDir) ----
-
-func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	rel := r.URL.Query().Get("path")
-	entries, err := s.store.ListFiles(rel)
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	writeOK(w, http.StatusOK, entries)
-}
-
-func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	rel := r.URL.Query().Get("path")
-	if strings.HasPrefix(strings.TrimLeft(rel, "/"), "auth") {
-		writeErr(w, http.StatusForbidden, "forbidden", "auth credential directory cannot be read via file browser")
-		return
-	}
-	content, err := s.store.ReadFile(rel)
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	writeOK(w, http.StatusOK, map[string]any{"path": rel, "content": content})
-}
-
-func (s *Server) handlePreviewFile(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	var req struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
-	}
-	if !decodeStrict(w, r, &req) {
-		return
-	}
-	if strings.HasPrefix(strings.TrimLeft(req.Path, "/"), "auth") {
-		writeErr(w, http.StatusForbidden, "forbidden", "auth directory is protected")
-		return
-	}
-	if _, err := s.store.SafePath(req.Path); err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	before, _ := s.store.ReadFile(req.Path)
-	writeOK(w, http.StatusOK, model.PreviewResult{
-		Valid:      true,
-		TargetPath: req.Path,
-		Before:     before,
-		After:      req.Content,
-		Diff:       diff.Unified(req.Path, before, req.Content, 3),
-		Risk:       "medium",
-	})
-}
-
-func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	var req struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
-	}
-	if !decodeStrict(w, r, &req) {
-		return
-	}
-	if strings.HasPrefix(strings.TrimLeft(req.Path, "/"), "auth") {
-		writeErr(w, http.StatusForbidden, "forbidden", "auth directory is protected")
-		return
-	}
-	rev, err := s.store.AtomicWrite(req.Path, req.Content, store.WriteMeta{
-		Target:  "file:" + req.Path,
-		Summary: "edit file " + req.Path,
-		Author:  actorOf(id),
-		Source:  id.Kind,
-	})
-	if err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	writeOK(w, http.StatusOK, rev)
-}
-
-// ---- Logs, SSE, Console ----
+// ---- Logs (Delta SSE) & Console ----
 
 func (s *Server) handleTailLogs(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	source, err := s.validateLogSource(r.URL.Query().Get("source"), r.URL.Query().Get("target"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "logs_error", err.Error())
+		return
+	}
 	lines, _ := strconv.Atoi(r.URL.Query().Get("lines"))
 	entries, err := s.runtime.TailLogs(
-		r.URL.Query().Get("source"),
+		source,
 		lines,
 		r.URL.Query().Get("q"),
 		r.URL.Query().Get("level"),
@@ -1391,39 +1762,93 @@ func (s *Server) handleTailLogs(w http.ResponseWriter, r *http.Request, id auth.
 }
 
 func (s *Server) handleStreamLogs(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	source, err := s.validateLogSource(r.URL.Query().Get("source"), r.URL.Query().Get("target"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "logs_error", err.Error())
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeErr(w, http.StatusInternalServerError, "sse_unsupported", "streaming unsupported")
 		return
 	}
-	source := r.URL.Query().Get("source")
 	query := r.URL.Query().Get("q")
 	level := r.URL.Query().Get("level")
+	since := strings.TrimSpace(r.URL.Query().Get("since"))
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 
-	send := func() {
-		entries, err := s.runtime.TailLogs(source, 80, query, level)
-		if err != nil {
+	seen := make(map[string]bool)
+	entryKey := func(e runtime.LogEntry) string {
+		return e.Timestamp + "|" + e.Source + "|" + e.Message
+	}
+
+	sendDelta := func(initial bool) {
+		cursor := ""
+		if initial {
+			cursor = since
+		}
+		entries, tErr := s.runtime.TailLogsSince(source, "", 120, query, level, cursor)
+		if tErr != nil {
 			return
 		}
-		b, _ := json.Marshal(entries)
+		batch := make([]runtime.LogEntry, 0, len(entries))
+		for _, e := range entries {
+			if since != "" && e.Timestamp != "" && e.Timestamp <= since && initial {
+				seen[entryKey(e)] = true
+				continue
+			}
+			k := entryKey(e)
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			batch = append(batch, e)
+		}
+		// Keep seen map bounded for long-lived streams.
+		if len(seen) > 1000 {
+			seen = make(map[string]bool, len(entries))
+			for _, e := range entries {
+				seen[entryKey(e)] = true
+			}
+		}
+		if len(batch) == 0 {
+			if initial {
+				_, _ = fmt.Fprint(w, "event: logs\ndata: []\n\n")
+				flusher.Flush()
+			}
+			return
+		}
+		b, _ := json.Marshal(batch)
 		_, _ = fmt.Fprintf(w, "event: logs\ndata: %s\n\n", b)
 		flusher.Flush()
 	}
-	send()
-	ticker := time.NewTicker(1500 * time.Millisecond)
-	defer ticker.Stop()
+
+	sendDelta(true)
+	pollTicker := time.NewTicker(1500 * time.Millisecond)
+	hbTicker := time.NewTicker(15 * time.Second)
+	defer pollTicker.Stop()
+	defer hbTicker.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-ticker.C:
-			send()
+		case <-pollTicker.C:
+			sendDelta(false)
+		case <-hbTicker.C:
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			flusher.Flush()
 		}
 	}
+}
+
+var secretArgRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*|bearer\s+|password\s*[:=]\s*|--password\s+|token\s*[:=]\s*|secret\s*[:=]\s*|api[_-]?key\s*[:=]\s*)([^\s"']+)`)
+
+func redactCommand(cmd string) string {
+	return secretArgRe.ReplaceAllString(cmd, "${1}[REDACTED]")
 }
 
 func (s *Server) handleConsoleExec(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -1435,10 +1860,11 @@ func (s *Server) handleConsoleExec(w http.ResponseWriter, r *http.Request, id au
 	}
 	settings, _ := s.store.LoadSettings()
 	allowShell := s.cfg.AllowShell && settings.AllowShell
+	safeCmd := redactCommand(req.Command)
 	res, err := s.runtime.ExecConsole(r.Context(), req.Command, allowShell)
 	if err != nil {
 		_ = s.store.AppendAudit(model.AuditEvent{
-			Actor: actorOf(id), Source: "console", Action: "console.blocked", Target: req.Command, Status: "denied", Summary: err.Error(),
+			Actor: actorOf(id), Source: "console", Action: "console.blocked", Target: safeCmd, Status: "denied", Summary: err.Error(),
 		})
 		writeErr(w, http.StatusForbidden, "command_blocked", err.Error())
 		return
@@ -1448,7 +1874,7 @@ func (s *Server) handleConsoleExec(w http.ResponseWriter, r *http.Request, id au
 		status = "error"
 	}
 	_ = s.store.AppendAudit(model.AuditEvent{
-		Actor: actorOf(id), Source: "console", Action: "console.exec", Target: res.Mode, Status: status, Summary: fmt.Sprintf("%s (exit=%d)", req.Command, res.ExitCode),
+		Actor: actorOf(id), Source: "console", Action: "console.exec", Target: res.Mode, Status: status, Summary: fmt.Sprintf("%s (exit=%d)", safeCmd, res.ExitCode),
 	})
 	writeOK(w, http.StatusOK, res)
 }
@@ -1462,67 +1888,71 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request, id au
 		return
 	}
 	st.BindAddr = s.cfg.BindAddr
-	if st.WebhookSecret != "" {
-		st.WebhookSecret = "********"
-	}
+	st.WebhookSecretSet = s.store.HasSecret("webhook_secret")
+	st.BackupPassphraseSet = s.store.HasSecret("backup_passphrase")
 	writeOK(w, http.StatusOK, st)
 }
 
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	var st model.Settings
-	if !decodeStrict(w, r, &st) {
+	var req struct {
+		model.Settings
+		WebhookSecret    string `json:"webhook_secret"`
+		BackupPassphrase string `json:"backup_passphrase"`
+	}
+	if !decodeStrict(w, r, &req) {
 		return
 	}
 	existing, _ := s.store.LoadSettings()
-	// Dokploy-inspired protection: refuse reusing masked secret when changing Webhook URL.
-	if existing.WebhookSecret != "" {
-		if err := store.ValidateSecretTargetChange(existing.WebhookURL, st.WebhookURL, st.WebhookSecret, "********"); err != nil {
+	st := req.Settings
+	if s.store.HasSecret("webhook_secret") {
+		if err := store.ValidateSecretTargetChange(existing.WebhookURL, st.WebhookURL, req.WebhookSecret, "********"); err != nil {
 			writeErr(w, http.StatusBadRequest, "secret_target_changed", err.Error())
 			return
 		}
-		if st.WebhookSecret == "********" {
-			st.WebhookSecret = existing.WebhookSecret
+	}
+	if req.WebhookSecret != "" && req.WebhookSecret != "********" {
+		if err := s.store.SetSecret("webhook_secret", req.WebhookSecret); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
+	if req.BackupPassphrase != "" && req.BackupPassphrase != "********" {
+		if err := s.store.SetSecret("backup_passphrase", req.BackupPassphrase); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
+	for _, cidr := range st.TrustedProxies {
+		if err := model.ValidateCIDR(cidr); err != nil {
+			writeErr(w, http.StatusBadRequest, "validation_failed", "invalid trusted_proxies CIDR: "+err.Error())
+			return
 		}
 	}
 	if !s.cfg.AllowShell {
 		st.AllowShell = false
 	}
+	st.WebhookSecretSet = s.store.HasSecret("webhook_secret")
+	st.BackupPassphraseSet = s.store.HasSecret("backup_passphrase")
 	saved, rev, err := s.store.SaveSettings(st, actorOf(id), id.Kind)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "settings_invalid", err.Error())
 		return
 	}
-	if saved.WebhookSecret != "" {
-		saved.WebhookSecret = "********"
-	}
+	s.auth.SetSessionPolicy(
+		time.Duration(saved.SessionTTLMinutes)*time.Minute,
+		time.Duration(saved.SessionIdleMinutes)*time.Minute,
+	)
+	saved.BindAddr = s.cfg.BindAddr
+	saved.WebhookSecretSet = s.store.HasSecret("webhook_secret")
+	saved.BackupPassphraseSet = s.store.HasSecret("backup_passphrase")
 	writeOK(w, http.StatusOK, map[string]any{"settings": saved, "revision": rev})
 }
 
 // ---- SPA static server ----
 
-func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/api/") {
-		writeErr(w, http.StatusNotFound, "not_found", "API route not found")
-		return
-	}
-	dist := web.DistFS()
-	reqPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
-	if reqPath == "" || reqPath == "." {
-		reqPath = "index.html"
-	}
-	data, err := fs.ReadFile(dist, reqPath)
-	if err != nil {
-		// Fall back to index.html for client-side routes.
-		data, err = fs.ReadFile(dist, "index.html")
-		if err != nil {
-			http.Error(w, "UI assets missing", http.StatusInternalServerError)
-			return
-		}
-		reqPath = "index.html"
-	}
-	ext := path.Ext(reqPath)
-	etag := s.etagFor(reqPath, data)
+func setAssetHeaders(w http.ResponseWriter, reqPath, etag string) {
 	w.Header().Set("ETag", etag)
+	ext := strings.ToLower(path.Ext(reqPath))
 	switch ext {
 	case ".js", ".mjs":
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
@@ -1541,22 +1971,57 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", mt)
 		}
 	}
+}
+
+func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeErr(w, http.StatusNotFound, "not_found", "API route not found")
+		return
+	}
+	reqPath := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+	if reqPath == "" || reqPath == "." {
+		reqPath = "index.html"
+	}
+	// Fast path: match precomputed immutable ETag before touching embedded FS bytes.
+	if reqPath != "index.html" {
+		if etag, ok := s.assetSum[reqPath]; ok && r.Header.Get("If-None-Match") == etag {
+			setAssetHeaders(w, reqPath, etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	dist := web.DistFS()
+	data, err := fs.ReadFile(dist, reqPath)
+	if err != nil {
+		// Never mask missing static assets with 200 index.html.
+		if ext := strings.ToLower(path.Ext(reqPath)); ext != "" && ext != ".html" {
+			writeErr(w, http.StatusNotFound, "not_found", "asset not found")
+			return
+		}
+		data, err = fs.ReadFile(dist, "index.html")
+		if err != nil {
+			http.Error(w, "UI assets missing", http.StatusInternalServerError)
+			return
+		}
+		reqPath = "index.html"
+	}
+	etag := s.assetSum[reqPath]
+	if etag == "" {
+		sum := sha256.Sum256(data)
+		etag = `W/"` + hex.EncodeToString(sum[:8]) + `"`
+	}
+	setAssetHeaders(w, reqPath, etag)
 	if reqPath != "index.html" && r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
-}
-
-func (s *Server) etagFor(reqPath string, data []byte) string {
-	if tag, ok := s.assetSum[reqPath]; ok {
-		return tag
-	}
-	sum := sha256.Sum256(data)
-	tag := `W/"` + hex.EncodeToString(sum[:6]) + `"`
-	s.assetSum[reqPath] = tag
-	return tag
 }
 
 // ---- Helpers ----
@@ -1565,11 +2030,31 @@ func decodeStrict(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_json", err.Error())
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON payload: "+err.Error())
 		return false
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		writeErr(w, http.StatusBadRequest, "invalid_json", "unexpected trailing JSON data")
+		writeErr(w, http.StatusBadRequest, "bad_request", "unexpected trailing JSON data")
+		return false
+	}
+	return true
+}
+
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		return true
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON payload: "+err.Error())
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "bad_request", "unexpected trailing JSON data")
 		return false
 	}
 	return true
@@ -1596,6 +2081,8 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrPathEscape):
 		writeErr(w, http.StatusForbidden, "path_escape", err.Error())
+	case errors.Is(err, store.ErrProtected):
+		writeErr(w, http.StatusForbidden, "path_protected", err.Error())
 	case errors.Is(err, store.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "resource not found")
 	default:
@@ -1603,7 +2090,7 @@ func writeStoreErr(w http.ResponseWriter, err error) {
 	}
 }
 
-func setSessionCookie(w http.ResponseWriter, raw string, r *http.Request) {
+func (s *Server) setSessionCookie(w http.ResponseWriter, raw string, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    raw,
@@ -1611,8 +2098,15 @@ func setSessionCookie(w http.ResponseWriter, raw string, r *http.Request) {
 		MaxAge:   86400,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPS(r),
 	})
+}
+
+func currentSessionCookie(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookieName); err == nil {
+		return c.Value
+	}
+	return ""
 }
 
 func bearerToken(r *http.Request) string {
@@ -1634,9 +2128,45 @@ func actorOf(id auth.Identity) string {
 }
 
 func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if v, ok := r.Context().Value(ctxClientIPKey).(string); ok && v != "" {
+		return v
+	}
+	return splitHost(r.RemoteAddr)
+}
+
+func isHTTPS(r *http.Request) bool {
+	if v, ok := r.Context().Value(ctxHTTPSKey).(bool); ok {
+		return v
+	}
+	return r.TLS != nil
+}
+
+func splitHost(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
-		return r.RemoteAddr
+		return addr
 	}
 	return host
+}
+
+func ipInCIDRs(ipStr string, cidrs []string) bool {
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, raw := range cidrs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if strings.Contains(raw, "/") {
+			if p, err := netip.ParsePrefix(raw); err == nil && p.Contains(addr) {
+				return true
+			}
+		} else if a, err := netip.ParseAddr(raw); err == nil && a.Unmap() == addr {
+			return true
+		}
+	}
+	return false
 }
