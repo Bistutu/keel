@@ -3,7 +3,7 @@ package sysinfo
 import (
 	"testing"
 
-	"github.com/keel-panel/keel/internal/model"
+	"github.com/Bistutu/keel/internal/model"
 )
 
 func TestCollectAndAttention(t *testing.T) {

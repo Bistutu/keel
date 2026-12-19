@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/keel-panel/keel/internal/diff"
-	"github.com/keel-panel/keel/internal/model"
+	"github.com/Bistutu/keel/internal/diff"
+	"github.com/Bistutu/keel/internal/model"
 )
 
 const (

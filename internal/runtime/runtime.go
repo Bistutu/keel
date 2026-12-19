@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/keel-panel/keel/internal/diff"
-	"github.com/keel-panel/keel/internal/model"
-	"github.com/keel-panel/keel/internal/store"
+	"github.com/Bistutu/keel/internal/diff"
+	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/store"
 )
 
 type ActionResult struct {

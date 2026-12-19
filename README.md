@@ -1,51 +1,86 @@
+<div align="center">
+
+<img src="./docs/assets/logo.svg" alt="Keel" width="80" />
+
 # Keel
 
-**透明、可回滚、默认安全、为人与 AI Agent 协作而生的无侵入服务器控制面。**
+**Transparent. Reversible. Agent-ready.**
 
-*A transparent, rollback-safe, agent-ready, zero-lock-in open-source server control panel.*
+A zero-lock-in, zero-dependency open-source server control plane for humans and AI agents.
 
-- **License:** Apache-2.0（单一纯净协议，无闭源商业补丁目录）
-- **Core Runtime:** Go 1.23+ 单二进制（`CGO_ENABLED=0`，**零第三方 Go 依赖**，内嵌零运行时依赖 Web UI）
-- **Default Bind:** `127.0.0.1:8090`（拒绝默认公网裸奔，推荐 SSH 隧道 / Tailscale / WireGuard）
+[![CI](https://github.com/Bistutu/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/Bistutu/keel/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Bistutu/keel)](https://github.com/Bistutu/keel/releases)
+[![License](https://img.shields.io/badge/License-Apache--2.0-0d9488.svg)](./LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg)](https://go.dev/)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-059669.svg)](#architecture--design)
 
-## 为什么选择 Keel？
+[Quick Start](#quick-start) · [Website](https://bistutu.github.io/keel/) · [MCP Guide](./docs/MCP.md) · [Architecture](./docs/ARCHITECTURE.md) · [Security](./docs/SECURITY.md) · [简体中文](./README_ZH.md)
 
-| 维度 | 传统面板 / 重型 PaaS | **Keel** |
+</div>
+
+Keel is a lightweight, non-intrusive server control panel shipped as a **single ~7 MB static Go binary** (`CGO_ENABLED=0`, **zero third-party Go dependencies**, **zero runtime npm dependencies**). Every site, Compose stack, systemd unit, firewall rule, and scheduled task lives as plain human-readable files on disk — **uninstall Keel anytime and your services keep running**.
+
+<div align="center">
+<table>
+  <tr>
+    <td><img src="./docs/assets/overview-light.png" alt="Keel Overview (Light)" width="460" /></td>
+    <td><img src="./docs/assets/backups-drift-dark.png" alt="Keel Drift & Revisions (Dark)" width="460" /></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Exception-first Overview, Sparklines & Service Topology (Light)</sub></td>
+    <td align="center"><sub>SSH Drift Detection, Unified Diff & Revision Timeline (Dark)</sub></td>
+  </tr>
+</table>
+</div>
+
+## Why Keel?
+
+| Dimension | Traditional Panels / Heavy PaaS | **Keel** |
 | :--- | :--- | :--- |
-| **真相源** | SQLite / Postgres 黑盒，面板坏了难迁移 | **Config-as-Source**：标准文件 + 可选本地 Git，卸载面板服务照跑 |
-| **SSH 手改兼容** | 静默覆盖手动改动 | **SHA-256 漂移检测** + 一键采纳或回滚 |
-| **变更安全** | 直接覆盖配置 | **Stage → Validate → Unified Diff → Snapshot → Fsync+Rename** |
-| **防火墙防失联** | 易误封 SSH 锁死机器 | **端口白名单 + 乐观锁 + DOCKER-USER 护栏 + 60s Deadman 自动回滚** |
-| **AI / MCP** | 托管外部 MCP 或请求内 `confirm: true` 自确认 | **13 个精简工具 + `read_sensitive` 隔离 + 服务端人工 Diff 审批队列** |
-| **运行时负担** | 需要 PG / Redis / Flask / 8GB 前端构建 | **单个 ~8MB 静态二进制，零外部依赖** |
+| **Source of truth** | Opaque SQLite / Postgres DB; hard to migrate | **Config-as-Source**: plain files + optional local Git sync |
+| **Manual SSH edits** | Silently overwritten on next save | **SHA-256 drift detection** with one-click Adopt or Rollback |
+| **Change safety** | Direct overwrite in place | **Stage → Validate → Unified/Split Diff → Snapshot → Atomic Rename** |
+| **Firewall lock-out** | Easy to cut off SSH permanently | **Protected ports + optimistic lock + `DOCKER-USER` guard + 60s Deadman auto-rollback** |
+| **AI / MCP workflow** | Request-level `confirm: true` or external hosting | **13 concise grouped tools + `read_sensitive` isolation + human Diff approval queue** |
+| **Footprint** | PG / Redis / Flask / 8 GB frontend build | **Single ~7 MB binary, 132 KB strict-CSP UI, `0.45 ms/op` cached overview** |
+| **License** | Often GPL, proprietary split, or non-OSI | **Pure Apache-2.0** |
 
-## 快速开始
+## Features (v1.0.0)
+
+- **Config-as-Source Sites & Dual Proxy Dialects**: Renders clean `Caddyfile` (default auto-HTTPS) and `Nginx` configs with strict CRLF/delimiter injection checks, upstream latency probe, and equivalent native commands drawer.
+- **Hybrid Runtime (Compose + systemd)**: First-class `docker-compose.yaml` management with `.env` secret masking (key names separated from values) alongside native `systemd` unit generation.
+- **Service Topology & Telemetry**: 60-point background ring-buffer sampler powering SVG trend sparklines (`0.45 ms/op` cached `/api/v1/overview`), plus automatic `Domain → Proxy → Upstream → Port` routing graph flagging unlistening ports.
+- **Declarative Firewall with Deadman Rollback**: Mutex-serialized mutations, optimistic concurrency (`409 rule_stale`), `DOCKER-USER` chain rendering, and persisted 60s auto-rollback timer across restarts.
+- **AI-Native MCP Control Plane**: Dual transport (`keel mcp` stdio + `POST /mcp` HTTP) exposing 13 scoped tools (`read_only`, `read_sensitive`, `propose_only`, `operator`). Unauthorized tools are hidden from `tools/list`; `propose_only` tokens can never mutate the host directly.
+- **Reversible Backups & Cron Scheduler**: Pure-stdlib `tar.gz` and AES-256-GCM (`KEELENC1`) encrypted archives, dry-run restore preview with safety pre-restore backup (tar-slip protected), and 5-field cron runner with retention pruning.
+- **Security-First Defaults**: Loopback binding (`127.0.0.1:8090`), forced first-run admin setup, PBKDF2-HMAC-SHA256 (210k iterations), RFC 6238 TOTP 2FA, CSRF protection, active session management, jailed file editor, allow-listed diagnostic console, gzip + ETag `304`, and strict CSP (`0` inline styles / `0` inline scripts).
+
+## Quick Start
+
+### From Source
 
 ```bash
-# 构建单二进制（无需联网、无需 node_modules）
+git clone https://github.com/Bistutu/keel.git
+cd keel
 make build
 
-# （可选）填充演示站点、Compose Stack、SSH 漂移与待审 AI 提案
+# Optional: populate a realistic demo workspace (sites, Compose stack, drift & AI proposal)
 ./dist/keel seed --data ./data
 
-# 启动控制面（默认仅绑定本机回环地址）
+# Starts on loopback by default (use SSH tunnel / Tailscale for remote access)
 ./dist/keel serve --data ./data --addr 127.0.0.1:8090
 ```
 
-## v1.0 新增产品与性能特性
+Or via `go install`:
 
-- **后台采样环形缓冲 + Drift TTL 缓存**：60 点 CPU/内存趋势 SVG Sparkline，`/api/v1/overview` 热缓存响应达亚毫秒级。
-- **Gzip 传输压缩 + ETag `304` 缓存协商**：嵌入式静态资源极速加载。
-- **服务路由拓扑图**：自动映射 `域名 → Caddy/Nginx → 上游/Stack/systemd → 监听端口`，标出未监听异常端口，并支持一键 HTTP 上游探测（`/api/v1/sites/{name}/probe`）。
-- **双模式 Diff 对比器**：统一 / 并排（Side-by-Side）切换、真实行号、`+N / -M` 统计与一键复制。
-- **真实 Cron 调度器与可逆备份恢复**：5 字段表达式匹配、自动保留策略裁剪、恢复前预检文件清单与前置安全快照备份（防 tar slip）。
-- **会话管理与密码轮换**：列出活跃会话、一键踢出其他设备、Webhook 变更地址防密钥复用（`secret_target_changed`）。
+```bash
+go install github.com/Bistutu/keel/cmd/keel@latest
+keel serve --data ./data --addr 127.0.0.1:8090
+```
 
-打开 `http://127.0.0.1:8090` 完成首次管理员初始化（无弱默认密码）。
+Open `http://127.0.0.1:8090` to create your administrator account (no weak default password).
 
-### 接入 AI Agent（MCP 协议）
-
-将以下配置加入 Claude Code / Cursor / Codex / Antigravity：
+### Connect Claude Code / Cursor / Codex (MCP)
 
 ```json
 {
@@ -58,11 +93,18 @@ make build
 }
 ```
 
-默认 `propose_only` 权限下，AI **只能诊断状态与提交带 Diff 的 Change Plan**，不能直接修改服务器，也不能读取 `.env` 密钥明文。详见 [docs/MCP.md](docs/MCP.md)。
+See [docs/MCP.md](./docs/MCP.md) for HTTP Bearer token setup and the complete 13-tool scope matrix.
 
-## 常用 CLI 命令
+### Docker
 
 ```bash
+docker build -t keel:local .
+docker run -d --name keel -p 127.0.0.1:8090:8090 -v keel-data:/data keel:local
+```
+
+## CLI Reference
+
+```text
 keel serve      [--data ./data] [--addr 127.0.0.1:8090] [--allow-shell] [--deadman 60]
 keel mcp        [--data ./data] [--scope propose_only|read_only|read_sensitive|operator]
 keel status     [--data ./data] [--json]
@@ -72,16 +114,37 @@ keel rollback   <revision-id> [--data ./data]
 keel drift      [--data ./data]
 keel backup     [--data ./data] [--passphrase-env KEEL_BACKUP_KEY]
 keel token      create|list [--data ./data] [--name n] [--scope s]
+keel seed       [--data ./data]
 keel version
 ```
 
-## 文档
+## Testing & Verification
 
-- [架构设计 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)
-- [REST API 参考 (docs/API.md)](docs/API.md)
-- [MCP 接入指南 (docs/MCP.md)](docs/MCP.md)
-- [安全模型 (docs/SECURITY.md)](docs/SECURITY.md)
+```bash
+# Full regression suite (zero-dep audit, strict CSP audit, vet, -race unit + functional tests, web tests, CLI E2E, cross-compile)
+./scripts/regression.sh
+```
 
-## 开源许可
+- **Unit tests**: 12 Go packages (`go test -race -count=1 ./...`) + 6 Web helper tests (`node --test web/tests/*.test.mjs`)
+- **Functional & CLI tests**: `internal/server/server_test.go` (full HTTP/CSRF/MCP/security lifecycle) + `cmd/keel/main_test.go`
+- **Benchmarks**: `go test -bench=BenchmarkOverviewCached -benchmem ./internal/server/...`
 
-[Apache License 2.0](LICENSE)
+## Architecture & Design
+
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Config-as-Source layout & atomic change pipeline
+- [docs/API.md](./docs/API.md) — REST API reference
+- [docs/MCP.md](./docs/MCP.md) — MCP dual-transport setup & tool matrix
+- [docs/SECURITY.md](./docs/SECURITY.md) — Threat model & defense-in-depth invariants
+
+## Roadmap
+
+- **v1.0 (Current)**: Single-binary control plane, Config-as-Source, atomic Diff/rollback, Deadman firewall, 13-tool MCP approval flow, topology, encrypted backups & restore, cron scheduler.
+- **v1.1**: Real Linux `nftables` / `ufw` + `DOCKER-USER` live apply driver, WebAuthn/Passkey sign-in, ACME DNS-01 certificate lifecycle.
+- **v1.2**: S3 / Cloudflare R2 / WebDAV backup targets, webhook alert dispatch, Git webhook compose redeploys.
+- **v2.0**: Agentless SSH multi-node control + ~2.5 MB outbound-only Go metrics agent.
+
+## Contributing & License
+
+Contributions are welcome! Please read [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md).
+
+Released under the [Apache License 2.0](./LICENSE).

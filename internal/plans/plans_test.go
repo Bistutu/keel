@@ -5,11 +5,11 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/keel-panel/keel/internal/firewall"
-	"github.com/keel-panel/keel/internal/model"
-	"github.com/keel-panel/keel/internal/proxy"
-	"github.com/keel-panel/keel/internal/runtime"
-	"github.com/keel-panel/keel/internal/store"
+	"github.com/Bistutu/keel/internal/firewall"
+	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/proxy"
+	"github.com/Bistutu/keel/internal/runtime"
+	"github.com/Bistutu/keel/internal/store"
 )
 
 func TestPlanProposalDoesNotMutateUntilApproved(t *testing.T) {

@@ -3,7 +3,7 @@ package topology
 import (
 	"testing"
 
-	"github.com/keel-panel/keel/internal/model"
+	"github.com/Bistutu/keel/internal/model"
 )
 
 func TestBuildTopologyDetectsListeningAndUnlisteningPorts(t *testing.T) {

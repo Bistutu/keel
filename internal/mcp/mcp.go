@@ -9,14 +9,14 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/keel-panel/keel/internal/auth"
-	"github.com/keel-panel/keel/internal/firewall"
-	"github.com/keel-panel/keel/internal/model"
-	"github.com/keel-panel/keel/internal/plans"
-	"github.com/keel-panel/keel/internal/proxy"
-	"github.com/keel-panel/keel/internal/runtime"
-	"github.com/keel-panel/keel/internal/store"
-	"github.com/keel-panel/keel/internal/sysinfo"
+	"github.com/Bistutu/keel/internal/auth"
+	"github.com/Bistutu/keel/internal/firewall"
+	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/plans"
+	"github.com/Bistutu/keel/internal/proxy"
+	"github.com/Bistutu/keel/internal/runtime"
+	"github.com/Bistutu/keel/internal/store"
+	"github.com/Bistutu/keel/internal/sysinfo"
 )
 
 const ProtocolVersion = "2024-11-05"

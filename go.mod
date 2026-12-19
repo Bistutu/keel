@@ -1,3 +1,3 @@
-module github.com/keel-panel/keel
+module github.com/Bistutu/keel
 
 go 1.23

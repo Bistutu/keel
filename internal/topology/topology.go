@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/keel-panel/keel/internal/model"
+	"github.com/Bistutu/keel/internal/model"
 )
 
 // Build constructs the real routing graph: Domain -> Proxy -> Upstream/Stack/Service -> Listening Port.

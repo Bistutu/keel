@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/keel-panel/keel/internal/model"
-	"github.com/keel-panel/keel/internal/store"
+	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/store"
 )
 
 const (
