@@ -150,6 +150,33 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	bm.SetTaskHooks(backup.TaskHooks{
+		HTTPClient: netguard.NewSafeClient(30*time.Second, false),
+		DBDumper: func(ctx context.Context, connID, dbName string) (string, error) {
+			res, err := dm.DumpDatabase(ctx, connID, dbName, filepath.Join(st.DataDir(), "backups", "databases"))
+			if err != nil {
+				return "", err
+			}
+			sha := res.SHA256
+			if len(sha) > 12 {
+				sha = sha[:12]
+			}
+			return fmt.Sprintf("dumped %s (%d bytes, sha256=%s)", filepath.Base(res.Path), res.SizeBytes, sha), nil
+		},
+		SSLRenewer: func(ctx context.Context, withinDays int) (string, error) {
+			results, err := ac.RenewDue(ctx, withinDays)
+			if err != nil {
+				return "", err
+			}
+			renewed := 0
+			for _, rr := range results {
+				if rr.Renewed {
+					renewed++
+				}
+			}
+			return fmt.Sprintf("checked %d due order(s), renewed %d", len(results), renewed), nil
+		},
+	})
 	bm.SetEventCallback(func(kind, target, detail string) {
 		if kind == "backup_failed" && al != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

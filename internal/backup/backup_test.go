@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -179,5 +181,148 @@ func TestCronBoundsNextRunAllowShellAndZeroDrift(t *testing.T) {
 	runs, err := m.ListScheduleRuns(task.ID, 10)
 	if err != nil || len(runs) != 1 || runs[0].Status != "ok" {
 		t.Fatalf("expected 1 ok run log, got err=%v runs=%+v", err, runs)
+	}
+}
+
+type mockCronRT struct {
+	gotMethod string
+	gotURL    string
+	status    int
+}
+
+func (rt *mockCronRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	rt.gotMethod = r.Method
+	rt.gotURL = r.URL.String()
+	return &http.Response{
+		StatusCode: rt.status,
+		Body:       io.NopCloser(strings.NewReader("pong")),
+		Header:     make(http.Header),
+		Request:    r,
+	}, nil
+}
+
+func TestSixCronTaskTypes(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+
+	// Seed a site for backup_site fallback archive.
+	if _, err := st.AtomicWrite("sites/blog.json", `{"name":"blog"}`, store.WriteMeta{
+		Target: "site:blog", Summary: "seed", Author: "test", Source: "unit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an old rotated log file for clean_logs fallback.
+	oldLog, _ := st.SafePath("audit/events.jsonl.1")
+	_ = os.WriteFile(oldLog, []byte("old-log-data"), 0o600)
+	past := time.Now().Add(-45 * 24 * time.Hour)
+	_ = os.Chtimes(oldLog, past, past)
+
+	rt := &mockCronRT{status: 200}
+	m.SetTaskHooks(TaskHooks{
+		HTTPClient: &http.Client{Transport: rt},
+		DBDumper: func(ctx context.Context, connID, dbName string) (string, error) {
+			return "dumped " + connID + "/" + dbName, nil
+		},
+		SSLRenewer: func(ctx context.Context, withinDays int) (string, error) {
+			return "renewed certs within 30d", nil
+		},
+	})
+
+	ctx := context.Background()
+
+	// 1. Validation rejections.
+	badCases := []model.ScheduleTask{
+		{Name: "bad-type", TaskType: "bogus", CronExpr: "0 3 * * *"},
+		{Name: "bad-site", TaskType: TaskTypeBackupSite, CronExpr: "0 3 * * *", TaskParams: map[string]string{"site": "../etc"}},
+		{Name: "bad-db", TaskType: TaskTypeBackupDB, CronExpr: "0 3 * * *", TaskParams: map[string]string{"conn_id": "c1"}},
+		{Name: "bad-url", TaskType: TaskTypeURLCurl, CronExpr: "0 3 * * *", TaskParams: map[string]string{"url": "ftp://example.com"}},
+		{Name: "bad-days", TaskType: TaskTypeCleanLogs, CronExpr: "0 3 * * *", TaskParams: map[string]string{"max_age_days": "0"}},
+		{Name: "bad-ssl", TaskType: TaskTypeRenewSSL, CronExpr: "0 3 * * *", TaskParams: map[string]string{"within_days": "365"}},
+	}
+	for _, tc := range badCases {
+		if _, _, err := m.SaveSchedule(tc, "admin", "unit"); err == nil {
+			t.Fatalf("expected SaveSchedule rejection for %s", tc.Name)
+		}
+	}
+
+	// 2. backup_site (fallback archive)
+	tSite, _, err := m.SaveSchedule(model.ScheduleTask{
+		Name: "Backup blog", TaskType: TaskTypeBackupSite, CronExpr: "0 2 * * *",
+		TaskParams: map[string]string{"site": "blog"}, Enabled: true,
+	}, "admin", "unit")
+	if err != nil {
+		t.Fatalf("save backup_site: %v", err)
+	}
+	if out, err := m.RunScheduleNow(ctx, tSite.ID, "admin", "unit"); err != nil || !strings.Contains(out, "keel-site-blog-") {
+		t.Fatalf("run backup_site: out=%q err=%v", out, err)
+	}
+
+	// 3. backup_db
+	tDB, _, err := m.SaveSchedule(model.ScheduleTask{
+		Name: "Backup DB", TaskType: TaskTypeBackupDB, CronExpr: "0 3 * * *",
+		TaskParams: map[string]string{"conn_id": "pg1", "db": "app"}, Enabled: true,
+	}, "admin", "unit")
+	if err != nil {
+		t.Fatalf("save backup_db: %v", err)
+	}
+	if out, err := m.RunScheduleNow(ctx, tDB.ID, "admin", "unit"); err != nil || out != "dumped pg1/app" {
+		t.Fatalf("run backup_db: out=%q err=%v", out, err)
+	}
+
+	// 4. url_curl (POST)
+	tURL, _, err := m.SaveSchedule(model.ScheduleTask{
+		Name: "Ping hook", TaskType: TaskTypeURLCurl, CronExpr: "*/5 * * * *",
+		TaskParams: map[string]string{"url": "https://example.com/health", "method": "POST", "body": "{}"}, Enabled: true,
+	}, "admin", "unit")
+	if err != nil {
+		t.Fatalf("save url_curl: %v", err)
+	}
+	if out, err := m.RunScheduleNow(ctx, tURL.ID, "admin", "unit"); err != nil || !strings.Contains(out, "HTTP 200 pong") || rt.gotMethod != "POST" {
+		t.Fatalf("run url_curl: out=%q method=%q err=%v", out, rt.gotMethod, err)
+	}
+
+	// 5. clean_logs removes aged rotated file.
+	tClean, _, err := m.SaveSchedule(model.ScheduleTask{
+		Name: "Clean logs", TaskType: TaskTypeCleanLogs, CronExpr: "0 4 * * *",
+		TaskParams: map[string]string{"max_age_days": "30"}, Enabled: true,
+	}, "admin", "unit")
+	if err != nil {
+		t.Fatalf("save clean_logs: %v", err)
+	}
+	if out, err := m.RunScheduleNow(ctx, tClean.ID, "admin", "unit"); err != nil || !strings.Contains(out, "cleaned 1 rotated log files") {
+		t.Fatalf("run clean_logs: out=%q err=%v", out, err)
+	}
+	if _, err := os.Stat(oldLog); !os.IsNotExist(err) {
+		t.Fatal("expected old rotated log file to be deleted")
+	}
+
+	// 6. renew_ssl
+	tSSL, _, err := m.SaveSchedule(model.ScheduleTask{
+		Name: "Renew SSL", TaskType: TaskTypeRenewSSL, CronExpr: "0 5 * * *",
+		TaskParams: map[string]string{"within_days": "30"}, Enabled: true,
+	}, "admin", "unit")
+	if err != nil {
+		t.Fatalf("save renew_ssl: %v", err)
+	}
+	if out, err := m.RunScheduleNow(ctx, tSSL.ID, "admin", "unit"); err != nil || !strings.Contains(out, "renewed certs") {
+		t.Fatalf("run renew_ssl: out=%q err=%v", out, err)
+	}
+
+	// 7. url_curl SSRF block using default netguard client.
+	m.SetTaskHooks(TaskHooks{})
+	tSSRF, _, err := m.SaveSchedule(model.ScheduleTask{
+		Name: "SSRF probe", TaskType: TaskTypeURLCurl, CronExpr: "0 6 * * *",
+		TaskParams: map[string]string{"url": "http://169.254.169.254/latest/meta-data/"}, Enabled: true,
+	}, "admin", "unit")
+	if err != nil {
+		t.Fatalf("save ssrf task: %v", err)
+	}
+	if _, err := m.RunScheduleNow(ctx, tSSRF.ID, "admin", "unit"); err == nil {
+		t.Fatal("expected default netguard client to block metadata SSRF URL")
 	}
 }

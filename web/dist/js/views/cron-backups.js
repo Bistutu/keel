@@ -48,9 +48,250 @@ export async function mount(el, ctx) {
   await render();
 }
 
+export const CRON_TASK_TYPES = ['shell', 'backup_site', 'backup_db', 'url_curl', 'clean_logs', 'renew_ssl'];
+
+const TASK_TYPE_BADGE = {
+  shell: '',
+  backup_site: 'info',
+  backup_db: 'info',
+  url_curl: 'accent',
+  clean_logs: 'warn',
+  renew_ssl: 'ok',
+};
+
+export function normalizeTaskType(task) {
+  const raw = String(task?.task_type || '').trim();
+  return CRON_TASK_TYPES.includes(raw) ? raw : 'shell';
+}
+
+export function formatScheduleTarget(task) {
+  const tt = normalizeTaskType(task);
+  const p = task?.task_params || {};
+  switch (tt) {
+    case 'backup_site':
+      return p.site || task?.command || '-';
+    case 'backup_db':
+      return p.conn_id || p.db ? `${p.conn_id || ''}/${p.db || ''}` : (task?.command || '-');
+    case 'url_curl':
+      return p.url ? `${String(p.method || 'GET').toUpperCase()} ${p.url}` : (task?.command || '-');
+    case 'clean_logs':
+      return `>${p.max_age_days || '30'}d`;
+    case 'renew_ssl':
+      return `<=${p.within_days || '30'}d`;
+    default:
+      return task?.command || '-';
+  }
+}
+
+export function buildSchedulePayload(form, existing = null) {
+  const taskType = CRON_TASK_TYPES.includes(form.task_type) ? form.task_type : 'shell';
+  const payload = {
+    name: String(form.name || '').trim(),
+    task_type: taskType,
+    cron_expr: String(form.cron_expr || '').trim(),
+    command: '',
+    enabled: Boolean(form.enabled),
+  };
+  if (existing?.id) payload.id = existing.id;
+
+  if (taskType === 'shell') {
+    payload.command = String(form.command || '').trim();
+    return payload;
+  }
+
+  const params = {};
+  if (taskType === 'backup_site') {
+    params.site = String(form.site || '').trim();
+  } else if (taskType === 'backup_db') {
+    params.conn_id = String(form.conn_id || '').trim();
+    params.db = String(form.db || '').trim();
+  } else if (taskType === 'url_curl') {
+    const method = String(form.method || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET';
+    params.url = String(form.url || '').trim();
+    params.method = method;
+    if (method === 'POST' && form.body) params.body = String(form.body);
+  } else if (taskType === 'clean_logs') {
+    params.max_age_days = String(form.max_age_days || '30').trim();
+  } else if (taskType === 'renew_ssl') {
+    params.within_days = String(form.within_days || '30').trim();
+  }
+  payload.task_params = params;
+  return payload;
+}
+
+function taskTypeBadge(task, t) {
+  const tt = normalizeTaskType(task);
+  const tone = TASK_TYPE_BADGE[tt] || '';
+  return `<span class="badge${tone ? ` ${tone}` : ''}">${esc(t(`cronType_${tt}`))}</span>`;
+}
+
 async function renderCron(body, ctx, reload) {
   const t = ctx.t;
   const tasks = asArray(await keelAPI.schedules(ctx.scope.signal));
+
+  const openScheduleModal = async (existing = null) => {
+    const isEdit = Boolean(existing?.id);
+    const initType = normalizeTaskType(existing);
+    const p = existing?.task_params || {};
+    const initMethod = String(p.method || 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET';
+    const initCron = existing?.cron_expr || '0 3 * * *';
+
+    const [sitesResp, connsResp] = await Promise.all([
+      keelAPI.sites(ctx.scope.signal).catch(() => []),
+      keelAPI.dbConnections(ctx.scope.signal).catch(() => []),
+    ]);
+    const siteNames = asArray(sitesResp).map((s) => s?.name).filter(Boolean);
+    const dbConns = asArray(connsResp).filter((c) => c?.id);
+
+    openModal({
+      title: isEdit ? t('cronEditTitle') : t('cronCreateTitle'),
+      size: 'md',
+      bodyHTML: `
+        <div class="form-grid">
+          <div class="field">
+            <label for="cr-name">${esc(t('cronFieldName'))}</label>
+            <input class="input" id="cr-name" value="${esc(existing?.name || '')}" placeholder="nightly-backup" />
+          </div>
+          <div class="field">
+            <label for="cr-type">${esc(t('cronTaskType'))}</label>
+            <select class="select" id="cr-type">
+              ${CRON_TASK_TYPES.map((tt) => `<option value="${esc(tt)}"${tt === initType ? ' selected' : ''}>${esc(t(`cronType_${tt}`))}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="cr-expr">${esc(t('cronFieldCron'))}</label>
+          <input class="input mono" id="cr-expr" value="${esc(initCron)}" />
+          <div class="field-hint" id="cr-human">${esc(cronHumanize(initCron, ctx.lang()))}</div>
+        </div>
+        <div class="field" data-cr-sec="shell"${initType !== 'shell' ? ' hidden' : ''}>
+          <label for="cr-cmd">${esc(t('cronFieldCommand'))}</label>
+          <input class="input mono" id="cr-cmd" value="${esc(initType === 'shell' ? (existing?.command || '') : '')}" placeholder="keel backup" />
+        </div>
+        <div class="field" data-cr-sec="backup_site"${initType !== 'backup_site' ? ' hidden' : ''}>
+          <label for="cr-site">${esc(t('cronFieldSite'))}</label>
+          <input class="input mono" id="cr-site" list="cr-site-list" value="${esc(p.site || '')}" placeholder="example-site" />
+          <datalist id="cr-site-list">${siteNames.map((n) => `<option value="${esc(n)}"></option>`).join('')}</datalist>
+        </div>
+        <div class="form-grid" data-cr-sec="backup_db"${initType !== 'backup_db' ? ' hidden' : ''}>
+          <div class="field">
+            <label for="cr-conn-id">${esc(t('cronFieldConnID'))}</label>
+            <input class="input mono" id="cr-conn-id" list="cr-conn-list" value="${esc(p.conn_id || '')}" placeholder="dbc_..." />
+            <datalist id="cr-conn-list">${dbConns.map((c) => `<option value="${esc(c.id)}">${esc(c.name || c.id)}</option>`).join('')}</datalist>
+          </div>
+          <div class="field">
+            <label for="cr-db">${esc(t('cronFieldDBName'))}</label>
+            <input class="input mono" id="cr-db" value="${esc(p.db || '')}" placeholder="app_prod" />
+          </div>
+        </div>
+        <div class="stack-v" data-cr-sec="url_curl"${initType !== 'url_curl' ? ' hidden' : ''}>
+          <div class="form-grid">
+            <div class="field">
+              <label for="cr-url">${esc(t('cronFieldURL'))}</label>
+              <input class="input mono" id="cr-url" value="${esc(p.url || '')}" placeholder="https://example.com/health" />
+            </div>
+            <div class="field">
+              <label for="cr-method">${esc(t('cronFieldMethod'))}</label>
+              <select class="select" id="cr-method">
+                <option value="GET"${initMethod === 'GET' ? ' selected' : ''}>GET</option>
+                <option value="POST"${initMethod === 'POST' ? ' selected' : ''}>POST</option>
+              </select>
+            </div>
+          </div>
+          <div class="field" id="cr-body-wrap"${initMethod !== 'POST' ? ' hidden' : ''}>
+            <label for="cr-body">${esc(t('cronFieldBody'))}</label>
+            <textarea class="textarea mono" id="cr-body" rows="3" placeholder='{"ping":true}'>${esc(p.body || '')}</textarea>
+          </div>
+          <div class="field-hint">${esc(t('cronHintURLSafe'))}</div>
+        </div>
+        <div class="field" data-cr-sec="clean_logs"${initType !== 'clean_logs' ? ' hidden' : ''}>
+          <label for="cr-max-age">${esc(t('cronFieldMaxAgeDays'))}</label>
+          <input class="input num" id="cr-max-age" type="number" min="1" max="3650" value="${esc(p.max_age_days || '30')}" />
+          <div class="field-hint">${esc(t('cronHintCleanLogs'))}</div>
+        </div>
+        <div class="field" data-cr-sec="renew_ssl"${initType !== 'renew_ssl' ? ' hidden' : ''}>
+          <label for="cr-within">${esc(t('cronFieldWithinDays'))}</label>
+          <input class="input num" id="cr-within" type="number" min="1" max="90" value="${esc(p.within_days || '30')}" />
+          <div class="field-hint">${esc(t('cronHintRenewSSL'))}</div>
+        </div>
+        <label class="row text-sm">
+          <input type="checkbox" class="checkbox" id="cr-enabled"${existing?.enabled === false ? '' : ' checked'} />
+          <span>${esc(t('cronFieldEnabled'))}</span>
+        </label>
+      `,
+      footerHTML: `<button type="button" class="btn btn-primary" id="cr-save">${esc(t('save'))}</button>`,
+      onMount: (root, close) => {
+        const typeSel = root.querySelector('#cr-type');
+        const methodSel = root.querySelector('#cr-method');
+        const bodyWrap = root.querySelector('#cr-body-wrap');
+        const exprIn = root.querySelector('#cr-expr');
+        const hint = root.querySelector('#cr-human');
+
+        const syncType = () => {
+          const val = typeSel.value;
+          root.querySelectorAll('[data-cr-sec]').forEach((sec) => {
+            sec.hidden = sec.dataset.crSec !== val;
+          });
+        };
+        const syncMethod = () => {
+          if (bodyWrap) bodyWrap.hidden = methodSel?.value !== 'POST';
+        };
+        typeSel?.addEventListener('change', syncType);
+        methodSel?.addEventListener('change', syncMethod);
+        exprIn?.addEventListener('input', () => { hint.textContent = cronHumanize(exprIn.value, ctx.lang()); });
+        syncType();
+        syncMethod();
+
+        root.querySelector('#cr-save')?.addEventListener('click', (e) => {
+          const payload = buildSchedulePayload(
+            {
+              name: root.querySelector('#cr-name').value,
+              task_type: typeSel.value,
+              cron_expr: exprIn.value,
+              command: root.querySelector('#cr-cmd').value,
+              site: root.querySelector('#cr-site').value,
+              conn_id: root.querySelector('#cr-conn-id').value,
+              db: root.querySelector('#cr-db').value,
+              url: root.querySelector('#cr-url').value,
+              method: methodSel?.value || 'GET',
+              body: root.querySelector('#cr-body')?.value || '',
+              max_age_days: root.querySelector('#cr-max-age').value,
+              within_days: root.querySelector('#cr-within').value,
+              enabled: root.querySelector('#cr-enabled').checked,
+            },
+            existing
+          );
+
+          if (!payload.name) { toast(t('cronReqName'), 'error'); return; }
+          if (payload.task_type === 'shell' && (!payload.command || /[\r\n]/.test(payload.command))) {
+            toast(t('cronReqCommand'), 'error');
+            return;
+          }
+          if (payload.task_type === 'backup_site' && !payload.task_params.site) {
+            toast(t('cronReqSite'), 'error');
+            return;
+          }
+          if (payload.task_type === 'backup_db' && (!payload.task_params.conn_id || !payload.task_params.db)) {
+            toast(t('cronReqDB'), 'error');
+            return;
+          }
+          if (payload.task_type === 'url_curl' && !/^https?:\/\//.test(payload.task_params.url || '')) {
+            toast(t('cronReqURL'), 'error');
+            return;
+          }
+
+          withBusy(e.currentTarget, async () => {
+            try {
+              await keelAPI.saveSchedule(payload, isEdit);
+              toast(t('save'), 'ok');
+              close();
+              reload();
+            } catch (err) { toast(err.message, 'error'); }
+          });
+        });
+      },
+    });
+  };
 
   body.innerHTML = `
     ${cardHead({
@@ -59,21 +300,31 @@ async function renderCron(body, ctx, reload) {
     })}
     <div class="table-wrap is-cards">
       <table class="responsive-table">
-        <thead><tr><th>Name</th><th>Cron</th><th>Next Run</th><th>Command</th><th>Last</th><th></th></tr></thead>
+        <thead><tr>
+          <th>${esc(t('cronColName'))}</th>
+          <th>${esc(t('cronColType'))}</th>
+          <th>${esc(t('cronColSchedule'))}</th>
+          <th>${esc(t('cronColNext'))}</th>
+          <th>${esc(t('cronColTarget'))}</th>
+          <th>${esc(t('cronColLast'))}</th>
+          <th></th>
+        </tr></thead>
         <tbody>
           ${
             tasks.length === 0
-              ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'automation', title: t('cronEmpty') })}</td></tr>`
+              ? `<tr><td colspan="7" class="empty-cell">${emptyState({ iconName: 'automation', title: t('cronEmpty') })}</td></tr>`
               : tasks
                   .map(
                     (tk) => `<tr>
-                      <td class="col-primary fw-500">${esc(tk.name)}</td>
-                      <td data-label="Cron"><div class="mono text-xs">${esc(tk.cron_expr)}</div><div class="text-xs subtle">${esc(cronHumanize(tk.cron_expr, ctx.lang()))}</div></td>
-                      <td class="num text-xs nowrap" data-label="Next">${tk.next_run_at ? formatTime(tk.next_run_at, ctx.lang()) : '-'}</td>
-                      <td class="mono text-xs truncate max-w-220" data-label="Cmd">${esc(tk.command)}</td>
-                      <td class="text-xs" data-label="Last">${tk.last_status ? badgeForStatus(tk.last_status) : '-'} ${tk.last_run_at ? formatTime(tk.last_run_at, ctx.lang()) : ''}</td>
+                      <td class="col-primary fw-500">${esc(tk.name)}${tk.enabled === false ? ` ${badgeForStatus('disabled')}` : ''}</td>
+                      <td data-label="${esc(t('cronColType'))}">${taskTypeBadge(tk, t)}</td>
+                      <td data-label="${esc(t('cronColSchedule'))}"><div class="mono text-xs">${esc(tk.cron_expr)}</div><div class="text-xs subtle">${esc(cronHumanize(tk.cron_expr, ctx.lang()))}</div></td>
+                      <td class="num text-xs nowrap" data-label="${esc(t('cronColNext'))}">${tk.next_run_at ? formatTime(tk.next_run_at, ctx.lang()) : '-'}</td>
+                      <td class="mono text-xs truncate max-w-220" data-label="${esc(t('cronColTarget'))}">${esc(formatScheduleTarget(tk))}</td>
+                      <td class="text-xs" data-label="${esc(t('cronColLast'))}">${tk.last_status ? badgeForStatus(tk.last_status) : '-'} ${tk.last_run_at ? formatTime(tk.last_run_at, ctx.lang()) : ''}</td>
                       <td class="col-actions"><div class="table-actions">
                         <button type="button" class="btn btn-sm" data-cr-run="${esc(tk.id)}">${esc(t('runNow'))}</button>
+                        <button type="button" class="btn btn-sm" data-cr-edit="${esc(tk.id)}">${esc(t('edit'))}</button>
                         <button type="button" class="btn btn-sm btn-ghost" data-cr-hist="${esc(tk.id)}" data-cr-name="${esc(tk.name)}">${esc(t('cronHistory'))}</button>
                         <button type="button" class="btn btn-sm btn-danger" data-cr-del="${esc(tk.id)}" data-cr-name="${esc(tk.name)}">${esc(t('delete'))}</button>
                       </div></td>
@@ -86,37 +337,13 @@ async function renderCron(body, ctx, reload) {
     </div>
   `;
 
-  body.querySelector('#cr-new')?.addEventListener('click', () => {
-    openModal({
-      title: t('tabCron'),
-      size: 'sm',
-      bodyHTML: `
-        <div class="field"><label for="cr-name">Name</label><input class="input" id="cr-name" placeholder="nightly-backup" /></div>
-        <div class="field">
-          <label for="cr-expr">Cron</label>
-          <input class="input mono" id="cr-expr" value="0 3 * * *" />
-          <div class="field-hint" id="cr-human">${esc(cronHumanize('0 3 * * *', ctx.lang()))}</div>
-        </div>
-        <div class="field"><label for="cr-cmd">Command</label><input class="input mono" id="cr-cmd" placeholder="keel backup" /></div>
-      `,
-      footerHTML: `<button type="button" class="btn btn-primary" id="cr-save">${esc(t('save'))}</button>`,
-      onMount: (root, close) => {
-        const exprIn = root.querySelector('#cr-expr');
-        const hint = root.querySelector('#cr-human');
-        exprIn?.addEventListener('input', () => { hint.textContent = cronHumanize(exprIn.value, ctx.lang()); });
-        root.querySelector('#cr-save')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            try {
-              await keelAPI.saveSchedule({ name: root.querySelector('#cr-name').value.trim(), cron_expr: exprIn.value.trim(), command: root.querySelector('#cr-cmd').value.trim(), enabled: true }, false);
-              toast(t('save'), 'ok');
-              close();
-              reload();
-            } catch (err) { toast(err.message, 'error'); }
-          })
-        );
-      },
-    });
-  });
+  body.querySelector('#cr-new')?.addEventListener('click', () => { openScheduleModal(null); });
+  body.querySelectorAll('[data-cr-edit]').forEach((b) =>
+    b.addEventListener('click', () => {
+      const existing = tasks.find((tk) => tk.id === b.dataset.crEdit);
+      if (existing) openScheduleModal(existing);
+    })
+  );
 
   body.querySelectorAll('[data-cr-run]').forEach((b) =>
     b.addEventListener('click', () =>
