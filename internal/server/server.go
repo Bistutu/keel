@@ -26,9 +26,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Bistutu/keel/internal/acme"
 	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/backup"
+	"github.com/Bistutu/keel/internal/dbmgr"
 	"github.com/Bistutu/keel/internal/firewall"
 	"github.com/Bistutu/keel/internal/mcp"
 	"github.com/Bistutu/keel/internal/model"
@@ -63,6 +65,8 @@ type Server struct {
 	firewall   *firewall.Manager
 	backup     *backup.Manager
 	alerts     *alerts.Engine
+	dbmgr      *dbmgr.Manager
+	acme       *acme.Manager
 	plans      *plans.Manager
 	mcp        *mcp.Server
 	sampler    *sysinfo.Sampler
@@ -123,6 +127,29 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	dm, err := dbmgr.New(dbmgr.Options{
+		DataDir:      st.DataDir(),
+		GetSecret:    st.GetSecret,
+		SetSecret:    st.SetSecret,
+		DeleteSecret: st.DeleteSecret,
+	})
+	if err != nil {
+		return nil, err
+	}
+	ac, err := acme.New(acme.Options{
+		DataDir:            st.DataDir(),
+		HTTPClient:         netguard.NewSafeClient(30*time.Second, false),
+		GetSecret:          st.GetSecret,
+		SetSecret:          st.SetSecret,
+		DeleteSecret:       st.DeleteSecret,
+		DefaultStagingMode: true,
+		SaveCert: func(order acme.Order, certPEM, keyPEM string) error {
+			return saveACMECertToStore(st, order, certPEM, keyPEM)
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
 	bm.SetEventCallback(func(kind, target, detail string) {
 		if kind == "backup_failed" && al != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -157,6 +184,8 @@ func New(cfg Config) (*Server, error) {
 		firewall:   fw,
 		backup:     bm,
 		alerts:     al,
+		dbmgr:      dm,
+		acme:       ac,
 		plans:      pm,
 		mcp:        mc,
 		sampler:    sampler,
@@ -396,6 +425,7 @@ func conditionalGzip(next http.Handler) http.Handler {
 			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
 			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
 			p == "/healthz" ||
+			strings.HasPrefix(p, "/.well-known/acme-challenge/") ||
 			p == "/api/v1/logs/stream" ||
 			p == "/api/v1/terminal/ws" ||
 			strings.HasSuffix(p, "/download") ||
@@ -426,12 +456,13 @@ func securityHeaders(next http.Handler) http.Handler {
 func (s *Server) registerRoutes() {
 	m := s.mux
 
-	// Liveness (unauthenticated, un-gzipped)
+	// Liveness & public RFC 8555 ACME HTTP-01 challenge (unauthenticated, un-gzipped)
 	m.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": "ok", "version": s.cfg.Version})
 	})
+	m.HandleFunc("GET /.well-known/acme-challenge/{token}", s.handleACMEHTTP01)
 
 	// HTTP MCP JSON-RPC 2.0 (Bearer token required!)
 	m.HandleFunc("POST /mcp", func(w http.ResponseWriter, r *http.Request) {
@@ -629,6 +660,32 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/console/exec", s.withAuth(model.ScopeOperator, true, s.handleConsoleExec))
 	m.HandleFunc("GET /api/v1/terminal/ws", s.withAuth(model.ScopeOperator, true, s.handleTerminalWS))
 	m.HandleFunc("GET /api/v1/terminal/sessions", s.withAuth(model.ScopeOperator, true, s.handleTerminalSessions))
+
+	// Databases (PR #6)
+	m.HandleFunc("GET /api/v1/databases/drivers", s.withAuth(model.ScopeReadOnly, false, s.handleDBDrivers))
+	m.HandleFunc("GET /api/v1/databases/connections", s.withAuth(model.ScopeReadOnly, false, s.handleListDBConnections))
+	m.HandleFunc("POST /api/v1/databases/connections", s.withAuth(model.ScopeOperator, true, s.handleSaveDBConnection))
+	m.HandleFunc("PUT /api/v1/databases/connections/{id}", s.withAuth(model.ScopeOperator, true, s.handleSaveDBConnection))
+	m.HandleFunc("DELETE /api/v1/databases/connections/{id}", s.withAuth(model.ScopeOperator, true, s.handleDeleteDBConnection))
+	m.HandleFunc("POST /api/v1/databases/connections/{id}/ping", s.withAuth(model.ScopeReadOnly, false, s.handleDBPing))
+	m.HandleFunc("GET /api/v1/databases/connections/{id}/dbs", s.withAuth(model.ScopeReadOnly, false, s.handleDBListDatabases))
+	m.HandleFunc("POST /api/v1/databases/connections/{id}/dbs", s.withAuth(model.ScopeOperator, true, s.handleDBCreateDatabase))
+	m.HandleFunc("DELETE /api/v1/databases/connections/{id}/dbs/{db}", s.withAuth(model.ScopeOperator, true, s.handleDBDropDatabase))
+	m.HandleFunc("GET /api/v1/databases/connections/{id}/dbs/{db}/tables", s.withAuth(model.ScopeReadOnly, false, s.handleDBListTables))
+	m.HandleFunc("POST /api/v1/databases/connections/{id}/users", s.withAuth(model.ScopeOperator, true, s.handleDBCreateUser))
+	m.HandleFunc("POST /api/v1/databases/connections/{id}/dbs/{db}/dump", s.withAuth(model.ScopeOperator, true, s.handleDBDump))
+	m.HandleFunc("POST /api/v1/databases/connections/{id}/query", s.withAuth(model.ScopeOperator, false, s.handleDBQuery))
+
+	// ACME / Let's Encrypt (PR #6)
+	m.HandleFunc("GET /api/v1/acme/info", s.withAuth(model.ScopeReadOnly, false, s.handleACMEInfo))
+	m.HandleFunc("PUT /api/v1/acme/cloudflare-token", s.withAuth(model.ScopeOperator, true, s.handleACMESetCloudflareToken))
+	m.HandleFunc("GET /api/v1/acme/orders", s.withAuth(model.ScopeReadOnly, false, s.handleACMEListOrders))
+	m.HandleFunc("POST /api/v1/acme/orders", s.withAuth(model.ScopeOperator, false, s.handleACMECreateOrder))
+	m.HandleFunc("GET /api/v1/acme/orders/{id}", s.withAuth(model.ScopeReadOnly, false, s.handleACMEGetOrder))
+	m.HandleFunc("POST /api/v1/acme/orders/{id}/verify", s.withAuth(model.ScopeOperator, false, s.handleACMEVerifyOrder))
+	m.HandleFunc("DELETE /api/v1/acme/orders/{id}", s.withAuth(model.ScopeOperator, false, s.handleACMEDeleteOrder))
+	m.HandleFunc("POST /api/v1/acme/renew-due", s.withAuth(model.ScopeOperator, false, s.handleACMERenewDue))
+	m.HandleFunc("GET /api/v1/acme/logs", s.withAuth(model.ScopeReadOnly, false, s.handleACMELogs))
 
 	// Settings (PUT is session-only!)
 	m.HandleFunc("GET /api/v1/settings", s.withAuth(model.ScopeReadOnly, false, s.handleGetSettings))

@@ -96,12 +96,15 @@ test('router parses parameterized hashes, resolves legacy aliases, and blocks ba
   assert.equal(parseRoute('#/drift').params.tab, 'drift');
   assert.equal(parseRoute('#/security').view, 'settings');
   assert.equal(parseRoute('#/security').params.tab, 'security');
+  assert.equal(parseRoute('#/db').view, 'databases');
+  assert.equal(parseRoute('#/acme').view, 'sites');
+  assert.equal(parseRoute('#/acme').params.tab, 'acme');
 
   // Reject traversal / invalid IDs
   assert.equal(parseRoute('#/sites/..').id, '');
   assert.equal(parseRoute('#/sites/%2e%2e').id, '');
   assert.equal(parseRoute('#/nonexistent-view').view, 'overview');
-  assert.equal(VALID_VIEWS.size, 15);
+  assert.equal(VALID_VIEWS.size, 16);
   assert.equal(buildHash('plans', 'p_1', { status: 'pending', empty: '' }), '#/plans/p_1?status=pending');
 });
 
