@@ -5,10 +5,12 @@ import (
 
 	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/backup"
+	"github.com/Bistutu/keel/internal/dbmgr"
 	"github.com/Bistutu/keel/internal/model"
 	kruntime "github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
 	"github.com/Bistutu/keel/internal/sysinfo"
+	"github.com/Bistutu/keel/internal/syssec"
 	"github.com/Bistutu/keel/internal/tlsinfo"
 )
 
@@ -22,6 +24,10 @@ func (s *Server) wireMCPProviders() {
 	}
 	s.mcp.SetCron(mcpCronAdapter{bm: s.backup})
 	s.mcp.SetBackup(mcpBackupAdapter{bm: s.backup})
+	if s.dbmgr != nil {
+		s.mcp.SetDatabase(mcpDatabaseAdapter{dm: s.dbmgr})
+	}
+	s.mcp.SetSecurity(mcpSecurityAdapter{})
 }
 
 type mcpMetricsAdapter struct {
@@ -184,4 +190,74 @@ func (a mcpBackupAdapter) VerifyArchive(id, passphrase string) (bool, string, er
 
 func (a mcpBackupAdapter) PreviewRestore(id, passphrase string) (model.RestorePreview, error) {
 	return a.bm.PreviewRestore(id, passphrase)
+}
+
+type mcpDatabaseAdapter struct {
+	dm *dbmgr.Manager
+}
+
+func (a mcpDatabaseAdapter) DriverStatus() map[string]bool {
+	return a.dm.DriverStatus()
+}
+
+func (a mcpDatabaseAdapter) ListConnections() (any, error) {
+	return a.dm.ListConnections()
+}
+
+func (a mcpDatabaseAdapter) Ping(ctx context.Context, connID string) (any, error) {
+	return a.dm.Ping(ctx, connID)
+}
+
+func (a mcpDatabaseAdapter) ListDatabases(ctx context.Context, connID string) (any, error) {
+	return a.dm.ListDatabases(ctx, connID)
+}
+
+func (a mcpDatabaseAdapter) ListTables(ctx context.Context, connID, dbName string) (any, error) {
+	return a.dm.ListTables(ctx, connID, dbName)
+}
+
+func (a mcpDatabaseAdapter) QueryReadOnly(ctx context.Context, connID, dbName, query string, maxRows int) (any, error) {
+	return a.dm.Query(ctx, connID, dbName, query, false, maxRows)
+}
+
+type mcpSecurityAdapter struct{}
+
+func (mcpSecurityAdapter) SSHStatus(ctx context.Context) (any, error) {
+	cfg, _, err := getSysSecManager().LoadSSHConfig()
+	if err != nil {
+		return map[string]any{"available": false, "message": err.Error()}, nil
+	}
+	return map[string]any{"available": true, "settings": cfg}, nil
+}
+
+func (mcpSecurityAdapter) SSHKeys() (any, error) {
+	keyPath, err := defaultAuthorizedKeysPath()
+	if err != nil {
+		return []syssec.SSHKey{}, nil
+	}
+	keys, err := syssec.ListAuthorizedKeys(keyPath)
+	if err != nil {
+		return []syssec.SSHKey{}, nil
+	}
+	return keys, nil
+}
+
+func (mcpSecurityAdapter) Fail2BanStatus(ctx context.Context) (any, error) {
+	return getSysSecManager().Fail2banStatus(ctx)
+}
+
+func (mcpSecurityAdapter) ListSessions() (any, error) {
+	return getSysSecManager().ListActiveSessions(context.Background())
+}
+
+func (mcpSecurityAdapter) ToolboxStatus(ctx context.Context) (any, error) {
+	return getSysSecManager().ToolboxInfo(ctx), nil
+}
+
+func (mcpSecurityAdapter) ListHosts() (any, error) {
+	entries, _, err := getSysSecManager().LoadHosts()
+	if err != nil {
+		return nil, err
+	}
+	return entries, nil
 }

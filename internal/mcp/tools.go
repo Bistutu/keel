@@ -253,6 +253,28 @@ func buildTools() []toolDef {
 			scope:       model.ScopeReadOnly,
 		},
 		{
+			Name:        "keel_database",
+			Description: "Inspect database drivers/connections/schemas or execute read-only queries (writes disabled, zero passwords exposed).",
+			InputSchema: objSchema(map[string]any{
+				"action":   strEnum("Operation to perform.", "drivers", "connections", "ping", "databases", "tables", "query_readonly"),
+				"conn_id":  map[string]any{"type": "string", "description": "Database connection ID"},
+				"db":       map[string]any{"type": "string", "description": "Database name for tables/query_readonly"},
+				"query":    map[string]any{"type": "string", "description": "Read-only SQL or Redis query"},
+				"max_rows": intRange("Max rows for query_readonly (default: 100).", 1, 500),
+			}, "action"),
+			Annotations: readAnn,
+			scope:       model.ScopeReadOnly,
+		},
+		{
+			Name:        "keel_security",
+			Description: "Read-only security status inspection for SSH config, authorized keys, fail2ban, active sessions, toolbox, and /etc/hosts.",
+			InputSchema: objSchema(map[string]any{
+				"action": strEnum("Inspection target.", "ssh", "ssh_keys", "fail2ban", "sessions", "toolbox", "hosts"),
+			}, "action"),
+			Annotations: readAnn,
+			scope:       model.ScopeReadOnly,
+		},
+		{
 			Name:        "keel_get_secret_env",
 			Description: "Read plaintext .env values for a stack (isolated read_sensitive scope; EVERY call is audit-logged without recording secret values).",
 			InputSchema: objSchema(map[string]any{

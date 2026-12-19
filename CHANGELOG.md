@@ -2,6 +2,18 @@
 
 All notable changes to Keel are documented in this file.
 
+## [1.1.2] - 2026-12-19
+
+### Added
+- **MCP Tool Expansion (`18 → 20` tools)**: Added read-only `keel_database` (`drivers|connections|ping|databases|tables|query_readonly`) and `keel_security` (`ssh|ssh_keys|fail2ban|sessions|toolbox|hosts`) tools (`read_only=17`, `read_sensitive=18`, `propose_only=18`, `operator=20`).
+- **Docs & Screenshot Sync**: Updated README, README_ZH, MCP guide, and landing page with refreshed elevated card UI / ACME screenshot (`acme-card-ui.png`).
+
+## [1.1.1] - 2026-12-19
+
+### Changed
+- **Elevated Card UI & Minimalist Copy**: Refreshed visual polish and natural jargon-free Chinese/English sidebar labels (`服务关系`/`网站`/`容器`/`系统服务`/`文件`/`终端`/`SSH 与安全`/`任务与备份`/`变更审核`/`管理`).
+- **6 Built-In Cron Task Types**: Added first-class `shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, and `renew_ssl` task execution and validation.
+
 ## [1.1.0] - 2026-12-19
 
 Major feature-parity release delivering BT/1Panel-class everyday ops alongside Keel's Config-as-Source & AI-approval safety model — still **zero third-party Go deps**, **zero runtime npm deps**, `CGO_ENABLED=0`, and pure **Apache-2.0** (`21` Go packages tested with `-race`).

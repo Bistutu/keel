@@ -103,6 +103,24 @@ type BackupProvider interface {
 	PreviewRestore(id, passphrase string) (model.RestorePreview, error)
 }
 
+type DatabaseProvider interface {
+	DriverStatus() map[string]bool
+	ListConnections() (any, error)
+	Ping(ctx context.Context, connID string) (any, error)
+	ListDatabases(ctx context.Context, connID string) (any, error)
+	ListTables(ctx context.Context, connID, dbName string) (any, error)
+	QueryReadOnly(ctx context.Context, connID, dbName, query string, maxRows int) (any, error)
+}
+
+type SecurityProvider interface {
+	SSHStatus(ctx context.Context) (any, error)
+	SSHKeys() (any, error)
+	Fail2BanStatus(ctx context.Context) (any, error)
+	ListSessions() (any, error)
+	ToolboxStatus(ctx context.Context) (any, error)
+	ListHosts() (any, error)
+}
+
 // Runtime adapter interfaces handle either v1.0.0 or v1.0.1 TailLogs signatures.
 type logTailerSince interface {
 	TailLogsSince(source, target string, lines int, query, level, since string) ([]runtime.LogEntry, error)
@@ -126,6 +144,8 @@ type Server struct {
 	alerts   AlertProvider
 	cron     CronProvider
 	backup   BackupProvider
+	database DatabaseProvider
+	security SecurityProvider
 	version  string
 	bindAddr string
 }
@@ -147,13 +167,15 @@ func New(st *store.Store, pr *proxy.Manager, rt *runtime.Manager, fw *firewall.M
 	}
 }
 
-func (s *Server) SetMetrics(p MetricsProvider) { s.metrics = p }
-func (s *Server) SetDocker(p DockerProvider)   { s.docker = p }
-func (s *Server) SetCerts(p CertProvider)      { s.certs = p }
-func (s *Server) SetAlerts(p AlertProvider)    { s.alerts = p }
-func (s *Server) SetCron(p CronProvider)       { s.cron = p }
-func (s *Server) SetBackup(p BackupProvider)   { s.backup = p }
-func (s *Server) SetBindAddr(addr string)      { s.bindAddr = addr }
+func (s *Server) SetMetrics(p MetricsProvider)   { s.metrics = p }
+func (s *Server) SetDocker(p DockerProvider)     { s.docker = p }
+func (s *Server) SetCerts(p CertProvider)        { s.certs = p }
+func (s *Server) SetAlerts(p AlertProvider)      { s.alerts = p }
+func (s *Server) SetCron(p CronProvider)         { s.cron = p }
+func (s *Server) SetBackup(p BackupProvider)     { s.backup = p }
+func (s *Server) SetDatabase(p DatabaseProvider) { s.database = p }
+func (s *Server) SetSecurity(p SecurityProvider) { s.security = p }
+func (s *Server) SetBindAddr(addr string)        { s.bindAddr = addr }
 
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer, caller auth.Identity) error {
 	reader := bufio.NewReaderSize(r, 64*1024)
@@ -931,6 +953,73 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}
 		default:
 			err = fmt.Errorf("invalid action %q for keel_plan", action)
+		}
+
+	case "keel_database":
+		if s.database == nil {
+			return "database provider is not configured", true
+		}
+		action, _ := strArg("action")
+		switch action {
+		case "drivers":
+			data = s.database.DriverStatus()
+		case "connections":
+			data, err = s.database.ListConnections()
+		case "ping":
+			connID, _ := strArg("conn_id")
+			if strings.TrimSpace(connID) == "" {
+				return "argument \"conn_id\" is required for action=ping", true
+			}
+			data, err = s.database.Ping(ctx, connID)
+		case "databases":
+			connID, _ := strArg("conn_id")
+			if strings.TrimSpace(connID) == "" {
+				return "argument \"conn_id\" is required for action=databases", true
+			}
+			data, err = s.database.ListDatabases(ctx, connID)
+		case "tables":
+			connID, _ := strArg("conn_id")
+			dbName, _ := strArg("db")
+			if strings.TrimSpace(connID) == "" {
+				return "argument \"conn_id\" is required for action=tables", true
+			}
+			data, err = s.database.ListTables(ctx, connID, dbName)
+		case "query_readonly":
+			connID, _ := strArg("conn_id")
+			dbName, _ := strArg("db")
+			query, _ := strArg("query")
+			maxRows, e := intArg("max_rows", 100, 1, 500)
+			if e != nil {
+				return e.Error(), true
+			}
+			if strings.TrimSpace(connID) == "" || strings.TrimSpace(query) == "" {
+				return "arguments \"conn_id\" and \"query\" are required for action=query_readonly", true
+			}
+			data, err = s.database.QueryReadOnly(ctx, connID, dbName, query, maxRows)
+		default:
+			err = fmt.Errorf("invalid action %q for keel_database", action)
+		}
+
+	case "keel_security":
+		if s.security == nil {
+			return "security provider is not configured", true
+		}
+		action, _ := strArg("action")
+		switch action {
+		case "ssh":
+			data, err = s.security.SSHStatus(ctx)
+		case "ssh_keys":
+			data, err = s.security.SSHKeys()
+		case "fail2ban":
+			data, err = s.security.Fail2BanStatus(ctx)
+		case "sessions":
+			data, err = s.security.ListSessions()
+		case "toolbox":
+			data, err = s.security.ToolboxStatus(ctx)
+		case "hosts":
+			data, err = s.security.ListHosts()
+		default:
+			err = fmt.Errorf("invalid action %q for keel_security", action)
 		}
 
 	case "keel_get_secret_env":
