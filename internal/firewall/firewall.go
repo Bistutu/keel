@@ -216,9 +216,12 @@ func (m *Manager) SetDriver(d Driver) {
 	m.mu.Unlock()
 }
 
-func (m *Manager) activeDriverLocked() Driver {
-	if m.driver != nil {
-		return m.driver
+func detectDriver(euid int) Driver {
+	// Auto-detecting live OS firewall drivers requires root privileges; non-root
+	// processes (CI runners, unprivileged containers, local dev) fall back honestly
+	// to dryrun instead of failing on netlink EPERM.
+	if euid != 0 {
+		return dryRunDriver{}
 	}
 	if (nftablesDriver{}).Available() {
 		return nftablesDriver{}
@@ -230,6 +233,13 @@ func (m *Manager) activeDriverLocked() Driver {
 		return iptablesDriver{}
 	}
 	return dryRunDriver{}
+}
+
+func (m *Manager) activeDriverLocked() Driver {
+	if m.driver != nil {
+		return m.driver
+	}
+	return detectDriver(os.Geteuid())
 }
 
 func (m *Manager) DriverName() string {
