@@ -528,7 +528,7 @@ async function renderACME(body, ctx, reload) {
         </select></div>
         <label class="checkbox"><input type="checkbox" id="ao-stg" checked /> ${esc(t('acmeStaging'))}</label>
       `,
-      footerHTML: `<button type="button" class="btn btn-primary" id="ao-go">${esc(t('create'))}</button>`,
+      footerHTML: `<button type="button" class="btn btn-primary" id="ao-go">${esc(t('acmeCreateOrderBtn'))}</button>`,
       onMount: (root, close) => {
         root.querySelector('#ao-go')?.addEventListener('click', (e) =>
           withBusy(e.currentTarget, async () => {

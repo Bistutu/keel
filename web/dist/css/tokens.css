@@ -4,17 +4,17 @@
 :root {
   color-scheme: light;
 
-  /* Neutral Zinc Surfaces */
-  --bg: #fafafa;
+  /* Neutral Zinc Surfaces — soft canvas behind crisp elevated cards */
+  --bg: #f5f6f8;
   --surface: #ffffff;
-  --surface-2: #f4f4f5;
-  --surface-3: #e4e4e7;
+  --surface-2: #eff1f4;
+  --surface-3: #e2e5ea;
   --surface-elevated: #ffffff;
-  --scrim: rgba(9, 9, 11, 0.48);
+  --scrim: rgba(15, 23, 42, 0.44);
 
   /* Hairline Borders */
-  --border: rgba(24, 24, 27, 0.08);
-  --border-strong: rgba(24, 24, 27, 0.15);
+  --border: rgba(15, 23, 42, 0.07);
+  --border-strong: rgba(15, 23, 42, 0.13);
   --border-focus: #0d9488;
 
   /* Typography Contrast (>= 4.5:1 on --surface and --surface-2) */
@@ -72,10 +72,12 @@
   --chart-crosshair: rgba(24, 24, 27, 0.28);
 
   /* Elevation */
-  --shadow-xs: 0 1px 1px rgba(9, 9, 11, 0.03);
-  --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.04);
-  --shadow-md: 0 8px 24px rgba(9, 9, 11, 0.08);
-  --shadow-lg: 0 20px 50px rgba(9, 9, 11, 0.14);
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 14px -4px rgba(15, 23, 42, 0.06);
+  --shadow-card-hover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 12px 24px -8px rgba(15, 23, 42, 0.10);
+  --shadow-md: 0 10px 28px -6px rgba(15, 23, 42, 0.12);
+  --shadow-lg: 0 24px 56px -12px rgba(15, 23, 42, 0.20);
 
   /* Spacing & Layout */
   --space-1: 4px;
@@ -92,8 +94,8 @@
   /* Radii */
   --radius-xs: 6px;
   --radius-sm: 8px;
-  --radius: 12px;
-  --radius-lg: 14px;
+  --radius: 14px;
+  --radius-lg: 16px;
   --radius-pill: 999px;
 
   /* Motion */
@@ -125,17 +127,17 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
 
-  /* Neutral Zinc Surfaces */
-  --bg: #09090b;
-  --surface: #111113;
-  --surface-2: #18181b;
-  --surface-3: #242429;
-  --surface-elevated: #141417;
-  --scrim: rgba(0, 0, 0, 0.62);
+  /* Neutral Zinc Surfaces — deep obsidian canvas behind lifted charcoal cards */
+  --bg: #0a0b0e;
+  --surface: #13151a;
+  --surface-2: #1a1d24;
+  --surface-3: #252932;
+  --surface-elevated: #171a21;
+  --scrim: rgba(0, 0, 0, 0.66);
 
   /* Hairline Borders */
   --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-strong: rgba(255, 255, 255, 0.15);
   --border-focus: #14b8a6;
 
   /* Typography Contrast (>= 4.5:1 on --surface and --surface-2) */
@@ -179,8 +181,10 @@
   --chart-crosshair: rgba(255, 255, 255, 0.30);
 
   /* Elevation */
-  --shadow-xs: 0 1px 1px rgba(0, 0, 0, 0.35);
-  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
-  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.52);
-  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.68);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.40);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.50);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.42), 0 6px 18px -6px rgba(0, 0, 0, 0.52);
+  --shadow-card-hover: 0 4px 12px rgba(0, 0, 0, 0.50), 0 14px 28px -8px rgba(0, 0, 0, 0.62);
+  --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.58);
+  --shadow-lg: 0 28px 64px rgba(0, 0, 0, 0.72);
 }
