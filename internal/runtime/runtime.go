@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,10 +22,27 @@ import (
 	"github.com/Bistutu/keel/internal/store"
 )
 
+// ErrDockerUnavailable is returned when Docker operations require a running daemon.
+var ErrDockerUnavailable = errors.New("docker daemon is unavailable")
+
+const (
+	maxExecOutputBytes = 256 * 1024
+	maxInspectBytes    = 128 * 1024
+	systemdDir         = "/etc/systemd/system"
+)
+
+var (
+	dockerIDRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	imageRefRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$`)
+	psSafeFlag  = regexp.MustCompile(`^-[a-zA-Z]+$`)
+	dateFmtFlag = regexp.MustCompile(`^\+[a-zA-Z0-9%:_./T-]{1,40}$`)
+)
+
 type ActionResult struct {
 	OK      bool   `json:"ok"`
 	Output  string `json:"output"`
 	Command string `json:"command"`
+	DryRun  bool   `json:"dry_run,omitempty"`
 }
 
 type LogEntry struct {
@@ -38,6 +58,7 @@ type ConsoleResult struct {
 	ExitCode   int    `json:"exit_code"`
 	Mode       string `json:"mode"` // "allowlist" | "shell"
 	DurationMs int64  `json:"duration_ms"`
+	Truncated  bool   `json:"truncated,omitempty"`
 }
 
 type stackMeta struct {
@@ -47,12 +68,61 @@ type stackMeta struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
-// Manager handles Docker Compose stacks, native systemd service specs, log tailing, and safe diagnostics.
+// limitBuffer caps captured subprocess stdout/stderr to prevent OOM DoS.
+type limitBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func newLimitBuffer(maxBytes int) *limitBuffer {
+	if maxBytes <= 0 {
+		maxBytes = maxExecOutputBytes
+	}
+	return &limitBuffer{max: maxBytes}
+}
+
+func (l *limitBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			l.buf.Write(p)
+		} else {
+			l.buf.Write(p[:rem])
+			l.truncated = true
+		}
+	} else {
+		l.truncated = true
+	}
+	return len(p), nil
+}
+
+func (l *limitBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.truncated {
+		return l.buf.String() + "\n... [output truncated]"
+	}
+	return l.buf.String()
+}
+
+func (l *limitBuffer) Truncated() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.truncated
+}
+
+// Manager handles Docker Compose stacks, Docker Explorer APIs, native systemd
+// services, log tailing, and safe diagnostic command execution.
 type Manager struct {
-	store          *store.Store
-	mu             sync.Mutex
-	dockerChecked  time.Time
-	dockerAvail    bool
+	store         *store.Store
+	mu            sync.Mutex
+	dockerChecked time.Time
+	dockerAvail   bool
+	composeEngine string
 }
 
 func New(st *store.Store) *Manager {
@@ -69,17 +139,81 @@ func (m *Manager) DockerAvailable() bool {
 	m.mu.Unlock()
 
 	avail := false
+	eng := ""
 	if _, err := exec.LookPath("docker"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		err = exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run()
 		cancel()
-		avail = err == nil
+		if err == nil {
+			avail = true
+			eng = detectComposeEngine()
+		}
 	}
 	m.mu.Lock()
 	m.dockerChecked = time.Now()
 	m.dockerAvail = avail
+	m.composeEngine = eng
 	m.mu.Unlock()
 	return avail
+}
+
+// ComposeEngine returns "docker compose" (v2), "docker-compose" (v1), or "".
+func (m *Manager) ComposeEngine() string {
+	if !m.DockerAvailable() {
+		return ""
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.composeEngine
+}
+
+func detectComposeEngine() string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if exec.CommandContext(ctx, "docker", "compose", "version").Run() == nil {
+		return "docker compose"
+	}
+	if _, err := exec.LookPath("docker-compose"); err == nil {
+		return "docker-compose"
+	}
+	return ""
+}
+
+func (m *Manager) composeCmd(ctx context.Context, args ...string) (string, []string, error) {
+	eng := m.ComposeEngine()
+	if eng == "docker-compose" {
+		return "docker-compose", args, nil
+	}
+	if eng == "docker compose" {
+		return "docker", append([]string{"compose"}, args...), nil
+	}
+	return "", nil, ErrDockerUnavailable
+}
+
+func runCmdBounded(ctx context.Context, timeout time.Duration, dir string, maxBytes int, name string, args ...string) (string, int, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	lb := newLimitBuffer(maxBytes)
+	cmd.Stdout = lb
+	cmd.Stderr = lb
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = 1
+		}
+	}
+	return lb.String(), exitCode, lb.Truncated(), err
 }
 
 // ValidateComposeYAML checks basic structure without requiring an external YAML dependency.
@@ -118,10 +252,47 @@ func MaskEnv(env map[string]string) map[string]string {
 	return out
 }
 
+// ---- Docker Compose Stacks ----
+
 func (m *Manager) ListStacks() ([]model.Stack, error) {
 	entries, err := m.store.ListFiles("stacks")
 	if err != nil {
 		return nil, err
+	}
+	// Single batched drift check & single batched docker ps (no N+1!).
+	driftMap := make(map[string]bool)
+	if drifts, dErr := m.store.DetectDrift(); dErr == nil {
+		for _, d := range drifts {
+			driftMap[d.Path] = true
+		}
+	}
+	statusMap := make(map[string]string)
+	eng := ""
+	if m.DockerAvailable() {
+		eng = m.ComposeEngine()
+		statusMap = m.queryAllStackStatuses()
+	}
+
+	out := make([]model.Stack, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir {
+			continue
+		}
+		st, gErr := m.readStackMasked(e.Name, driftMap, statusMap, eng)
+		if gErr != nil {
+			continue
+		}
+		out = append(out, st)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+// GetStack returns a stack with .env values strictly masked.
+// Use GetStackEnvValues only behind ScopeReadSensitive + audit logging.
+func (m *Manager) GetStack(name string) (model.Stack, error) {
+	if err := model.ValidateName(name); err != nil {
+		return model.Stack{}, err
 	}
 	driftMap := make(map[string]bool)
 	if drifts, dErr := m.store.DetectDrift(); dErr == nil {
@@ -129,23 +300,16 @@ func (m *Manager) ListStacks() ([]model.Stack, error) {
 			driftMap[d.Path] = true
 		}
 	}
-	out := make([]model.Stack, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsDir {
-			continue
-		}
-		st, gErr := m.GetStack(e.Name)
-		if gErr != nil {
-			continue
-		}
-		st.Drifted = driftMap["stacks/"+e.Name+"/compose.yaml"]
-		out = append(out, st)
+	statusMap := make(map[string]string)
+	eng := ""
+	if m.DockerAvailable() {
+		eng = m.ComposeEngine()
+		statusMap = m.queryAllStackStatuses()
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, nil
+	return m.readStackMasked(name, driftMap, statusMap, eng)
 }
 
-func (m *Manager) GetStack(name string) (model.Stack, error) {
+func (m *Manager) readStackMasked(name string, driftMap map[string]bool, statusMap map[string]string, eng string) (model.Stack, error) {
 	if err := model.ValidateName(name); err != nil {
 		return model.Stack{}, err
 	}
@@ -154,11 +318,13 @@ func (m *Manager) GetStack(name string) (model.Stack, error) {
 		return model.Stack{}, err
 	}
 	st := model.Stack{
-		Name:        name,
-		ComposeYAML: composeYAML,
-		Enabled:     true,
-		AutoRestart: true,
-		Status:      "declared",
+		Name:          name,
+		ComposeYAML:   composeYAML,
+		Enabled:       true,
+		AutoRestart:   true,
+		Status:        "declared",
+		ComposeEngine: eng,
+		Drifted:       driftMap["stacks/"+name+"/compose.yaml"],
 	}
 	if metaRaw, mErr := m.store.ReadFile("stacks/" + name + "/meta.json"); mErr == nil {
 		var meta stackMeta
@@ -170,41 +336,46 @@ func (m *Manager) GetStack(name string) (model.Stack, error) {
 		}
 	}
 	if envRaw, eErr := m.store.ReadFile("stacks/" + name + "/.env"); eErr == nil {
-		st.Env = parseEnvFile(envRaw)
-	}
-	if drifts, dErr := m.store.DetectDrift(); dErr == nil {
-		for _, d := range drifts {
-			if d.Path == "stacks/"+name+"/compose.yaml" {
-				st.Drifted = true
-				break
-			}
+		parsed := parseEnvFile(envRaw)
+		if len(parsed) > 0 {
+			st.Env = MaskEnv(parsed)
+			st.EnvMasked = true
 		}
 	}
-	if m.DockerAvailable() {
-		st.Status = m.queryStackStatus(name)
+	if status, ok := statusMap["keel-"+name]; ok {
+		st.Status = status
 	}
 	return st, nil
 }
 
-// GetStackEnvKeys returns ONLY variable names (Coolify-inspired secret isolation).
+// GetStackEnvKeys returns ONLY variable names (secret isolation).
 func (m *Manager) GetStackEnvKeys(name string) ([]string, error) {
-	if err := model.ValidateName(name); err != nil {
-		return nil, err
-	}
-	raw, err := m.store.ReadFile("stacks/" + name + "/.env")
+	env, err := m.GetStackEnvValues(name)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return []string{}, nil
-		}
 		return nil, err
 	}
-	env := parseEnvFile(raw)
 	keys := make([]string, 0, len(env))
 	for k := range env {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	return keys, nil
+}
+
+// GetStackEnvValues returns plaintext .env values for privileged read_sensitive callers.
+// Callers MUST enforce ScopeReadSensitive and emit an audit log entry.
+func (m *Manager) GetStackEnvValues(name string) (map[string]string, error) {
+	if err := model.ValidateName(name); err != nil {
+		return nil, err
+	}
+	raw, err := m.store.ReadFile("stacks/" + name + "/.env")
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return map[string]string{}, nil
+		}
+		return nil, err
+	}
+	return parseEnvFile(raw), nil
 }
 
 func (m *Manager) PreviewStack(s model.Stack, action string) (model.PreviewResult, error) {
@@ -271,7 +442,6 @@ func (m *Manager) SaveStack(s model.Stack, author, source string) (model.Stack, 
 		Source:  source,
 	})
 	if s.Env != nil {
-		// Preserve existing values if caller sends mask "********" (Dokploy-inspired secret protection).
 		merged := make(map[string]string, len(s.Env))
 		existingRaw, _ := m.store.ReadFile("stacks/" + s.Name + "/.env")
 		existing := parseEnvFile(existingRaw)
@@ -287,8 +457,16 @@ func (m *Manager) SaveStack(s model.Stack, author, source string) (model.Stack, 
 			}
 			merged[k] = strings.ReplaceAll(strings.ReplaceAll(v, "\r", ""), "\n", "")
 		}
-		_ = m.store.WritePrivate("stacks/"+s.Name+"/.env", formatEnvFile(merged))
-		s.Env = merged
+		if err := m.store.WritePrivate("stacks/"+s.Name+"/.env", formatEnvFile(merged)); err != nil {
+			return s, rev, err
+		}
+		if len(merged) > 0 {
+			s.Env = MaskEnv(merged)
+			s.EnvMasked = true
+		} else {
+			s.Env = nil
+			s.EnvMasked = false
+		}
 	}
 	s.Status = "declared"
 	return s, rev, nil
@@ -334,56 +512,87 @@ func (m *Manager) RunStackAction(ctx context.Context, name, action string) (Acti
 	if _, err := os.Stat(absCompose); err != nil {
 		return ActionResult{}, store.ErrNotFound
 	}
-	var args []string
+	var cArgs []string
 	switch action {
 	case "up":
-		args = []string{"compose", "-f", absCompose, "-p", "keel-" + name, "up", "-d"}
+		cArgs = []string{"-f", absCompose, "-p", "keel-" + name, "up", "-d"}
 	case "down":
-		args = []string{"compose", "-f", absCompose, "-p", "keel-" + name, "down"}
+		cArgs = []string{"-f", absCompose, "-p", "keel-" + name, "down"}
 	case "restart":
-		args = []string{"compose", "-f", absCompose, "-p", "keel-" + name, "restart"}
+		cArgs = []string{"-f", absCompose, "-p", "keel-" + name, "restart"}
+	case "pull":
+		cArgs = []string{"-f", absCompose, "-p", "keel-" + name, "pull"}
 	case "validate":
-		args = []string{"compose", "-f", absCompose, "config", "-q"}
+		cArgs = []string{"-f", absCompose, "config", "-q"}
 	default:
 		return ActionResult{}, fmt.Errorf("unsupported stack action %q", action)
 	}
-	cmdStr := "docker " + strings.Join(args, " ")
+	cmdStr := "docker compose " + strings.Join(cArgs, " ")
 	if !m.DockerAvailable() {
 		return ActionResult{
 			OK:      false,
+			DryRun:  true,
 			Command: cmdStr,
 			Output:  "Docker 守护进程不可用或未安装，已进入声明式文件模式。请在宿主机手动执行：\n" + cmdStr,
 		}, nil
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(runCtx, "docker", args...).CombinedOutput()
+	bin, args, cErr := m.composeCmd(ctx, cArgs...)
+	if cErr != nil {
+		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: cErr.Error()}, nil
+	}
+	cmdStr = bin + " " + strings.Join(args, " ")
+	out, _, _, runErr := runCmdBounded(ctx, 90*time.Second, filepath.Dir(absCompose), maxExecOutputBytes, bin, args...)
 	return ActionResult{
-		OK:      err == nil,
+		OK:      runErr == nil,
 		Command: cmdStr,
-		Output:  truncateOutput(string(out), 32*1024),
+		Output:  out,
 	}, nil
 }
 
-func (m *Manager) queryStackStatus(name string) string {
-	absCompose, err := m.store.SafePath("stacks/" + name + "/compose.yaml")
+// queryAllStackStatuses executes ONE batched `docker ps` call for all projects.
+func (m *Manager) queryAllStackStatuses() map[string]string {
+	out, _, _, err := runCmdBounded(context.Background(), 3*time.Second, "", maxExecOutputBytes,
+		"docker", "ps", "-a", "--format", `{{.Label "com.docker.compose.project"}}|{{.State}}|{{.Status}}`)
 	if err != nil {
-		return "declared"
+		return map[string]string{}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "compose", "-f", absCompose, "-p", "keel-"+name, "ps", "--format", "{{.State}}").Output()
-	if err != nil {
-		return "declared"
+	counts := make(map[string]struct{ running, total, unhealthy int })
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		parts := strings.SplitN(sc.Text(), "|", 3)
+		if len(parts) < 2 || parts[0] == "" {
+			continue
+		}
+		proj := parts[0]
+		state := strings.ToLower(parts[1])
+		status := ""
+		if len(parts) == 3 {
+			status = strings.ToLower(parts[2])
+		}
+		c := counts[proj]
+		c.total++
+		if state == "running" {
+			c.running++
+		}
+		if strings.Contains(status, "unhealthy") || state == "restarting" || state == "dead" {
+			c.unhealthy++
+		}
+		counts[proj] = c
 	}
-	s := strings.TrimSpace(string(out))
-	if s == "" {
-		return "stopped"
+	res := make(map[string]string, len(counts))
+	for proj, c := range counts {
+		switch {
+		case c.unhealthy > 0:
+			res[proj] = "unhealthy"
+		case c.running == c.total && c.total > 0:
+			res[proj] = "running"
+		case c.running > 0:
+			res[proj] = "degraded"
+		default:
+			res[proj] = "stopped"
+		}
 	}
-	if strings.Contains(s, "running") {
-		return "running"
-	}
-	return "unhealthy"
+	return res
 }
 
 func (m *Manager) stackEquivCommands(name string) []string {
@@ -392,6 +601,344 @@ func (m *Manager) stackEquivCommands(name string) []string {
 		fmt.Sprintf("docker compose -f %s config", abs),
 		fmt.Sprintf("docker compose -f %s -p keel-%s up -d", abs, name),
 	}
+}
+
+// ---- Docker Explorer APIs ----
+
+func (m *Manager) DockerInfo(ctx context.Context) (map[string]any, error) {
+	if !m.DockerAvailable() {
+		return map[string]any{"available": false, "compose_engine": ""}, nil
+	}
+	out, _, _, err := runCmdBounded(ctx, 4*time.Second, "", 64*1024, "docker", "info", "--format", "{{json .}}")
+	if err != nil {
+		return nil, err
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		return map[string]any{"available": true, "compose_engine": m.ComposeEngine()}, nil
+	}
+	return map[string]any{
+		"available":      true,
+		"compose_engine": m.ComposeEngine(),
+		"server_version": parsed["ServerVersion"],
+		"os":             parsed["OperatingSystem"],
+		"architecture":   parsed["Architecture"],
+		"ncpu":           parsed["NCPU"],
+		"mem_total":      parsed["MemTotal"],
+		"containers":     parsed["Containers"],
+		"running":        parsed["ContainersRunning"],
+		"stopped":        parsed["ContainersStopped"],
+		"images":         parsed["Images"],
+	}, nil
+}
+
+func (m *Manager) ListContainers(ctx context.Context, all bool) ([]model.DockerContainer, error) {
+	if !m.DockerAvailable() {
+		return []model.DockerContainer{}, ErrDockerUnavailable
+	}
+	args := []string{"ps", "--format", "{{json .}}"}
+	if all {
+		args = []string{"ps", "-a", "--format", "{{json .}}"}
+	}
+	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", args...)
+	if err != nil {
+		return nil, err
+	}
+	type rawC struct {
+		ID        string `json:"ID"`
+		Names     string `json:"Names"`
+		Image     string `json:"Image"`
+		State     string `json:"State"`
+		Status    string `json:"Status"`
+		Ports     string `json:"Ports"`
+		Labels    string `json:"Labels"`
+		CreatedAt string `json:"CreatedAt"`
+	}
+	list := make([]model.DockerContainer, 0)
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rc rawC
+		if json.Unmarshal([]byte(line), &rc) != nil {
+			continue
+		}
+		var ports []string
+		for _, p := range strings.Split(rc.Ports, ",") {
+			if pt := strings.TrimSpace(p); pt != "" {
+				ports = append(ports, pt)
+			}
+		}
+		proj, svc := extractComposeLabels(rc.Labels)
+		list = append(list, model.DockerContainer{
+			ID:        rc.ID,
+			Name:      strings.TrimPrefix(rc.Names, "/"),
+			Image:     rc.Image,
+			Project:   proj,
+			Service:   svc,
+			State:     strings.ToLower(rc.State),
+			Status:    rc.Status,
+			Ports:     ports,
+			CreatedAt: rc.CreatedAt,
+		})
+	}
+	return list, nil
+}
+
+func (m *Manager) ContainerAction(ctx context.Context, id, action string) (ActionResult, error) {
+	if !dockerIDRe.MatchString(id) {
+		return ActionResult{}, fmt.Errorf("invalid container identifier %q", id)
+	}
+	var args []string
+	switch action {
+	case "start", "stop", "restart", "pause", "unpause":
+		args = []string{action, id}
+	case "remove", "rm":
+		args = []string{"rm", "-f", id}
+	default:
+		return ActionResult{}, fmt.Errorf("unsupported container action %q", action)
+	}
+	cmdStr := "docker " + strings.Join(args, " ")
+	if !m.DockerAvailable() {
+		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 30*time.Second, "", maxExecOutputBytes, "docker", args...)
+	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
+}
+
+func (m *Manager) ContainerInspect(ctx context.Context, id string) (string, error) {
+	if !dockerIDRe.MatchString(id) {
+		return "", fmt.Errorf("invalid container identifier %q", id)
+	}
+	if !m.DockerAvailable() {
+		return "", ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxInspectBytes, "docker", "inspect", id)
+	if err != nil {
+		return "", err
+	}
+	return redactDockerInspectEnv(out), nil
+}
+
+func (m *Manager) ContainerStats(ctx context.Context) ([]model.DockerContainer, error) {
+	if !m.DockerAvailable() {
+		return []model.DockerContainer{}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 6*time.Second, "", maxExecOutputBytes, "docker", "stats", "--no-stream", "--format", "{{json .}}")
+	if err != nil {
+		return nil, err
+	}
+	type rawS struct {
+		ID       string `json:"ID"`
+		Name     string `json:"Name"`
+		CPUPerc  string `json:"CPUPerc"`
+		MemUsage string `json:"MemUsage"`
+	}
+	res := make([]model.DockerContainer, 0)
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		var rs rawS
+		if json.Unmarshal(sc.Bytes(), &rs) != nil {
+			continue
+		}
+		cpuVal, _ := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(rs.CPUPerc), "%"), 64)
+		used, limit := parseMemUsagePair(rs.MemUsage)
+		res = append(res, model.DockerContainer{
+			ID:            rs.ID,
+			Name:          rs.Name,
+			CPUPercent:    cpuVal,
+			MemUsedBytes:  used,
+			MemLimitBytes: limit,
+		})
+	}
+	return res, nil
+}
+
+func (m *Manager) ListImages(ctx context.Context) ([]model.DockerImage, error) {
+	if !m.DockerAvailable() {
+		return []model.DockerImage{}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", "images", "--format", "{{json .}}")
+	if err != nil {
+		return nil, err
+	}
+	type rawI struct {
+		ID         string `json:"ID"`
+		Repository string `json:"Repository"`
+		Tag        string `json:"Tag"`
+		Size       string `json:"Size"`
+		CreatedAt  string `json:"CreatedAt"`
+	}
+	list := make([]model.DockerImage, 0)
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		var ri rawI
+		if json.Unmarshal(sc.Bytes(), &ri) != nil {
+			continue
+		}
+		list = append(list, model.DockerImage{
+			ID:         ri.ID,
+			Repository: ri.Repository,
+			Tag:        ri.Tag,
+			Size:       ri.Size,
+			CreatedAt:  ri.CreatedAt,
+		})
+	}
+	return list, nil
+}
+
+func (m *Manager) PullImage(ctx context.Context, ref string) (ActionResult, error) {
+	ref = strings.TrimSpace(ref)
+	if !imageRefRe.MatchString(ref) {
+		return ActionResult{}, fmt.Errorf("invalid image reference %q", ref)
+	}
+	cmdStr := "docker pull " + ref
+	if !m.DockerAvailable() {
+		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 180*time.Second, "", maxExecOutputBytes, "docker", "pull", ref)
+	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
+}
+
+func (m *Manager) RemoveImage(ctx context.Context, id string, force bool) (ActionResult, error) {
+	if !imageRefRe.MatchString(id) {
+		return ActionResult{}, fmt.Errorf("invalid image identifier %q", id)
+	}
+	args := []string{"rmi", id}
+	if force {
+		args = []string{"rmi", "-f", id}
+	}
+	cmdStr := "docker " + strings.Join(args, " ")
+	if !m.DockerAvailable() {
+		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 30*time.Second, "", maxExecOutputBytes, "docker", args...)
+	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
+}
+
+func (m *Manager) ListVolumes(ctx context.Context) ([]model.DockerVolume, error) {
+	if !m.DockerAvailable() {
+		return []model.DockerVolume{}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", "volume", "ls", "--format", "{{json .}}")
+	if err != nil {
+		return nil, err
+	}
+	type rawV struct {
+		Name       string `json:"Name"`
+		Driver     string `json:"Driver"`
+		Mountpoint string `json:"Mountpoint"`
+		Scope      string `json:"Scope"`
+	}
+	list := make([]model.DockerVolume, 0)
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		var rv rawV
+		if json.Unmarshal(sc.Bytes(), &rv) != nil {
+			continue
+		}
+		list = append(list, model.DockerVolume{Name: rv.Name, Driver: rv.Driver, Mountpoint: rv.Mountpoint, Scope: rv.Scope})
+	}
+	return list, nil
+}
+
+func (m *Manager) RemoveVolume(ctx context.Context, name string) (ActionResult, error) {
+	if !dockerIDRe.MatchString(name) {
+		return ActionResult{}, fmt.Errorf("invalid volume name %q", name)
+	}
+	cmdStr := "docker volume rm " + name
+	if !m.DockerAvailable() {
+		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 20*time.Second, "", maxExecOutputBytes, "docker", "volume", "rm", name)
+	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
+}
+
+func (m *Manager) ListNetworks(ctx context.Context) ([]model.DockerNetwork, error) {
+	if !m.DockerAvailable() {
+		return []model.DockerNetwork{}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", "network", "ls", "--format", "{{json .}}")
+	if err != nil {
+		return nil, err
+	}
+	type rawN struct {
+		ID     string `json:"ID"`
+		Name   string `json:"Name"`
+		Driver string `json:"Driver"`
+		Scope  string `json:"Scope"`
+	}
+	list := make([]model.DockerNetwork, 0)
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		var rn rawN
+		if json.Unmarshal(sc.Bytes(), &rn) != nil {
+			continue
+		}
+		list = append(list, model.DockerNetwork{ID: rn.ID, Name: rn.Name, Driver: rn.Driver, Scope: rn.Scope})
+	}
+	return list, nil
+}
+
+func (m *Manager) SystemDF(ctx context.Context) (model.DockerSystemDF, error) {
+	if !m.DockerAvailable() {
+		return model.DockerSystemDF{}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 6*time.Second, "", maxExecOutputBytes, "docker", "system", "df", "--format", "{{json .}}")
+	if err != nil {
+		return model.DockerSystemDF{}, err
+	}
+	type rawDF struct {
+		Type       string `json:"Type"`
+		TotalCount string `json:"TotalCount"`
+		Size       string `json:"Size"`
+	}
+	var df model.DockerSystemDF
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		var r rawDF
+		if json.Unmarshal(sc.Bytes(), &r) != nil {
+			continue
+		}
+		cnt, _ := strconv.Atoi(r.TotalCount)
+		switch strings.ToLower(r.Type) {
+		case "images":
+			df.ImagesCount, df.ImagesSize = cnt, r.Size
+		case "containers":
+			df.ContainersCount, df.ContainersSize = cnt, r.Size
+		case "local volumes", "volumes":
+			df.VolumesCount, df.VolumesSize = cnt, r.Size
+		case "build cache":
+			df.BuildCacheSize = r.Size
+		}
+	}
+	return df, nil
+}
+
+func (m *Manager) PruneUnused(ctx context.Context, kind string) (ActionResult, error) {
+	var args []string
+	switch kind {
+	case "images":
+		args = []string{"image", "prune", "-f"}
+	case "containers":
+		args = []string{"container", "prune", "-f"}
+	case "volumes":
+		args = []string{"volume", "prune", "-f"}
+	case "networks":
+		args = []string{"network", "prune", "-f"}
+	case "system":
+		args = []string{"system", "prune", "-f"}
+	default:
+		return ActionResult{}, fmt.Errorf("unsupported prune target %q", kind)
+	}
+	cmdStr := "docker " + strings.Join(args, " ")
+	if !m.DockerAvailable() {
+		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
+	}
+	out, _, _, err := runCmdBounded(ctx, 60*time.Second, "", maxExecOutputBytes, "docker", args...)
+	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
 }
 
 // ---- Native systemd services ----
@@ -454,6 +1001,7 @@ func (m *Manager) ListServices() ([]model.ServiceSpec, error) {
 	if err != nil {
 		return nil, err
 	}
+	hasSystemctl := hasBinary("systemctl")
 	out := make([]model.ServiceSpec, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir || !strings.HasSuffix(e.Name, ".json") {
@@ -465,6 +1013,9 @@ func (m *Manager) ListServices() ([]model.ServiceSpec, error) {
 		}
 		var spec model.ServiceSpec
 		if json.Unmarshal([]byte(raw), &spec) == nil {
+			if hasSystemctl {
+				m.populateSystemdState(&spec)
+			}
 			out = append(out, spec)
 		}
 	}
@@ -484,7 +1035,35 @@ func (m *Manager) GetService(name string) (model.ServiceSpec, error) {
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
 		return model.ServiceSpec{}, err
 	}
+	if hasBinary("systemctl") {
+		m.populateSystemdState(&spec)
+	}
 	return spec, nil
+}
+
+func (m *Manager) populateSystemdState(spec *model.ServiceSpec) {
+	unit := "keel-" + spec.Name + ".service"
+	out, _, _, err := runCmdBounded(context.Background(), 2*time.Second, "", 8*1024,
+		"systemctl", "show", unit, "--property=ActiveState,MainPID,UnitFileState")
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(out, "\n") {
+		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "ActiveState":
+			spec.Status = v
+		case "MainPID":
+			if pid, pErr := strconv.Atoi(v); pErr == nil && pid > 0 {
+				spec.PID = pid
+			}
+		case "UnitFileState":
+			spec.BootEnabled = v == "enabled"
+		}
+	}
 }
 
 func (m *Manager) PreviewService(s model.ServiceSpec, action string) (model.PreviewResult, error) {
@@ -562,24 +1141,51 @@ func (m *Manager) RunServiceAction(ctx context.Context, name, action string) (Ac
 	if err := model.ValidateName(name); err != nil {
 		return ActionResult{}, err
 	}
-	if action != "start" && action != "stop" && action != "restart" && action != "status" {
+	unitName := "keel-" + name + ".service"
+	switch action {
+	case "install", "start", "stop", "restart", "reload", "enable", "disable", "status":
+	default:
 		return ActionResult{}, fmt.Errorf("unsupported service action %q", action)
 	}
-	cmdStr := fmt.Sprintf("systemctl %s keel-%s.service", action, name)
-	if _, err := exec.LookPath("systemctl"); err != nil {
+	cmdStr := fmt.Sprintf("systemctl %s %s", action, unitName)
+	if action == "install" {
+		cmdStr = strings.Join(serviceEquivCommands(name)[:2], " && ")
+	}
+	if !hasBinary("systemctl") {
 		return ActionResult{
 			OK:      false,
+			DryRun:  true,
 			Command: cmdStr,
 			Output:  "当前环境无 systemd (systemctl)，已输出标准 unit 文件。在 Linux 宿主机执行：\n" + strings.Join(serviceEquivCommands(name), "\n"),
 		}, nil
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(runCtx, "systemctl", action, "keel-"+name+".service").CombinedOutput()
+	if action == "install" {
+		content, err := m.store.ReadFile("services/" + name + ".service")
+		if err != nil {
+			return ActionResult{}, err
+		}
+		dest := filepath.Join(systemdDir, unitName)
+		tmp := dest + ".tmp"
+		if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+			return ActionResult{
+				OK:      false,
+				DryRun:  true,
+				Command: cmdStr,
+				Output:  fmt.Sprintf("无权限写入 %s (%v)。请使用 root/operator profile 或手动执行：\n%s", dest, err, strings.Join(serviceEquivCommands(name), "\n")),
+			}, nil
+		}
+		if err := os.Rename(tmp, dest); err != nil {
+			_ = os.Remove(tmp)
+			return ActionResult{OK: false, Command: cmdStr, Output: err.Error()}, nil
+		}
+		out, _, _, err := runCmdBounded(ctx, 15*time.Second, "", maxExecOutputBytes, "systemctl", "daemon-reload")
+		return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
+	}
+	out, _, _, err := runCmdBounded(ctx, 15*time.Second, "", maxExecOutputBytes, "systemctl", action, unitName)
 	return ActionResult{
 		OK:      err == nil,
 		Command: cmdStr,
-		Output:  truncateOutput(string(out), 16*1024),
+		Output:  out,
 	}, nil
 }
 
@@ -593,13 +1199,41 @@ func serviceEquivCommands(name string) []string {
 
 // ---- Logs & Safe Console ----
 
+// LogSources returns well-known log source identifiers available for tailing.
+func (m *Manager) LogSources() []string {
+	sources := []string{"audit", "keel"}
+	if stacks, err := m.ListStacks(); err == nil {
+		for _, s := range stacks {
+			sources = append(sources, "stack:"+s.Name)
+		}
+	}
+	if svcs, err := m.ListServices(); err == nil {
+		for _, s := range svcs {
+			sources = append(sources, "service:"+s.Name)
+		}
+	}
+	return sources
+}
+
+// TailLogs preserves the v1.0.0 signature and delegates to TailLogsSince.
 func (m *Manager) TailLogs(source string, lines int, query, level string) ([]LogEntry, error) {
+	return m.TailLogsSince(source, "", lines, query, level, "")
+}
+
+// TailLogsSince returns bounded log entries from audit, keel, stack, site,
+// service (journalctl), or container (docker logs) sources with optional since cursor.
+func (m *Manager) TailLogsSince(source, target string, lines int, query, level, since string) ([]LogEntry, error) {
 	if lines <= 0 || lines > 500 {
 		lines = 100
 	}
 	if source == "" {
 		source = "audit"
 	}
+	if target != "" && !strings.Contains(source, ":") {
+		source = source + ":" + target
+	}
+	sinceTime, hasSince := parseSinceCursor(since)
+
 	var entries []LogEntry
 	switch {
 	case source == "audit" || source == "keel":
@@ -608,6 +1242,9 @@ func (m *Manager) TailLogs(source string, lines int, query, level string) ([]Log
 			return nil, err
 		}
 		for _, ev := range events {
+			if hasSince && !ev.Timestamp.After(sinceTime) {
+				continue
+			}
 			lvl := "info"
 			if ev.Status == "error" {
 				lvl = "error"
@@ -629,19 +1266,13 @@ func (m *Manager) TailLogs(source string, lines int, query, level string) ([]Log
 		if m.DockerAvailable() {
 			absCompose, err := m.store.SafePath("stacks/" + name + "/compose.yaml")
 			if err == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				out, _ := exec.CommandContext(ctx, "docker", "compose", "-f", absCompose, "-p", "keel-"+name, "logs", "--tail", fmt.Sprintf("%d", lines)).CombinedOutput()
-				cancel()
-				for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-					if line == "" {
-						continue
-					}
-					entries = append(entries, LogEntry{
-						Timestamp: time.Now().UTC().Format(time.RFC3339),
-						Level:     detectLevel(line),
-						Source:    source,
-						Message:   line,
-					})
+				cArgs := []string{"-f", absCompose, "-p", "keel-" + name, "logs", "--timestamps", "--tail", strconv.Itoa(lines)}
+				if since != "" && isSafeSinceToken(since) {
+					cArgs = append(cArgs, "--since", since)
+				}
+				if bin, args, cErr := m.composeCmd(context.Background(), cArgs...); cErr == nil {
+					out, _, _, _ := runCmdBounded(context.Background(), 5*time.Second, "", maxExecOutputBytes, bin, args...)
+					entries = append(entries, parseTimestampedLogLines(source, out)...)
 				}
 			}
 		} else {
@@ -652,6 +1283,41 @@ func (m *Manager) TailLogs(source string, lines int, query, level string) ([]Log
 				Message:   "Docker 未连接，无法读取容器实时日志。请确认 Docker daemon 状态。",
 			})
 		}
+	case strings.HasPrefix(source, "container:"):
+		id := strings.TrimPrefix(source, "container:")
+		if !dockerIDRe.MatchString(id) {
+			return nil, fmt.Errorf("invalid container identifier %q", id)
+		}
+		if !m.DockerAvailable() {
+			return nil, ErrDockerUnavailable
+		}
+		args := []string{"logs", "--timestamps", "--tail", strconv.Itoa(lines)}
+		if since != "" && isSafeSinceToken(since) {
+			args = append(args, "--since", since)
+		}
+		args = append(args, id)
+		out, _, _, _ := runCmdBounded(context.Background(), 5*time.Second, "", maxExecOutputBytes, "docker", args...)
+		entries = append(entries, parseTimestampedLogLines(source, out)...)
+	case strings.HasPrefix(source, "service:"):
+		name := strings.TrimPrefix(source, "service:")
+		if err := model.ValidateName(name); err != nil {
+			return nil, err
+		}
+		if hasBinary("journalctl") {
+			args := []string{"-u", "keel-" + name + ".service", "-n", strconv.Itoa(lines), "--no-pager", "-o", "short-iso"}
+			if since != "" && isSafeSinceToken(since) {
+				args = append(args, "--since", since)
+			}
+			out, _, _, _ := runCmdBounded(context.Background(), 5*time.Second, "", maxExecOutputBytes, "journalctl", args...)
+			entries = append(entries, parseTimestampedLogLines(source, out)...)
+		} else {
+			entries = append(entries, LogEntry{
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Level:     "info",
+				Source:    source,
+				Message:   "当前环境无 journalctl，无法读取 systemd 日志。",
+			})
+		}
 	case strings.HasPrefix(source, "site:"):
 		name := strings.TrimPrefix(source, "site:")
 		if err := model.ValidateName(name); err != nil {
@@ -659,6 +1325,9 @@ func (m *Manager) TailLogs(source string, lines int, query, level string) ([]Log
 		}
 		events, _ := m.store.ListAudit(lines, "site:"+name)
 		for _, ev := range events {
+			if hasSince && !ev.Timestamp.After(sinceTime) {
+				continue
+			}
 			entries = append(entries, LogEntry{
 				Timestamp: ev.Timestamp.Format(time.RFC3339),
 				Level:     "info",
@@ -685,31 +1354,97 @@ func (m *Manager) TailLogs(source string, lines int, query, level string) ([]Log
 	return filtered, nil
 }
 
-var allowedDiagnosticBins = map[string]bool{
-	"uname":    true,
-	"uptime":   true,
-	"df":       true,
-	"free":     true,
-	"vm_stat":  true,
-	"whoami":   true,
-	"pwd":      true,
-	"ls":       true,
-	"ps":       true,
-	"date":     true,
-	"hostname": true,
-	"id":       true,
+// validateAllowlistArgs strictly restricts arguments for read-only diagnostic commands
+// (blocks `date -s`, `ps eww` / env dumps, `git status` arbitrary flags, etc.).
+func validateAllowlistArgs(fields []string) error {
+	if len(fields) == 0 {
+		return errors.New("empty command")
+	}
+	bin := fields[0]
+	args := fields[1:]
+
+	// Explicit two-word safe commands.
+	if len(fields) == 2 {
+		switch bin + " " + args[0] {
+		case "docker ps", "docker version", "caddy version", "nginx -v", "git status":
+			return nil
+		}
+	}
+
+	switch bin {
+	case "uname":
+		for _, a := range args {
+			if !isOneOf(a, "-a", "-s", "-n", "-r", "-v", "-m", "-p") {
+				return fmt.Errorf("disallowed uname flag %q", a)
+			}
+		}
+		return nil
+	case "uptime", "whoami", "pwd", "vm_stat", "hostname", "id":
+		if len(args) > 0 {
+			return fmt.Errorf("%s takes no arguments in safe diagnostic mode", bin)
+		}
+		return nil
+	case "date":
+		for _, a := range args {
+			if a == "-u" || dateFmtFlag.MatchString(a) {
+				continue
+			}
+			return fmt.Errorf("disallowed date argument %q in safe mode (setting time is blocked)", a)
+		}
+		return nil
+	case "df":
+		for _, a := range args {
+			if isOneOf(a, "-h", "-k", "-kP", "-P", "-T", "-i", "-m", "/") {
+				continue
+			}
+			return fmt.Errorf("disallowed df argument %q", a)
+		}
+		return nil
+	case "free":
+		for _, a := range args {
+			if !isOneOf(a, "-h", "-m", "-k", "-g", "-b", "-w") {
+				return fmt.Errorf("disallowed free argument %q", a)
+			}
+		}
+		return nil
+	case "ls":
+		for _, a := range args {
+			if strings.HasPrefix(a, "-") {
+				if !isOneOf(a, "-l", "-la", "-lh", "-a", "-1", "-al", "-lha") {
+					return fmt.Errorf("disallowed ls flag %q", a)
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "/") || strings.Contains(a, "..") {
+				return fmt.Errorf("ls path %q must stay relative to data directory", a)
+			}
+		}
+		return nil
+	case "ps":
+		for _, a := range args {
+			// Explicitly reject environment-dump flags (e.g. `ps eww`, `ps -E`, `ps auxe`).
+			if a == "aux" || a == "ef" {
+				continue
+			}
+			if psSafeFlag.MatchString(a) {
+				if strings.ContainsAny(a[1:], "eE") {
+					return fmt.Errorf("ps flag %q blocked (environment disclosure)", a)
+				}
+				continue
+			}
+			if strings.Contains(a, "e") && !strings.HasPrefix(a, "-") {
+				return fmt.Errorf("ps argument %q blocked (environment disclosure)", a)
+			}
+			return fmt.Errorf("disallowed ps argument %q", a)
+		}
+		return nil
+	default:
+		return fmt.Errorf("command %q is not in the safe read-only allowlist (enable AllowShell in Settings for full shell)", bin)
+	}
 }
 
-var allowedTwoWord = map[string]bool{
-	"docker ps":      true,
-	"docker version": true,
-	"caddy version":  true,
-	"nginx -v":       true,
-	"git status":     true,
-}
-
-// ExecConsole enforces a strict read-only allowlist (zero shell metacharacters)
-// unless the administrator explicitly enables AllowShell.
+// ExecConsole enforces a strict per-command read-only allowlist (zero shell
+// metacharacters, bounded 256 KiB output buffer) unless AllowShell is enabled.
 func (m *Manager) ExecConsole(ctx context.Context, command string, allowFullShell bool) (ConsoleResult, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
@@ -719,51 +1454,188 @@ func (m *Manager) ExecConsole(ctx context.Context, command string, allowFullShel
 		return ConsoleResult{}, errors.New("command too long")
 	}
 	start := time.Now()
-	runCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	var cmd *exec.Cmd
 	mode := "allowlist"
+	var (
+		bin  string
+		args []string
+	)
 	if !allowFullShell {
 		if strings.ContainsAny(command, ";|&`$><\r\n()") {
 			return ConsoleResult{}, errors.New("shell metacharacters are blocked in safe diagnostic mode")
 		}
 		fields := strings.Fields(command)
-		if len(fields) == 0 {
-			return ConsoleResult{}, errors.New("empty command")
+		if err := validateAllowlistArgs(fields); err != nil {
+			return ConsoleResult{}, err
 		}
-		two := ""
-		if len(fields) >= 2 {
-			two = fields[0] + " " + fields[1]
-		}
-		if !allowedDiagnosticBins[fields[0]] && !allowedTwoWord[two] {
-			return ConsoleResult{}, fmt.Errorf("command %q is not in the safe read-only allowlist (enable AllowShell in Settings for full shell)", fields[0])
-		}
-		cmd = exec.CommandContext(runCtx, fields[0], fields[1:]...)
-		cmd.Dir = m.store.DataDir()
+		bin = fields[0]
+		args = fields[1:]
 	} else {
 		mode = "shell"
-		cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", command)
-		cmd.Dir = m.store.DataDir()
+		bin = "/bin/sh"
+		args = []string{"-c", command}
 	}
 
-	out, err := cmd.CombinedOutput()
-	exitCode := 0
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = 1
-		}
-	}
+	out, exitCode, truncated, _ := runCmdBounded(ctx, 10*time.Second, m.store.DataDir(), maxExecOutputBytes, bin, args...)
 	return ConsoleResult{
 		Command:    command,
-		Output:     truncateOutput(string(out), 32*1024),
+		Output:     out,
 		ExitCode:   exitCode,
 		Mode:       mode,
 		DurationMs: time.Since(start).Milliseconds(),
+		Truncated:  truncated,
 	}, nil
+}
+
+// ---- Helpers ----
+
+func parseTimestampedLogLines(source, out string) []LogEntry {
+	var entries []LogEntry
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line == "" {
+			continue
+		}
+		ts := time.Now().UTC().Format(time.RFC3339)
+		msg := line
+		if sp := strings.IndexByte(line, ' '); sp > 0 {
+			cand := line[:sp]
+			if _, err := time.Parse(time.RFC3339Nano, cand); err == nil {
+				ts = cand
+				msg = strings.TrimSpace(line[sp+1:])
+			}
+		}
+		entries = append(entries, LogEntry{
+			Timestamp: ts,
+			Level:     detectLevel(msg),
+			Source:    source,
+			Message:   msg,
+		})
+	}
+	return entries
+}
+
+func parseSinceCursor(since string) (time.Time, bool) {
+	since = strings.TrimSpace(since)
+	if since == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, since); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, since); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func isSafeSinceToken(s string) bool {
+	if len(s) > 40 {
+		return false
+	}
+	return !strings.ContainsAny(s, ";|&`$><\r\n ")
+}
+
+func extractComposeLabels(labels string) (project, service string) {
+	for _, pair := range strings.Split(labels, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if !ok {
+			continue
+		}
+		if k == "com.docker.compose.project" {
+			project = v
+		} else if k == "com.docker.compose.service" {
+			service = v
+		}
+	}
+	return project, service
+}
+
+func parseMemUsagePair(s string) (used, limit uint64) {
+	left, right, ok := strings.Cut(s, "/")
+	if !ok {
+		return 0, 0
+	}
+	return parseIECSize(left), parseIECSize(right)
+}
+
+func parseIECSize(s string) uint64 {
+	s = strings.TrimSpace(s)
+	mult := float64(1)
+	switch {
+	case strings.HasSuffix(s, "GiB"):
+		mult = 1024 * 1024 * 1024
+		s = strings.TrimSuffix(s, "GiB")
+	case strings.HasSuffix(s, "MiB"):
+		mult = 1024 * 1024
+		s = strings.TrimSuffix(s, "MiB")
+	case strings.HasSuffix(s, "KiB"):
+		mult = 1024
+		s = strings.TrimSuffix(s, "KiB")
+	case strings.HasSuffix(s, "GB"):
+		mult = 1e9
+		s = strings.TrimSuffix(s, "GB")
+	case strings.HasSuffix(s, "MB"):
+		mult = 1e6
+		s = strings.TrimSuffix(s, "MB")
+	case strings.HasSuffix(s, "kB"):
+		mult = 1e3
+		s = strings.TrimSuffix(s, "kB")
+	case strings.HasSuffix(s, "B"):
+		s = strings.TrimSuffix(s, "B")
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return uint64(v * mult)
+}
+
+func redactDockerInspectEnv(raw string) string {
+	var items []map[string]any
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return raw
+	}
+	for _, it := range items {
+		cfg, ok := it["Config"].(map[string]any)
+		if !ok {
+			continue
+		}
+		envList, ok := cfg["Env"].([]any)
+		if !ok {
+			continue
+		}
+		masked := make([]string, 0, len(envList))
+		for _, e := range envList {
+			s, ok := e.(string)
+			if !ok {
+				continue
+			}
+			if k, _, hasEq := strings.Cut(s, "="); hasEq {
+				masked = append(masked, k+"=********")
+			} else {
+				masked = append(masked, s)
+			}
+		}
+		cfg["Env"] = masked
+	}
+	b, err := json.MarshalIndent(items, "", "  ")
+	if err != nil {
+		return raw
+	}
+	return string(b)
+}
+
+func hasBinary(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+func isOneOf(v string, allowed ...string) bool {
+	for _, a := range allowed {
+		if v == a {
+			return true
+		}
+	}
+	return false
 }
 
 func parseEnvFile(raw string) map[string]string {

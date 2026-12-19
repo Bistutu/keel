@@ -14,13 +14,19 @@ func TestSHA256Hex(t *testing.T) {
 	}
 }
 
-func TestUnifiedIdentical(t *testing.T) {
+func TestUnifiedIdenticalAndHasChanges(t *testing.T) {
+	if HasChanges("a", "a") {
+		t.Fatal("expected HasChanges false")
+	}
+	if !HasChanges("a", "b") {
+		t.Fatal("expected HasChanges true")
+	}
 	if d := Unified("a.txt", "same\nline\n", "same\nline\n", 3); d != "" {
 		t.Fatalf("expected empty diff, got:\n%s", d)
 	}
 }
 
-func TestUnifiedCreateDeleteModify(t *testing.T) {
+func TestUnifiedCreateDeleteModifyAndDoublePlusMinus(t *testing.T) {
 	created := Unified("new.conf", "", "line1\nline2\n", 3)
 	if !strings.Contains(created, "--- /dev/null") || !strings.Contains(created, "+++ b/new.conf") {
 		t.Fatalf("unexpected create header:\n%s", created)
@@ -45,16 +51,23 @@ func TestUnifiedCreateDeleteModify(t *testing.T) {
 	if !strings.Contains(mod, "-d\n+D\n") || !strings.Contains(mod, "-j\n+J\n+k\n") {
 		t.Fatalf("unexpected modify diff:\n%s", mod)
 	}
-	if strings.Count(mod, "@@") != 4 { // two separate hunks -> 2 pairs of @@
+	if strings.Count(mod, "@@") != 4 {
 		t.Fatalf("expected 2 hunks, got:\n%s", mod)
 	}
 	add, rem = SummarizeStats(mod)
 	if add != 3 || rem != 2 {
 		t.Fatalf("modify stats = (+%d -%d), want (+3 -2)", add, rem)
 	}
+
+	// Content lines beginning with ++ or -- must be counted accurately.
+	pp := Unified("c.txt", "--comment\n", "++inc\n", 3)
+	add, rem = SummarizeStats(pp)
+	if add != 1 || rem != 1 {
+		t.Fatalf("expected (+1 -1) for ++/-- lines, got (+%d -%d) in:\n%s", add, rem, pp)
+	}
 }
 
-func TestUnifiedLargeInputCap(t *testing.T) {
+func TestUnifiedLargeInputAndByteCap(t *testing.T) {
 	var b1, b2 strings.Builder
 	for i := 0; i < 2500; i++ {
 		fmt.Fprintf(&b1, "old-%d\n", i)
@@ -67,5 +80,10 @@ func TestUnifiedLargeInputCap(t *testing.T) {
 	add, rem := SummarizeStats(out)
 	if add != 500 || rem != 500 {
 		t.Fatalf("expected capped stats (+500 -500), got (+%d -%d)", add, rem)
+	}
+
+	capped, trunc := UnifiedLimited("huge.txt", "a\n"+strings.Repeat("x\n", 100), "b\n"+strings.Repeat("y\n", 100), 3, 64)
+	if !trunc || !strings.Contains(capped, "Diff truncated") {
+		t.Fatalf("expected byte cap truncation, got trunc=%v:\n%s", trunc, capped)
 	}
 }

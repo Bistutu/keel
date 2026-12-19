@@ -10,12 +10,16 @@ import (
 	"github.com/Bistutu/keel/internal/store"
 )
 
-func TestSetupLoginTOTPAndTokens(t *testing.T) {
+func TestSetupLoginTOTPReplayAndTokens(t *testing.T) {
 	st, err := store.New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer st.Close()
+
 	m := New(st)
+	defer m.Close()
+
 	if m.IsInitialized() {
 		t.Fatal("expected uninitialized")
 	}
@@ -24,8 +28,8 @@ func TestSetupLoginTOTPAndTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if id.CSRFToken == "" || sess == "" {
-		t.Fatal("expected session and csrf token")
+	if id.CSRFToken == "" || sess == "" || id.SessionID == "" {
+		t.Fatal("expected session, session_id, and csrf token")
 	}
 	if _, _, _, err := m.SetupAdmin("other", "StrongPass!2026"); !errors.Is(err, ErrAlreadyInitialized) {
 		t.Fatalf("expected ErrAlreadyInitialized, got %v", err)
@@ -58,10 +62,23 @@ func TestSetupLoginTOTPAndTokens(t *testing.T) {
 	if _, _, err := m.Login("admin", "StrongPass!2026", ""); !errors.Is(err, ErrTOTPRequired) {
 		t.Fatalf("expected ErrTOTPRequired, got %v", err)
 	}
-	if _, _, err := m.Login("admin", "StrongPass!2026", code); err != nil {
-		t.Fatalf("login with valid totp failed: %v", err)
+	sess2, _, err := m.Login("admin", "StrongPass!2026", code)
+	if err != nil {
+		t.Fatalf("first login with valid totp failed: %v", err)
+	}
+	// Replaying the exact same TOTP step must fail.
+	if _, _, err := m.Login("admin", "StrongPass!2026", code); !errors.Is(err, ErrTOTPReplayed) {
+		t.Fatalf("expected ErrTOTPReplayed on duplicate step, got %v", err)
+	}
+	// ChangePassword revokes other sessions (keeps none when omitted).
+	if err := m.ChangePassword("StrongPass!2026", "NewStrong!2026"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m.ValidateSession(sess2); ok {
+		t.Fatal("expected old session revoked after password change")
 	}
 
+	// Token creation, cache validation, expiry, and revocation.
 	pub, raw, err := m.CreateAPIToken("claude-agent", model.ScopeProposeOnly)
 	if err != nil || !strings.HasPrefix(raw, "keel_") {
 		t.Fatalf("bad token: %v", err)
@@ -75,6 +92,69 @@ func TestSetupLoginTOTPAndTokens(t *testing.T) {
 	}
 	if _, ok := m.ValidateAPIToken(raw); ok {
 		t.Fatal("expected revoked token to fail")
+	}
+
+	_, expRaw, err := m.CreateAPITokenWithExpiry("short-lived", model.ScopeReadOnly, 5*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	if _, ok := m.ValidateAPIToken(expRaw); ok {
+		t.Fatal("expected expired token to fail")
+	}
+}
+
+func TestMultiUserRBACAndLoginGuard(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	m := New(st)
+	defer m.Close()
+
+	if _, _, _, err := m.SetupAdmin("admin", "AdminPass!2026"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CreateUser("viewer1", "ViewerPass!2026", model.RoleViewer); err != nil {
+		t.Fatal(err)
+	}
+	if _, id, err := m.Login("viewer1", "ViewerPass!2026", ""); err != nil || id.Scope != model.ScopeReadOnly {
+		t.Fatalf("expected viewer read_only login, got id=%+v err=%v", id, err)
+	}
+	if err := m.ResetPassword("viewer1", "ViewerReset!2026"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Login("viewer1", "ViewerReset!2026", ""); err != nil {
+		t.Fatalf("expected login after reset, got %v", err)
+	}
+	if err := m.DeleteUser("viewer1"); err != nil {
+		t.Fatal(err)
+	}
+
+	g := NewLoginGuard(2)
+	for i := 0; i < 4; i++ {
+		if d := g.RecordFailure("1.2.3.4"); d != 0 {
+			t.Fatalf("unexpected early lockout at attempt %d: %v", i+1, d)
+		}
+	}
+	if d := g.RecordFailure("1.2.3.4"); d < 10*time.Second {
+		t.Fatalf("expected lockout at 5th failure, got %v", d)
+	}
+	if ok, rem := g.Allow("1.2.3.4"); ok || rem <= 0 {
+		t.Fatalf("expected locked out IP, got ok=%v rem=%v", ok, rem)
+	}
+	g.RecordSuccess("1.2.3.4")
+	if ok, _ := g.Allow("1.2.3.4"); !ok {
+		t.Fatal("expected Allow after RecordSuccess")
+	}
+	// Bounded capacity check.
+	g.RecordFailure("a")
+	g.RecordFailure("b")
+	g.RecordFailure("c")
+	if len(g.entries) > 2 {
+		t.Fatalf("expected LoginGuard capped at 2 entries, got %d", len(g.entries))
 	}
 }
 

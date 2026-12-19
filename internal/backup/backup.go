@@ -2,6 +2,7 @@ package backup
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -9,6 +10,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,26 +36,88 @@ const (
 	policiesRelPath  = "backups/policies.json"
 	archivesIndexRel = "backups/archives.json"
 	schedulesRelPath = "schedules/tasks.json"
-	encMagic         = "KEELENC1"
-	encIterations    = 120_000
+	schedStateRel    = "schedules/state.json"
+
+	// KEELENC1 = legacy v1.0.0 whole-buffer AES-256-GCM (read-only compatibility).
+	// KEELENC2 = streaming chunked AES-256-GCM (64 KiB chunks + zero-len EOF marker).
+	encMagicV1      = "KEELENC1"
+	encMagicV2      = "KEELENC2"
+	encIterations   = 120_000
+	encChunkSize    = 64 * 1024
+	encNoncePrefix  = 8
+	encSaltSize     = 16
+	encMaxChunkSize = 16 * 1024 * 1024
+
+	maxRestoreFileBytes  = 64 << 20  // 64 MiB per file
+	maxRestoreTotalBytes = 512 << 20 // 512 MiB total uncompressed
+	maxRestoreEntries    = 10_000
+	maxRunLogBytes       = 512 * 1024
+	defaultPassSecretKey = "backup_passphrase"
 )
 
-var cronFieldRe = regexp.MustCompile(`^[0-9*,/-]+$`)
+var (
+	cronFieldRe   = regexp.MustCompile(`^[0-9*,/-]+$`)
+	shellBins     = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "zsh": true, "ksh": true, "fish": true, "csh": true, "tcsh": true, "cmd": true, "cmd.exe": true, "powershell": true, "pwsh": true}
+	scriptEvalBin = regexp.MustCompile(`^(python[0-9.]*|perl|ruby|node|nodejs|php|lua|deno|bun)$`)
+	evalFlags     = map[string]bool{"-c": true, "-e": true, "-r": true, "--eval": true, "--exec": true}
+)
 
+type scheduleRuntimeState struct {
+	LastRunAt      *time.Time `json:"last_run_at,omitempty"`
+	LastStatus     string     `json:"last_status,omitempty"`
+	LastDurationMs int64      `json:"last_duration_ms,omitempty"`
+	LastOutput     string     `json:"last_output,omitempty"`
+	RunCount       int        `json:"run_count,omitempty"`
+}
+
+// EventCallback receives backup/schedule failure notifications (e.g., for alerts.Engine).
+type EventCallback func(kind, target, detail string)
+
+// Manager handles streaming encrypted backups, two-pass safe restores, and
+// drift-free declarative cron scheduling.
 type Manager struct {
-	store  *store.Store
-	mu     sync.Mutex
-	stopCh chan struct{}
-	once   sync.Once
+	store          *store.Store
+	mu             sync.Mutex
+	allowShellFlag bool
+	onEvent        EventCallback
+	stopCh         chan struct{}
+	once           sync.Once
+	wg             sync.WaitGroup
 }
 
 func New(st *store.Store) *Manager {
 	return &Manager{store: st, stopCh: make(chan struct{})}
 }
 
+// SetAllowShell sets whether the server startup flag permits shell cron tasks.
+// Both this flag AND settings.AllowShell must be true to execute shell/eval cron commands.
+func (m *Manager) SetAllowShell(allow bool) {
+	m.mu.Lock()
+	m.allowShellFlag = allow
+	m.mu.Unlock()
+}
+
+// SetEventCallback registers a hook invoked on backup_failed or schedule errors.
+func (m *Manager) SetEventCallback(fn EventCallback) {
+	m.mu.Lock()
+	m.onEvent = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) emitEvent(kind, target, detail string) {
+	m.mu.Lock()
+	fn := m.onEvent
+	m.mu.Unlock()
+	if fn != nil {
+		fn(kind, target, detail)
+	}
+}
+
 // StartScheduler runs due backup policies (with retention pruning) and cron tasks every minute.
 func (m *Manager) StartScheduler() {
+	m.wg.Add(1)
 	go func() {
+		defer m.wg.Done()
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		lastMinute := ""
@@ -73,8 +137,10 @@ func (m *Manager) StartScheduler() {
 	}()
 }
 
+// Close stops the background scheduler and waits for it to exit cleanly.
 func (m *Manager) Close() {
 	m.once.Do(func() { close(m.stopCh) })
+	m.wg.Wait()
 }
 
 func (m *Manager) runDueJobs(now time.Time) {
@@ -84,7 +150,11 @@ func (m *Manager) runDueJobs(now time.Time) {
 			continue
 		}
 		if CronMatches(p.ScheduleCron, now) {
-			if _, err := m.RunBackup("", p.ID, "scheduler", "system"); err == nil && p.RetentionCount > 0 {
+			pass := ""
+			if p.Encrypt {
+				pass = m.resolveScheduledPassphrase()
+			}
+			if _, err := m.RunBackup(pass, p.ID, "scheduler", "system"); err == nil && p.RetentionCount > 0 {
 				m.pruneArchives(p.ID, p.RetentionCount)
 			}
 		}
@@ -98,6 +168,13 @@ func (m *Manager) runDueJobs(now time.Time) {
 		_, _ = m.RunScheduleNow(ctx, t.ID, "scheduler", "system")
 		cancel()
 	}
+}
+
+func (m *Manager) resolveScheduledPassphrase() string {
+	if secret, err := m.store.GetSecret(defaultPassSecretKey); err == nil && strings.TrimSpace(secret) != "" {
+		return secret
+	}
+	return strings.TrimSpace(os.Getenv("KEEL_BACKUP_KEY"))
 }
 
 func (m *Manager) pruneArchives(policyID string, retain int) {
@@ -170,7 +247,13 @@ func (m *Manager) SavePolicies(policies []model.BackupPolicy, author, source str
 }
 
 func (m *Manager) ListArchives() ([]model.BackupArchive, error) {
-	raw, err := m.store.ReadFile(archivesIndexRel)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.listArchivesLocked()
+}
+
+func (m *Manager) listArchivesLocked() ([]model.BackupArchive, error) {
+	raw, err := m.store.ReadPrivate(archivesIndexRel)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return []model.BackupArchive{}, nil
@@ -185,107 +268,171 @@ func (m *Manager) ListArchives() ([]model.BackupArchive, error) {
 	return out, nil
 }
 
+// RunBackup streams selected DataDir subdirectories into a .tar.gz or chunked
+// AES-256-GCM .tar.gz.kenc (KEELENC2) archive with zero full-archive RAM buffering.
+// If the matching policy requires Encrypt=true and no passphrase is available, it
+// FAILS loudly instead of silently writing plaintext.
 func (m *Manager) RunBackup(passphrase, policyID, author, source string) (model.BackupArchive, error) {
 	include := []string{"sites", "reverse-proxy", "stacks", "services", "firewall", "schedules", "settings"}
+	requireEncrypt := false
 	policies, _ := m.ListPolicies()
 	for _, p := range policies {
-		if p.ID == policyID && len(p.IncludePaths) > 0 {
-			include = p.IncludePaths
+		if p.ID == policyID {
+			if len(p.IncludePaths) > 0 {
+				include = p.IncludePaths
+			}
+			requireEncrypt = p.Encrypt
 			break
 		}
 	}
 
-	tarGz, err := m.createTarGz(include)
-	if err != nil {
+	effectivePass := strings.TrimSpace(passphrase)
+	if requireEncrypt && effectivePass == "" {
+		effectivePass = m.resolveScheduledPassphrase()
+	}
+	if requireEncrypt && effectivePass == "" {
+		err := errors.New("backup policy requires encryption, but no passphrase or backup_passphrase secret is configured")
+		m.failBackupAudit(policyID, author, source, err)
 		return model.BackupArchive{}, err
 	}
-	encrypted := false
-	payload := tarGz
+
+	encrypted := effectivePass != ""
 	ext := ".tar.gz"
-	if strings.TrimSpace(passphrase) != "" {
-		payload, err = encryptAESGCM(tarGz, passphrase)
-		if err != nil {
-			return model.BackupArchive{}, err
-		}
-		encrypted = true
+	if encrypted {
 		ext = ".tar.gz.kenc"
 	}
 
 	id := store.NewID("bkp")
 	filename := fmt.Sprintf("keel-backup-%s-%s%s", time.Now().UTC().Format("20060102-150405"), id[len(id)-6:], ext)
-	rel := "backups/archives/" + filename
-	abs, err := m.store.SafePath(rel)
+	abs, err := m.store.SafePath("backups/archives/" + filename)
 	if err != nil {
+		m.failBackupAudit(policyID, author, source, err)
 		return model.BackupArchive{}, err
 	}
-	if err := os.WriteFile(abs, payload, 0o600); err != nil {
+	tmpAbs := abs + ".tmp"
+	f, err := os.OpenFile(tmpAbs, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		m.failBackupAudit(policyID, author, source, err)
 		return model.BackupArchive{}, err
 	}
-	sum := sha256.Sum256(payload)
+
+	hasher := sha256.New()
+	cw := &countingWriter{w: io.MultiWriter(f, hasher)}
+
+	var encW io.WriteCloser
+	dest := io.Writer(cw)
+	if encrypted {
+		encW, err = newChunkedEncryptWriter(cw, effectivePass)
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpAbs)
+			m.failBackupAudit(policyID, author, source, err)
+			return model.BackupArchive{}, err
+		}
+		dest = encW
+	}
+
+	tarErr := m.streamTarGz(dest, include)
+	var encCloseErr error
+	if encW != nil {
+		encCloseErr = encW.Close()
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if tarErr != nil || encCloseErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Remove(tmpAbs)
+		firstErr := firstNonNil(tarErr, encCloseErr, syncErr, closeErr)
+		m.failBackupAudit(policyID, author, source, firstErr)
+		return model.BackupArchive{}, firstErr
+	}
+	if err := os.Rename(tmpAbs, abs); err != nil {
+		_ = os.Remove(tmpAbs)
+		m.failBackupAudit(policyID, author, source, err)
+		return model.BackupArchive{}, err
+	}
+
 	arch := model.BackupArchive{
 		ID:        id,
 		PolicyID:  policyID,
 		Filename:  filename,
-		SizeBytes: int64(len(payload)),
-		SHA256:    hex.EncodeToString(sum[:]),
+		SizeBytes: cw.n,
+		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
 		Encrypted: encrypted,
 		CreatedAt: time.Now().UTC(),
 		Verified:  true,
 	}
-	list, _ := m.ListArchives()
+
+	m.mu.Lock()
+	list, _ := m.listArchivesLocked()
 	list = append([]model.BackupArchive{arch}, list...)
-	_ = m.saveArchiveIndex(list)
+	saveErr := m.saveArchiveIndexLocked(list)
+	m.mu.Unlock()
+	if saveErr != nil {
+		return arch, saveErr
+	}
+
 	_ = m.store.AppendAudit(model.AuditEvent{
 		Actor:   author,
 		Source:  source,
 		Action:  "backup.run",
 		Target:  filename,
 		Status:  "ok",
-		Summary: fmt.Sprintf("created backup %s (encrypted=%v, %d bytes)", filename, encrypted, len(payload)),
+		Summary: fmt.Sprintf("created backup %s (encrypted=%v, %d bytes)", filename, encrypted, arch.SizeBytes),
 	})
 	return arch, nil
 }
 
+func (m *Manager) failBackupAudit(policyID, author, source string, err error) {
+	_ = m.store.AppendAudit(model.AuditEvent{
+		Actor:   author,
+		Source:  source,
+		Action:  "backup.run",
+		Target:  policyID,
+		Status:  "error",
+		Summary: err.Error(),
+	})
+	m.emitEvent("backup_failed", policyID, err.Error())
+}
+
+// VerifyArchive checks SHA-256 integrity, streaming decryption (KEELENC2 or legacy KEELENC1),
+// and tar.gz readability with bounded decompression.
 func (m *Manager) VerifyArchive(id, passphrase string) (bool, string, error) {
 	arch, abs, err := m.findArchive(id)
 	if err != nil {
 		return false, "", err
 	}
-	data, err := os.ReadFile(abs)
-	if err != nil {
-		return false, "", err
-	}
-	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != arch.SHA256 {
+	if err := verifyFileSHA256(abs, arch.SHA256); err != nil {
 		return false, "SHA-256 checksum mismatch", nil
 	}
-	tarGz := data
-	if arch.Encrypted {
-		if strings.TrimSpace(passphrase) == "" {
-			return false, "encrypted archive requires passphrase to verify", nil
-		}
-		tarGz, err = decryptAESGCM(data, passphrase)
-		if err != nil {
-			return false, "decryption failed: invalid passphrase or corrupted archive", nil
-		}
+	r, closer, err := openArchiveTarGzReader(arch, abs, passphrase)
+	if err != nil {
+		return false, err.Error(), nil
 	}
-	count, err := countTarGzEntries(tarGz)
+	defer closer()
+
+	files, err := scanTarGzReader(r)
 	if err != nil {
 		return false, "invalid tar.gz payload: " + err.Error(), nil
 	}
-	return true, fmt.Sprintf("verified OK (%d files, SHA-256 matched)", count), nil
+	return true, fmt.Sprintf("verified OK (%d files, SHA-256 matched)", len(files)), nil
 }
 
+// PreviewRestore lists all archive files via streaming validation with no 16 MiB truncation.
 func (m *Manager) PreviewRestore(id, passphrase string) (model.RestorePreview, error) {
 	arch, abs, err := m.findArchive(id)
 	if err != nil {
 		return model.RestorePreview{}, err
 	}
-	tarGz, err := readArchiveTarGz(arch, abs, passphrase)
+	if err := verifyFileSHA256(abs, arch.SHA256); err != nil {
+		return model.RestorePreview{}, err
+	}
+	r, closer, err := openArchiveTarGzReader(arch, abs, passphrase)
 	if err != nil {
 		return model.RestorePreview{}, err
 	}
-	files, err := listTarGzEntries(tarGz)
+	defer closer()
+
+	files, err := scanTarGzReader(r)
 	if err != nil {
 		return model.RestorePreview{}, err
 	}
@@ -295,33 +442,55 @@ func (m *Manager) PreviewRestore(id, passphrase string) (model.RestorePreview, e
 		FileCount:  len(files),
 		Files:      files,
 		Encrypted:  arch.Encrypted,
-		SafetyNote: "恢复前会自动创建一个当前配置的回滚快照备份，且拒绝任何越界路径（防 tar slip）。",
+		SafetyNote: "恢复前执行双阶段校验（防 tar slip、符号链接与解压炸弹），并自动创建回滚快照备份。",
 	}, nil
 }
 
-// RestoreArchive snapshots current state first, verifies every tar path against DataDir,
-// then restores files atomically and syncs the drift manifest.
+// RestoreArchive runs a strict two-pass restore: pass 1 validates every tar entry
+// (path jail, no symlinks, file/total size caps); pass 2 takes a pre-restore safety
+// snapshot then extracts atomically.
 func (m *Manager) RestoreArchive(id, passphrase, author, source string) (int, model.BackupArchive, error) {
 	arch, abs, err := m.findArchive(id)
 	if err != nil {
 		return 0, model.BackupArchive{}, err
 	}
-	tarGz, err := readArchiveTarGz(arch, abs, passphrase)
+	if err := verifyFileSHA256(abs, arch.SHA256); err != nil {
+		return 0, model.BackupArchive{}, err
+	}
+
+	// Pass 1: validate every entry before modifying disk or taking snapshot.
+	r1, close1, err := openArchiveTarGzReader(arch, abs, passphrase)
 	if err != nil {
 		return 0, model.BackupArchive{}, err
 	}
-	// Safety pre-restore backup so restore itself is fully reversible.
-	safety, err := m.RunBackup("", "pre-restore", author, source)
+	_, valErr := m.validateTarGzStream(r1)
+	close1()
+	if valErr != nil {
+		return 0, model.BackupArchive{}, valErr
+	}
+
+	// Pass 2a: safety pre-restore backup (preserve encryption if passphrase provided).
+	safety, err := m.RunBackup(passphrase, "pre-restore", author, source)
 	if err != nil {
 		return 0, model.BackupArchive{}, fmt.Errorf("create safety pre-restore backup: %w", err)
 	}
-	gr, err := gzip.NewReader(bytes.NewReader(tarGz))
+
+	// Pass 2b: extract entries safely with streaming bounded reads.
+	r2, close2, err := openArchiveTarGzReader(arch, abs, passphrase)
+	if err != nil {
+		return 0, safety, err
+	}
+	defer close2()
+
+	gr, err := gzip.NewReader(r2)
 	if err != nil {
 		return 0, safety, err
 	}
 	defer gr.Close()
+
 	tr := tar.NewReader(gr)
 	restored := 0
+	var totalWritten int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -330,21 +499,32 @@ func (m *Manager) RestoreArchive(id, passphrase, author, source string) (int, mo
 		if err != nil {
 			return restored, safety, err
 		}
-		if hdr.Typeflag != tar.TypeReg {
+		if hdr.Typeflag == tar.TypeDir {
 			continue
 		}
-		rel := filepath.ToSlash(filepath.Clean(hdr.Name))
-		if strings.HasPrefix(rel, "auth/") || strings.HasPrefix(rel, "backups/archives/") || strings.HasPrefix(rel, "..") || strings.HasPrefix(rel, "/") {
-			return restored, safety, fmt.Errorf("unsafe archive entry rejected: %q", hdr.Name)
+		if hdr.Typeflag != tar.TypeReg {
+			return restored, safety, fmt.Errorf("unsafe tar entry type %d for %q", hdr.Typeflag, hdr.Name)
 		}
-		if _, err := m.store.SafePath(rel); err != nil {
-			return restored, safety, fmt.Errorf("unsafe archive entry rejected: %q", hdr.Name)
-		}
-		data, err := io.ReadAll(io.LimitReader(tr, 16<<20))
+		rel, err := m.validateRestoreEntryPath(hdr.Name)
 		if err != nil {
 			return restored, safety, err
 		}
-		if strings.HasSuffix(rel, ".env") {
+		if hdr.Size < 0 || hdr.Size > maxRestoreFileBytes {
+			return restored, safety, fmt.Errorf("entry %q exceeds %d MiB per-file limit", rel, maxRestoreFileBytes>>20)
+		}
+		limited := io.LimitReader(tr, maxRestoreFileBytes+1)
+		data, err := io.ReadAll(limited)
+		if err != nil {
+			return restored, safety, err
+		}
+		if int64(len(data)) > maxRestoreFileBytes {
+			return restored, safety, fmt.Errorf("entry %q exceeded per-file decompression limit", rel)
+		}
+		totalWritten += int64(len(data))
+		if totalWritten > maxRestoreTotalBytes {
+			return restored, safety, fmt.Errorf("archive exceeded %d MiB total restore limit", maxRestoreTotalBytes>>20)
+		}
+		if store.IsSecretRel(rel) {
 			if err := m.store.WritePrivate(rel, string(data)); err != nil {
 				return restored, safety, err
 			}
@@ -371,32 +551,34 @@ func (m *Manager) RestoreArchive(id, passphrase, author, source string) (int, mo
 	return restored, safety, nil
 }
 
-func readArchiveTarGz(arch model.BackupArchive, abs, passphrase string) ([]byte, error) {
-	data, err := os.ReadFile(abs)
-	if err != nil {
-		return nil, err
+func (m *Manager) validateRestoreEntryPath(name string) (string, error) {
+	rel, err := store.CanonicalRel(name)
+	if err != nil || rel == "" {
+		return "", fmt.Errorf("unsafe archive entry rejected: %q", name)
 	}
-	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != arch.SHA256 {
-		return nil, errors.New("SHA-256 checksum mismatch")
+	if store.IsProtectedRel(rel) && rel != "settings/config.json" {
+		return "", fmt.Errorf("protected archive entry rejected: %q", name)
 	}
-	if !arch.Encrypted {
-		return data, nil
+	if strings.HasPrefix(rel, "auth/") || rel == "auth" ||
+		strings.HasPrefix(rel, "secrets/") || rel == "secrets" ||
+		strings.HasPrefix(rel, "backups/archives/") || rel == "backups/archives" {
+		return "", fmt.Errorf("forbidden archive entry rejected: %q", name)
 	}
-	if strings.TrimSpace(passphrase) == "" {
-		return nil, errors.New("encrypted archive requires passphrase")
+	if _, err := m.store.SafePath(rel); err != nil {
+		return "", fmt.Errorf("unsafe archive entry rejected: %q", name)
 	}
-	return decryptAESGCM(data, passphrase)
+	return rel, nil
 }
 
-func listTarGzEntries(data []byte) ([]string, error) {
-	gr, err := gzip.NewReader(bytes.NewReader(data))
+func (m *Manager) validateTarGzStream(r io.Reader) ([]string, error) {
+	gr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, err
 	}
 	defer gr.Close()
 	tr := tar.NewReader(gr)
 	var files []string
+	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -406,8 +588,33 @@ func listTarGzEntries(data []byte) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if hdr.Typeflag == tar.TypeReg {
-			files = append(files, hdr.Name)
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			return nil, fmt.Errorf("unsupported non-regular archive entry %q (type=%d)", hdr.Name, hdr.Typeflag)
+		}
+		rel, err := m.validateRestoreEntryPath(hdr.Name)
+		if err != nil {
+			return nil, err
+		}
+		if hdr.Size < 0 || hdr.Size > maxRestoreFileBytes {
+			return nil, fmt.Errorf("entry %q exceeds per-file limit", rel)
+		}
+		n, err := io.Copy(io.Discard, io.LimitReader(tr, maxRestoreFileBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if n > maxRestoreFileBytes {
+			return nil, fmt.Errorf("entry %q exceeds decompression limit", rel)
+		}
+		totalBytes += n
+		if totalBytes > maxRestoreTotalBytes {
+			return nil, errors.New("archive exceeds total uncompressed size limit")
+		}
+		files = append(files, rel)
+		if len(files) > maxRestoreEntries {
+			return nil, errors.New("archive exceeds maximum entry count")
 		}
 	}
 }
@@ -423,14 +630,18 @@ func (m *Manager) DeleteArchive(id, author, source string) error {
 		return err
 	}
 	_ = os.Remove(abs)
-	list, _ := m.ListArchives()
+
+	m.mu.Lock()
+	list, _ := m.listArchivesLocked()
 	kept := make([]model.BackupArchive, 0, len(list))
 	for _, a := range list {
 		if a.ID != id {
 			kept = append(kept, a)
 		}
 	}
-	_ = m.saveArchiveIndex(kept)
+	saveErr := m.saveArchiveIndexLocked(kept)
+	m.mu.Unlock()
+
 	_ = m.store.AppendAudit(model.AuditEvent{
 		Actor:   author,
 		Source:  source,
@@ -439,11 +650,13 @@ func (m *Manager) DeleteArchive(id, author, source string) error {
 		Status:  "ok",
 		Summary: "deleted backup archive " + arch.Filename,
 	})
-	return nil
+	return saveErr
 }
 
 func (m *Manager) findArchive(id string) (model.BackupArchive, string, error) {
-	list, err := m.ListArchives()
+	m.mu.Lock()
+	list, err := m.listArchivesLocked()
+	m.mu.Unlock()
 	if err != nil {
 		return model.BackupArchive{}, "", err
 	}
@@ -459,44 +672,66 @@ func (m *Manager) findArchive(id string) (model.BackupArchive, string, error) {
 	return model.BackupArchive{}, "", store.ErrNotFound
 }
 
-func (m *Manager) saveArchiveIndex(list []model.BackupArchive) error {
+func (m *Manager) saveArchiveIndexLocked(list []model.BackupArchive) error {
 	raw, _ := json.MarshalIndent(list, "", "  ")
 	return m.store.WritePrivate(archivesIndexRel, string(raw)+"\n")
 }
 
-func (m *Manager) createTarGz(includePaths []string) ([]byte, error) {
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
+func (m *Manager) streamTarGz(dst io.Writer, includePaths []string) error {
+	gw := gzip.NewWriter(dst)
 	tw := tar.NewWriter(gw)
-	for _, inc := range includePaths {
-		inc = strings.TrimSpace(inc)
-		if inc == "" || strings.HasPrefix(inc, "backups/archives") || strings.HasPrefix(inc, "auth") {
+	rootReal := m.store.DataDir()
+
+	for _, rawInc := range includePaths {
+		inc, err := store.CanonicalRel(rawInc)
+		if err != nil || inc == "" {
+			continue
+		}
+		if isExcludedFromBackup(inc) {
 			continue
 		}
 		abs, err := m.store.SafePath(inc)
 		if err != nil {
 			continue
 		}
-		if _, err := os.Stat(abs); err != nil {
+		linfo, err := os.Lstat(abs)
+		if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		_ = filepath.WalkDir(abs, func(p string, d fs.DirEntry, wErr error) error {
-			if wErr != nil || d.IsDir() {
+		walkErr := filepath.WalkDir(abs, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return nil
+			}
+			// Never follow or archive symlinks.
+			if d.Type()&os.ModeSymlink != 0 {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, rErr := filepath.Rel(rootReal, p)
+			if rErr != nil {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			if isExcludedFromBackup(relSlash) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
 				return nil
 			}
 			info, iErr := d.Info()
-			if iErr != nil {
-				return nil
-			}
-			rel, rErr := filepath.Rel(m.store.DataDir(), p)
-			if rErr != nil {
+			if iErr != nil || !info.Mode().IsRegular() {
 				return nil
 			}
 			hdr, hErr := tar.FileInfoHeader(info, "")
 			if hErr != nil {
 				return nil
 			}
-			hdr.Name = filepath.ToSlash(rel)
+			hdr.Name = relSlash
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
@@ -508,37 +743,358 @@ func (m *Manager) createTarGz(includePaths []string) ([]byte, error) {
 			_, err = io.Copy(tw, f)
 			return err
 		})
+		if walkErr != nil {
+			_ = tw.Close()
+			_ = gw.Close()
+			return walkErr
+		}
 	}
 	if err := tw.Close(); err != nil {
-		return nil, err
+		_ = gw.Close()
+		return err
 	}
-	if err := gw.Close(); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return gw.Close()
 }
 
-func countTarGzEntries(data []byte) (int, error) {
-	gr, err := gzip.NewReader(bytes.NewReader(data))
+func isExcludedFromBackup(rel string) bool {
+	rel = strings.ToLower(strings.Trim(rel, "/"))
+	for _, blocked := range []string{"auth", "secrets", "backups/archives", ".git", "revisions/blobs"} {
+		if rel == blocked || strings.HasPrefix(rel, blocked+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func scanTarGzReader(r io.Reader) ([]string, error) {
+	gr, err := gzip.NewReader(r)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer gr.Close()
 	tr := tar.NewReader(gr)
-	count := 0
+	var files []string
+	var totalBytes int64
 	for {
-		_, err := tr.Next()
+		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
-			return count, nil
+			sort.Strings(files)
+			return files, nil
 		}
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		count++
+		if hdr.Typeflag == tar.TypeReg {
+			n, err := io.Copy(io.Discard, io.LimitReader(tr, maxRestoreFileBytes+1))
+			if err != nil {
+				return nil, err
+			}
+			totalBytes += n
+			if totalBytes > maxRestoreTotalBytes {
+				return nil, errors.New("decompressed archive exceeds safety limit")
+			}
+			files = append(files, hdr.Name)
+			if len(files) > maxRestoreEntries {
+				return nil, errors.New("archive exceeds maximum entry count")
+			}
+		}
 	}
 }
 
-func encryptAESGCM(plaintext []byte, passphrase string) ([]byte, error) {
+func verifyFileSHA256(abs, expected string) error {
+	f, err := os.Open(abs)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	if hex.EncodeToString(h.Sum(nil)) != expected {
+		return errors.New("SHA-256 checksum mismatch")
+	}
+	return nil
+}
+
+func openArchiveTarGzReader(arch model.BackupArchive, abs, passphrase string) (io.Reader, func(), error) {
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !arch.Encrypted {
+		return f, func() { _ = f.Close() }, nil
+	}
+	if strings.TrimSpace(passphrase) == "" {
+		_ = f.Close()
+		return nil, nil, errors.New("encrypted archive requires passphrase")
+	}
+	var magic [8]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		_ = f.Close()
+		return nil, nil, errors.New("invalid encrypted backup header")
+	}
+	switch string(magic[:]) {
+	case encMagicV2:
+		dr, err := newChunkedDecryptReader(f, passphrase)
+		if err != nil {
+			_ = f.Close()
+			return nil, nil, fmt.Errorf("decryption failed: %w", err)
+		}
+		return dr, func() { _ = f.Close() }, nil
+	case encMagicV1:
+		rest, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		blob := append(magic[:], rest...)
+		plain, err := decryptAESGCMV1(blob, passphrase)
+		if err != nil {
+			return nil, nil, errors.New("decryption failed: invalid passphrase or corrupted archive")
+		}
+		return bytes.NewReader(plain), func() {}, nil
+	default:
+		_ = f.Close()
+		return nil, nil, errors.New("invalid encrypted backup header")
+	}
+}
+
+// ---- KEELENC2 Streaming Chunked AES-256-GCM ----
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+type chunkedEncryptWriter struct {
+	dst         io.Writer
+	gcm         cipher.AEAD
+	noncePrefix [encNoncePrefix]byte
+	chunkBuf    []byte
+	chunkIdx    uint64
+	closed      bool
+}
+
+func newChunkedEncryptWriter(dst io.Writer, passphrase string) (*chunkedEncryptWriter, error) {
+	var salt [encSaltSize]byte
+	if _, err := rand.Read(salt[:]); err != nil {
+		return nil, err
+	}
+	var prefix [encNoncePrefix]byte
+	if _, err := rand.Read(prefix[:]); err != nil {
+		return nil, err
+	}
+	key := auth.PBKDF2SHA256([]byte(passphrase), salt[:], encIterations, 32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+
+	var hdr [len(encMagicV2) + encSaltSize + encNoncePrefix + 4]byte
+	copy(hdr[:8], encMagicV2)
+	copy(hdr[8:24], salt[:])
+	copy(hdr[24:32], prefix[:])
+	binary.BigEndian.PutUint32(hdr[32:36], uint32(encChunkSize))
+	if _, err := dst.Write(hdr[:]); err != nil {
+		return nil, err
+	}
+	return &chunkedEncryptWriter{
+		dst:         dst,
+		gcm:         gcm,
+		noncePrefix: prefix,
+		chunkBuf:    make([]byte, 0, encChunkSize),
+	}, nil
+}
+
+func (w *chunkedEncryptWriter) Write(p []byte) (int, error) {
+	written := 0
+	for len(p) > 0 {
+		space := encChunkSize - len(w.chunkBuf)
+		take := len(p)
+		if take > space {
+			take = space
+		}
+		w.chunkBuf = append(w.chunkBuf, p[:take]...)
+		p = p[take:]
+		written += take
+		if len(w.chunkBuf) == encChunkSize {
+			if err := w.flushChunk(false); err != nil {
+				return written, err
+			}
+		}
+	}
+	return written, nil
+}
+
+func (w *chunkedEncryptWriter) flushChunk(final bool) error {
+	if len(w.chunkBuf) == 0 && !final {
+		return nil
+	}
+	if len(w.chunkBuf) > 0 {
+		var nonce [12]byte
+		copy(nonce[:8], w.noncePrefix[:])
+		binary.BigEndian.PutUint32(nonce[8:12], uint32(w.chunkIdx))
+		var aad [13]byte
+		copy(aad[:8], encMagicV2)
+		binary.BigEndian.PutUint32(aad[8:12], uint32(w.chunkIdx))
+		if final {
+			aad[12] = 1
+		}
+		ct := w.gcm.Seal(nil, nonce[:], w.chunkBuf, aad[:])
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ct)))
+		if _, err := w.dst.Write(lenBuf[:]); err != nil {
+			return err
+		}
+		if _, err := w.dst.Write(ct); err != nil {
+			return err
+		}
+		w.chunkIdx++
+		w.chunkBuf = w.chunkBuf[:0]
+	}
+	if final {
+		// Explicit zero-length EOF marker catches silent truncation.
+		var eof [4]byte
+		if _, err := w.dst.Write(eof[:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *chunkedEncryptWriter) Close() error {
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+	return w.flushChunk(true)
+}
+
+type chunkedDecryptReader struct {
+	src         io.Reader
+	gcm         cipher.AEAD
+	noncePrefix [encNoncePrefix]byte
+	chunkIdx    uint64
+	plainBuf    []byte
+	eof         bool
+}
+
+// newChunkedDecryptReader expects the 8-byte KEELENC2 magic to have been consumed.
+func newChunkedDecryptReader(src io.Reader, passphrase string) (*chunkedDecryptReader, error) {
+	var meta [encSaltSize + encNoncePrefix + 4]byte
+	if _, err := io.ReadFull(src, meta[:]); err != nil {
+		return nil, errors.New("truncated KEELENC2 header")
+	}
+	salt := meta[:encSaltSize]
+	var prefix [encNoncePrefix]byte
+	copy(prefix[:], meta[encSaltSize:encSaltSize+encNoncePrefix])
+	cSize := binary.BigEndian.Uint32(meta[encSaltSize+encNoncePrefix:])
+	if cSize == 0 || cSize > encMaxChunkSize {
+		return nil, errors.New("invalid KEELENC2 chunk size")
+	}
+	key := auth.PBKDF2SHA256([]byte(passphrase), salt, encIterations, 32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return &chunkedDecryptReader{
+		src:         src,
+		gcm:         gcm,
+		noncePrefix: prefix,
+	}, nil
+}
+
+func (r *chunkedDecryptReader) Read(p []byte) (int, error) {
+	if len(r.plainBuf) > 0 {
+		n := copy(p, r.plainBuf)
+		r.plainBuf = r.plainBuf[n:]
+		return n, nil
+	}
+	if r.eof {
+		return 0, io.EOF
+	}
+	var lenBuf [4]byte
+	if _, err := io.ReadFull(r.src, lenBuf[:]); err != nil {
+		return 0, errors.New("truncated encrypted archive (missing EOF marker)")
+	}
+	ctLen := binary.BigEndian.Uint32(lenBuf[:])
+	if ctLen == 0 {
+		r.eof = true
+		return 0, io.EOF
+	}
+	if ctLen > encMaxChunkSize+64 {
+		return 0, errors.New("encrypted chunk exceeds maximum allowed size")
+	}
+	ct := make([]byte, ctLen)
+	if _, err := io.ReadFull(r.src, ct); err != nil {
+		return 0, errors.New("truncated encrypted chunk")
+	}
+	var nonce [12]byte
+	copy(nonce[:8], r.noncePrefix[:])
+	binary.BigEndian.PutUint32(nonce[8:12], uint32(r.chunkIdx))
+
+	// Try non-final AAD first, then final AAD (flag=1) for the last chunk.
+	var aad0, aad1 [13]byte
+	copy(aad0[:8], encMagicV2)
+	binary.BigEndian.PutUint32(aad0[8:12], uint32(r.chunkIdx))
+	aad1 = aad0
+	aad1[12] = 1
+
+	plain, err := r.gcm.Open(nil, nonce[:], ct, aad0[:])
+	if err != nil {
+		plain, err = r.gcm.Open(nil, nonce[:], ct, aad1[:])
+		if err != nil {
+			return 0, errors.New("invalid passphrase or corrupted chunk")
+		}
+	}
+	r.chunkIdx++
+	r.plainBuf = plain
+	n := copy(p, r.plainBuf)
+	r.plainBuf = r.plainBuf[n:]
+	return n, nil
+}
+
+// decryptAESGCMV1 retains backward-compatible decoding of legacy KEELENC1 archives.
+func decryptAESGCMV1(blob []byte, passphrase string) ([]byte, error) {
+	minLen := len(encMagicV1) + 16 + 12 + 16
+	if len(blob) < minLen || string(blob[:len(encMagicV1)]) != encMagicV1 {
+		return nil, errors.New("invalid encrypted backup header")
+	}
+	off := len(encMagicV1)
+	salt := blob[off : off+16]
+	off += 16
+	key := auth.PBKDF2SHA256([]byte(passphrase), salt, encIterations, 32)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	ns := gcm.NonceSize()
+	nonce := blob[off : off+ns]
+	off += ns
+	return gcm.Open(nil, nonce, blob[off:], []byte(encMagicV1))
+}
+
+// encryptAESGCMV1 is kept only for unit tests verifying KEELENC1 compatibility.
+func encryptAESGCMV1(plaintext []byte, passphrase string) ([]byte, error) {
 	var salt [16]byte
 	if _, err := rand.Read(salt[:]); err != nil {
 		return nil, err
@@ -556,67 +1112,137 @@ func encryptAESGCM(plaintext []byte, passphrase string) ([]byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	ct := gcm.Seal(nil, nonce, plaintext, []byte(encMagic))
+	ct := gcm.Seal(nil, nonce, plaintext, []byte(encMagicV1))
 	var out bytes.Buffer
-	out.WriteString(encMagic)
+	out.WriteString(encMagicV1)
 	out.Write(salt[:])
 	out.Write(nonce)
 	out.Write(ct)
 	return out.Bytes(), nil
 }
 
-func decryptAESGCM(blob []byte, passphrase string) ([]byte, error) {
-	minLen := len(encMagic) + 16 + 12 + 16
-	if len(blob) < minLen || string(blob[:len(encMagic)]) != encMagic {
-		return nil, errors.New("invalid encrypted backup header")
-	}
-	off := len(encMagic)
-	salt := blob[off : off+16]
-	off += 16
-	key := auth.PBKDF2SHA256([]byte(passphrase), salt, encIterations, 32)
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	ns := gcm.NonceSize()
-	nonce := blob[off : off+ns]
-	off += ns
-	return gcm.Open(nil, nonce, blob[off:], []byte(encMagic))
-}
+// ---- Strict Cron Parsing, NextRun & Humanizer ----
 
-// ---- Schedules ----
+var cronBounds = [5]struct {
+	name     string
+	min, max int
+}{
+	{"minute", 0, 59},
+	{"hour", 0, 23},
+	{"day-of-month", 1, 31},
+	{"month", 1, 12},
+	{"day-of-week", 0, 7},
+}
 
 func ValidateCron(expr string) error {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
 		return fmt.Errorf("cron expression %q must have 5 fields", expr)
 	}
-	for _, f := range fields {
+	for i, f := range fields {
 		if !cronFieldRe.MatchString(f) {
-			return fmt.Errorf("invalid cron field %q", f)
+			return fmt.Errorf("invalid cron %s field %q", cronBounds[i].name, f)
+		}
+		if err := validateCronFieldBounds(f, cronBounds[i].min, cronBounds[i].max); err != nil {
+			return fmt.Errorf("invalid cron %s field %q: %w", cronBounds[i].name, f, err)
+		}
+	}
+	return nil
+}
+
+func validateCronFieldBounds(field string, minV, maxV int) error {
+	for _, part := range strings.Split(field, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return errors.New("empty list element")
+		}
+		if base, stepStr, hasStep := strings.Cut(part, "/"); hasStep {
+			n, err := strconv.Atoi(stepStr)
+			if err != nil || n <= 0 || n > maxV-minV+1 {
+				return fmt.Errorf("step %q out of range", stepStr)
+			}
+			part = base
+		}
+		if part == "*" {
+			continue
+		}
+		if aStr, bStr, isRange := strings.Cut(part, "-"); isRange {
+			a, err1 := strconv.Atoi(aStr)
+			b, err2 := strconv.Atoi(bStr)
+			if err1 != nil || err2 != nil || a < minV || b > maxV || a > b {
+				return fmt.Errorf("range %q outside [%d,%d]", part, minV, maxV)
+			}
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil || n < minV || n > maxV {
+			return fmt.Errorf("value %q outside [%d,%d]", part, minV, maxV)
 		}
 	}
 	return nil
 }
 
 // CronMatches checks whether a standard 5-field cron expression matches timestamp t.
+// Day-of-week treats both 0 and 7 as Sunday.
 func CronMatches(expr string, t time.Time) bool {
 	fields := strings.Fields(strings.TrimSpace(expr))
 	if len(fields) != 5 {
 		return false
 	}
+	dow := int(t.Weekday())
+	dowMatch := matchCronField(fields[4], dow, 0, 7) || (dow == 0 && matchCronField(fields[4], 7, 0, 7))
 	return matchCronField(fields[0], t.Minute(), 0, 59) &&
 		matchCronField(fields[1], t.Hour(), 0, 23) &&
 		matchCronField(fields[2], t.Day(), 1, 31) &&
 		matchCronField(fields[3], int(t.Month()), 1, 12) &&
-		matchCronField(fields[4], int(t.Weekday()), 0, 6)
+		dowMatch
 }
 
-func matchCronField(field string, val, min, max int) bool {
+// NextRun computes the next UTC minute matching expr after from (up to 1 year ahead).
+func NextRun(expr string, from time.Time) (time.Time, error) {
+	if err := ValidateCron(expr); err != nil {
+		return time.Time{}, err
+	}
+	t := from.UTC().Truncate(time.Minute).Add(time.Minute)
+	limit := t.Add(366 * 24 * time.Hour)
+	for t.Before(limit) {
+		if CronMatches(expr, t) {
+			return t, nil
+		}
+		t = t.Add(time.Minute)
+	}
+	return time.Time{}, errors.New("no matching run time found within 1 year")
+}
+
+// HumanizeCron returns a crisp human-readable description for common cron schedules.
+func HumanizeCron(expr string) string {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return expr
+	}
+	m, h, dom, mon, dow := fields[0], fields[1], fields[2], fields[3], fields[4]
+	switch {
+	case expr == "* * * * *":
+		return "每分钟"
+	case strings.HasPrefix(m, "*/") && h == "*" && dom == "*" && mon == "*" && dow == "*":
+		return "每 " + strings.TrimPrefix(m, "*/") + " 分钟"
+	case m == "0" && strings.HasPrefix(h, "*/") && dom == "*" && mon == "*" && dow == "*":
+		return "每 " + strings.TrimPrefix(h, "*/") + " 小时"
+	case m == "0" && h == "*" && dom == "*" && mon == "*" && dow == "*":
+		return "每小时整点"
+	case dom == "*" && mon == "*" && dow == "*" && isDigits(m) && isDigits(h):
+		return fmt.Sprintf("每天 %02s:%02s UTC", h, m)
+	default:
+		return expr + " (UTC)"
+	}
+}
+
+func isDigits(s string) bool {
+	_, err := strconv.Atoi(s)
+	return s != "" && err == nil
+}
+
+func matchCronField(field string, val, minV, maxV int) bool {
 	for _, part := range strings.Split(field, ",") {
 		part = strings.TrimSpace(part)
 		step := 1
@@ -628,7 +1254,7 @@ func matchCronField(field string, val, min, max int) bool {
 			step = n
 			part = base
 		}
-		start, end := min, max
+		start, end := minV, maxV
 		if part != "*" {
 			if aStr, bStr, isRange := strings.Cut(part, "-"); isRange {
 				a, err1 := strconv.Atoi(aStr)
@@ -652,74 +1278,223 @@ func matchCronField(field string, val, min, max int) bool {
 	return false
 }
 
-// RunScheduleNow executes a saved scheduled task safely (without shell concatenation for single-binary args).
+// ---- Drift-Free Declarative Schedules + Runtime State & Run History ----
+
+func (m *Manager) isShellAllowed() bool {
+	m.mu.Lock()
+	flagOK := m.allowShellFlag
+	m.mu.Unlock()
+	if !flagOK {
+		return false
+	}
+	s, err := m.store.LoadSettings()
+	return err == nil && s.AllowShell
+}
+
+func validateScheduleCommand(command string, allowShell bool) error {
+	command = strings.TrimSpace(command)
+	if command == "" || strings.ContainsAny(command, "\r\n") {
+		return errors.New("single-line command is required")
+	}
+	if allowShell {
+		return nil
+	}
+	if strings.ContainsAny(command, ";|&`$><()") {
+		return errors.New("scheduled command contains disallowed shell metacharacters (enable AllowShell to override)")
+	}
+	fields := strings.Fields(command)
+	if len(fields) == 0 {
+		return errors.New("command is empty")
+	}
+	base := strings.ToLower(filepath.Base(fields[0]))
+	if shellBins[base] {
+		return fmt.Errorf("shell interpreter %q is blocked in scheduled tasks when AllowShell is false", base)
+	}
+	if scriptEvalBin.MatchString(base) {
+		for _, a := range fields[1:] {
+			if evalFlags[a] || (strings.HasPrefix(a, "-c") && len(a) > 2) || (strings.HasPrefix(a, "-e") && len(a) > 2) {
+				return fmt.Errorf("inline script evaluation (%s %s) is blocked when AllowShell is false", base, a)
+			}
+		}
+	}
+	return nil
+}
+
+// RunScheduleNow executes a saved scheduled task without mutating declarative tasks.json.
+// Runtime state is saved to schedules/state.json (private) and history to schedules/runs/<id>.jsonl.
 func (m *Manager) RunScheduleNow(ctx context.Context, id, actor, source string) (string, error) {
-	list, err := m.ListSchedules()
+	tasks, err := m.loadDeclarativeSchedules()
 	if err != nil {
 		return "", err
 	}
-	idx := -1
-	for i := range list {
-		if list[i].ID == id {
-			idx = i
+	var task *model.ScheduleTask
+	for i := range tasks {
+		if tasks[i].ID == id {
+			cp := tasks[i]
+			task = &cp
 			break
 		}
 	}
-	if idx < 0 {
+	if task == nil {
 		return "", store.ErrNotFound
 	}
-	task := list[idx]
-	now := time.Now().UTC()
-	task.LastRunAt = &now
 
+	allowShell := m.isShellAllowed()
+	start := time.Now().UTC()
 	var outStr string
 	var runErr error
+	exitCode := 0
+
 	fields := strings.Fields(task.Command)
 	if len(fields) == 2 && fields[0] == "keel" && fields[1] == "backup" {
-		arch, err := m.RunBackup("", "schedule:"+task.ID, actor, source)
+		pass := m.resolveScheduledPassphrase()
+		arch, err := m.RunBackup(pass, "schedule:"+task.ID, actor, source)
 		runErr = err
 		if err == nil {
 			outStr = "created backup " + arch.Filename
+		} else {
+			exitCode = 1
 		}
-	} else if len(fields) > 0 && !strings.ContainsAny(task.Command, ";|&`$><") {
+	} else if err := validateScheduleCommand(task.Command, allowShell); err != nil {
+		runErr = err
+		exitCode = 126
+	} else {
 		runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(runCtx, fields[0], fields[1:]...)
+		var cmd *exec.Cmd
+		if allowShell && strings.ContainsAny(task.Command, ";|&`$><()") {
+			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", task.Command)
+		} else {
+			cmd = exec.CommandContext(runCtx, fields[0], fields[1:]...)
+		}
 		cmd.Dir = m.store.DataDir()
 		out, err := cmd.CombinedOutput()
 		runErr = err
-		outStr = strings.TrimSpace(string(out))
-		if len(outStr) > 2048 {
-			outStr = outStr[:2048] + "..."
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				exitCode = ee.ExitCode()
+			} else {
+				exitCode = 1
+			}
 		}
-	} else {
-		runErr = errors.New("scheduled command contains disallowed shell metacharacters")
+		outStr = strings.TrimSpace(string(out))
+		if len(outStr) > 4096 {
+			outStr = outStr[:4096] + "..."
+		}
 	}
 
+	durMs := time.Since(start).Milliseconds()
+	status := "ok"
 	if runErr != nil {
-		task.LastStatus = "error"
+		status = "error"
 		if outStr == "" {
 			outStr = runErr.Error()
 		}
-	} else {
-		task.LastStatus = "ok"
 	}
-	task.UpdatedAt = now
-	list[idx] = task
-	raw, _ := json.MarshalIndent(list, "", "  ")
-	_ = m.store.WritePrivate(schedulesRelPath, string(raw)+"\n")
+
+	m.mu.Lock()
+	states := m.loadScheduleStatesLocked()
+	st := states[task.ID]
+	tCopy := start
+	st.LastRunAt = &tCopy
+	st.LastStatus = status
+	st.LastDurationMs = durMs
+	st.LastOutput = outStr
+	st.RunCount++
+	states[task.ID] = st
+	_ = m.saveScheduleStatesLocked(states)
+	m.mu.Unlock()
+
+	m.appendScheduleRun(model.ScheduleRun{
+		ID:         store.NewID("run"),
+		TaskID:     task.ID,
+		StartedAt:  start,
+		DurationMs: durMs,
+		Status:     status,
+		ExitCode:   exitCode,
+		Output:     outStr,
+		Actor:      actor,
+		Source:     source,
+	})
+
 	_ = m.store.AppendAudit(model.AuditEvent{
 		Actor:   actor,
 		Source:  source,
 		Action:  "schedule.run",
 		Target:  task.Name,
-		Status:  task.LastStatus,
+		Status:  status,
 		Summary: outStr,
 	})
+	if status == "error" {
+		m.emitEvent("schedule_failed", task.ID, outStr)
+	}
 	return outStr, runErr
 }
 
+// ListSchedules merges declarative tasks with private runtime state and NextRunAt.
 func (m *Manager) ListSchedules() ([]model.ScheduleTask, error) {
+	list, err := m.loadDeclarativeSchedules()
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	states := m.loadScheduleStatesLocked()
+	m.mu.Unlock()
+	now := time.Now().UTC()
+	for i := range list {
+		if st, ok := states[list[i].ID]; ok {
+			list[i].LastRunAt = st.LastRunAt
+			list[i].LastStatus = st.LastStatus
+			list[i].LastDurationMs = st.LastDurationMs
+			list[i].LastOutput = st.LastOutput
+			list[i].RunCount = st.RunCount
+		}
+		if list[i].Enabled {
+			if nr, err := NextRun(list[i].CronExpr, now); err == nil {
+				list[i].NextRunAt = &nr
+			}
+		}
+	}
+	return list, nil
+}
+
+// ListScheduleRuns returns recent execution logs for a scheduled task (newest first).
+func (m *Manager) ListScheduleRuns(taskID string, limit int) ([]model.ScheduleRun, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 30
+	}
+	abs, err := m.store.SafePath("schedules/runs/" + filepath.Base(taskID) + ".jsonl")
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []model.ScheduleRun{}, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	all := make([]model.ScheduleRun, 0)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 4096), 256*1024)
+	for sc.Scan() {
+		var r model.ScheduleRun
+		if json.Unmarshal(sc.Bytes(), &r) == nil {
+			all = append(all, r)
+		}
+	}
+	if len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
+	}
+	return all, nil
+}
+
+func (m *Manager) loadDeclarativeSchedules() ([]model.ScheduleTask, error) {
 	raw, err := m.store.ReadFile(schedulesRelPath)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -732,6 +1507,44 @@ func (m *Manager) ListSchedules() ([]model.ScheduleTask, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+func (m *Manager) loadScheduleStatesLocked() map[string]scheduleRuntimeState {
+	out := make(map[string]scheduleRuntimeState)
+	raw, err := m.store.ReadPrivate(schedStateRel)
+	if err != nil {
+		return out
+	}
+	_ = json.Unmarshal([]byte(raw), &out)
+	return out
+}
+
+func (m *Manager) saveScheduleStatesLocked(states map[string]scheduleRuntimeState) error {
+	raw, _ := json.MarshalIndent(states, "", "  ")
+	return m.store.WritePrivate(schedStateRel, string(raw)+"\n")
+}
+
+func (m *Manager) appendScheduleRun(run model.ScheduleRun) {
+	b, err := json.Marshal(run)
+	if err != nil {
+		return
+	}
+	abs, err := m.store.SafePath("schedules/runs/" + filepath.Base(run.TaskID) + ".jsonl")
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_ = os.MkdirAll(filepath.Dir(abs), 0o700)
+	if fi, err := os.Stat(abs); err == nil && fi.Size() >= maxRunLogBytes {
+		_ = os.Rename(abs, abs+".1")
+	}
+	f, err := os.OpenFile(abs, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(b, '\n'))
 }
 
 func (m *Manager) SaveSchedule(t model.ScheduleTask, author, source string) (model.ScheduleTask, model.Revision, error) {
@@ -747,31 +1560,44 @@ func (m *Manager) SaveSchedule(t model.ScheduleTask, author, source string) (mod
 	if t.ID == "" {
 		t.ID = store.NewID("cron")
 	}
-	t.UpdatedAt = time.Now().UTC()
-	list, _ := m.ListSchedules()
+	// Strip runtime-only fields from declarative tasks.json so drift never fires on runs.
+	decl := model.ScheduleTask{
+		ID:        t.ID,
+		Name:      strings.TrimSpace(t.Name),
+		CronExpr:  strings.TrimSpace(t.CronExpr),
+		Command:   strings.TrimSpace(t.Command),
+		Enabled:   t.Enabled,
+		UpdatedAt: time.Now().UTC(),
+	}
+	list, _ := m.loadDeclarativeSchedules()
 	replaced := false
 	for i := range list {
-		if list[i].ID == t.ID {
-			list[i] = t
+		if list[i].ID == decl.ID {
+			list[i] = decl
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
-		list = append(list, t)
+		list = append(list, decl)
 	}
 	raw, _ := json.MarshalIndent(list, "", "  ")
 	rev, err := m.store.AtomicWrite(schedulesRelPath, string(raw)+"\n", store.WriteMeta{
-		Target:  "schedule:" + t.ID,
-		Summary: "save schedule " + t.Name,
+		Target:  "schedule:" + decl.ID,
+		Summary: "save schedule " + decl.Name,
 		Author:  author,
 		Source:  source,
 	})
-	return t, rev, err
+	if decl.Enabled {
+		if nr, nErr := NextRun(decl.CronExpr, time.Now().UTC()); nErr == nil {
+			decl.NextRunAt = &nr
+		}
+	}
+	return decl, rev, err
 }
 
 func (m *Manager) DeleteSchedule(id, author, source string) error {
-	list, _ := m.ListSchedules()
+	list, _ := m.loadDeclarativeSchedules()
 	kept := make([]model.ScheduleTask, 0, len(list))
 	found := false
 	for _, t := range list {
@@ -791,5 +1617,19 @@ func (m *Manager) DeleteSchedule(id, author, source string) error {
 		Author:  author,
 		Source:  source,
 	})
+	m.mu.Lock()
+	states := m.loadScheduleStatesLocked()
+	delete(states, id)
+	_ = m.saveScheduleStatesLocked(states)
+	m.mu.Unlock()
 	return err
+}
+
+func firstNonNil(errs ...error) error {
+	for _, e := range errs {
+		if e != nil {
+			return e
+		}
+	}
+	return nil
 }

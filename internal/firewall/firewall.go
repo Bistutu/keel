@@ -1,9 +1,12 @@
 package firewall
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,44 +25,255 @@ const (
 )
 
 var (
-	ErrRuleStale = errors.New("firewall rule state is stale; reload before applying")
-	portSpecRe   = regexp.MustCompile(`^[0-9]{1,5}(:[0-9]{1,5})?$`)
+	ErrRuleStale      = errors.New("firewall rule state is stale; reload before applying")
+	ErrProtectedBlock = errors.New("change would block protected management port")
+	portSpecRe        = regexp.MustCompile(`^[0-9]{1,5}(:[0-9]{1,5})?$`)
+	ifaceRe           = regexp.MustCompile(`^[a-zA-Z0-9_.*+-]{1,16}$`)
 )
 
-// Manager implements declarative firewall management with:
-// - mutex-serialized mutations (prevents concurrent rule clobbering)
-// - optimistic concurrency (Revision / ErrRuleStale)
-// - PortWhitelist protection (SSH / panel ports)
-// - DOCKER-USER guard chain rendering
-// - Deadman auto-rollback timer persisted to disk for restart recovery
+// Driver abstracts real OS firewall backends with honest dry-run fallback.
+type Driver interface {
+	Name() string // "nftables" | "ufw" | "iptables" | "dryrun"
+	Available() bool
+	Apply(ctx context.Context, rendered string) error
+	Restore(ctx context.Context, prevRendered string) error
+	Status(ctx context.Context) (bool, error)
+}
+
+// ApplyOptions controls concurrency checks and high-risk overrides.
+type ApplyOptions struct {
+	ExpectedRevision       int
+	AllowProtectedOverride bool
+	DeadmanDuration        time.Duration
+}
+
+// ApplyOutput returns both the pre-change and post-change revision IDs for reliable plan undo.
+type ApplyOutput struct {
+	State        model.FirewallState `json:"state"`
+	PrevRevision model.Revision      `json:"prev_revision"`
+	Revision     model.Revision      `json:"revision"`
+	Deadman      model.DeadmanStatus `json:"deadman"`
+	Driver       string              `json:"driver"`
+	Applied      bool                `json:"applied"`
+	DryRun       bool                `json:"dry_run"`
+}
+
+type nftablesDriver struct{}
+
+func (nftablesDriver) Name() string { return "nftables" }
+func (nftablesDriver) Available() bool {
+	_, err := exec.LookPath("nft")
+	return err == nil
+}
+func (d nftablesDriver) Apply(ctx context.Context, rendered string) error {
+	return d.applyScript(ctx, rendered)
+}
+func (d nftablesDriver) Restore(ctx context.Context, prevRendered string) error {
+	return d.applyScript(ctx, prevRendered)
+}
+func (nftablesDriver) applyScript(ctx context.Context, script string) error {
+	tmp, err := os.CreateTemp("", "keel-nft-*.nft")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(script); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	_ = tmp.Close()
+
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(cctx, "nft", "-c", "-f", tmp.Name()).CombinedOutput(); err != nil {
+		return fmt.Errorf("nft syntax check failed: %s", strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.CommandContext(cctx, "nft", "-f", tmp.Name()).CombinedOutput(); err != nil {
+		return fmt.Errorf("nft apply failed: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+func (nftablesDriver) Status(ctx context.Context) (bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err := exec.CommandContext(cctx, "nft", "list", "table", "inet", "keel_filter").Run()
+	return err == nil, err
+}
+
+type ufwDriver struct{}
+
+func (ufwDriver) Name() string { return "ufw" }
+func (ufwDriver) Available() bool {
+	_, err := exec.LookPath("ufw")
+	return err == nil
+}
+func (d ufwDriver) Apply(ctx context.Context, rendered string) error {
+	// Rendered script for ufw uses newline-separated `ufw ...` commands.
+	for _, line := range strings.Split(rendered, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "ufw" {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		out, err := exec.CommandContext(cctx, "ufw", fields[1:]...).CombinedOutput()
+		cancel()
+		if err != nil {
+			return fmt.Errorf("%s failed: %s", line, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+func (d ufwDriver) Restore(ctx context.Context, prevRendered string) error {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	_, _ = exec.CommandContext(cctx, "ufw", "--force", "reset").CombinedOutput()
+	cancel()
+	return d.Apply(ctx, prevRendered)
+}
+func (ufwDriver) Status(ctx context.Context) (bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "ufw", "status").Output()
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(strings.ToLower(string(out)), "status: active"), nil
+}
+
+type iptablesDriver struct{}
+
+func (iptablesDriver) Name() string { return "iptables" }
+func (iptablesDriver) Available() bool {
+	_, err := exec.LookPath("iptables-restore")
+	return err == nil
+}
+func (d iptablesDriver) Apply(ctx context.Context, rendered string) error {
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "iptables-restore", "--noflush", "-w", "5")
+	cmd.Stdin = strings.NewReader(rendered)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("iptables-restore failed: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+func (d iptablesDriver) Restore(ctx context.Context, prevRendered string) error {
+	return d.Apply(ctx, prevRendered)
+}
+func (iptablesDriver) Status(ctx context.Context) (bool, error) {
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	err := exec.CommandContext(cctx, "iptables", "-n", "-L", "INPUT").Run()
+	return err == nil, err
+}
+
+type dryRunDriver struct{}
+
+func (dryRunDriver) Name() string                        { return "dryrun" }
+func (dryRunDriver) Available() bool                     { return false }
+func (dryRunDriver) Apply(context.Context, string) error { return nil }
+func (dryRunDriver) Restore(context.Context, string) error {
+	return nil
+}
+func (dryRunDriver) Status(context.Context) (bool, error) { return false, nil }
+
+// Manager implements declarative firewall management with pluggable OS drivers,
+// optimistic locking, ProtectedPorts enforcement, hooked DOCKER-USER guard,
+// and persisted OS-level Deadman auto-rollback.
 type Manager struct {
-	mu      sync.Mutex
-	store   *store.Store
-	timer   *time.Timer
-	deadman model.DeadmanStatus
+	mu          sync.Mutex
+	store       *store.Store
+	driver      Driver
+	timer       *time.Timer
+	deadman     model.DeadmanStatus
+	prevNFT     string
+	lastPrevRev string
+	closed      bool
+	wg          sync.WaitGroup
 }
 
 func New(st *store.Store) *Manager {
+	return NewWithOptions(st, false)
+}
+
+// NewWithOptions lets short-lived processes (e.g. `keel mcp` stdio) skip starting a
+// competing Deadman recovery timer against the running daemon.
+func NewWithOptions(st *store.Store, skipDeadmanRecovery bool) *Manager {
 	m := &Manager{store: st}
-	m.recoverDeadmanOnStart()
+	if !skipDeadmanRecovery {
+		m.recoverDeadmanOnStart()
+	}
 	return m
+}
+
+func (m *Manager) SetDriver(d Driver) {
+	m.mu.Lock()
+	m.driver = d
+	m.mu.Unlock()
+}
+
+func detectDriver(euid int) Driver {
+	// Auto-detecting live OS firewall drivers requires root privileges; non-root
+	// processes (CI runners, unprivileged containers, local dev) fall back honestly
+	// to dryrun instead of failing on netlink EPERM.
+	if euid != 0 {
+		return dryRunDriver{}
+	}
+	if (nftablesDriver{}).Available() {
+		return nftablesDriver{}
+	}
+	if (ufwDriver{}).Available() {
+		return ufwDriver{}
+	}
+	if (iptablesDriver{}).Available() {
+		return iptablesDriver{}
+	}
+	return dryRunDriver{}
+}
+
+func (m *Manager) activeDriverLocked() Driver {
+	if m.driver != nil {
+		return m.driver
+	}
+	return detectDriver(os.Geteuid())
+}
+
+func (m *Manager) DriverName() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.activeDriverLocked().Name()
+}
+
+func (m *Manager) LastPrevRevisionID() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastPrevRev
 }
 
 func (m *Manager) Close() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.closed = true
 	if m.timer != nil {
-		m.timer.Stop()
+		if m.timer.Stop() {
+			m.wg.Done()
+		}
 		m.timer = nil
 	}
+	m.mu.Unlock()
+	m.wg.Wait()
 }
 
 func DefaultState() model.FirewallState {
 	return model.FirewallState{
 		Enabled:         true,
 		Revision:        1,
+		Driver:          "dryrun",
 		DockerGuard:     true,
-		ProtectedPorts:  []string{"22/tcp"},
+		ProtectedPorts:  []int{22, 8090},
 		DefaultInbound:  "deny",
 		DefaultOutbound: "allow",
 		Rules: []model.FirewallRule{
@@ -81,7 +295,9 @@ func (m *Manager) getStateLocked() (model.FirewallState, error) {
 	raw, err := m.store.ReadFile(rulesRelPath)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return DefaultState(), nil
+			st := DefaultState()
+			st.Driver = m.activeDriverLocked().Name()
+			return st, nil
 		}
 		return model.FirewallState{}, err
 	}
@@ -90,7 +306,10 @@ func (m *Manager) getStateLocked() (model.FirewallState, error) {
 		return model.FirewallState{}, err
 	}
 	if len(st.ProtectedPorts) == 0 {
-		st.ProtectedPorts = []string{"22/tcp"}
+		st.ProtectedPorts = []int{22, 8090}
+	}
+	if st.Driver == "" {
+		st.Driver = m.activeDriverLocked().Name()
 	}
 	return st, nil
 }
@@ -104,8 +323,13 @@ func ValidateState(s model.FirewallState) (errs []string, warnings []string, ris
 	if s.DefaultOutbound != "allow" && s.DefaultOutbound != "deny" {
 		errs = append(errs, "default_outbound must be allow or deny")
 	}
-	allowsSSH := false
-	deniesSSH := false
+	protected := s.ProtectedPorts
+	if len(protected) == 0 {
+		protected = []int{22, 8090}
+	}
+	allowedPort := make(map[int]bool, len(protected))
+	deniedPort := make(map[int]bool, len(protected))
+
 	for i, r := range s.Rules {
 		if r.Action != "allow" && r.Action != "deny" {
 			errs = append(errs, fmt.Sprintf("rule[%d]: action must be allow or deny", i))
@@ -116,6 +340,15 @@ func ValidateState(s model.FirewallState) (errs []string, warnings []string, ris
 		if r.Protocol != "tcp" && r.Protocol != "udp" && r.Protocol != "any" {
 			errs = append(errs, fmt.Sprintf("rule[%d]: protocol must be tcp, udp, or any", i))
 		}
+		if r.Family != "" && r.Family != "inet" && r.Family != "ipv4" && r.Family != "ipv6" {
+			errs = append(errs, fmt.Sprintf("rule[%d]: family must be inet, ipv4, or ipv6", i))
+		}
+		if err := model.ValidateCIDR(r.Source); err != nil {
+			errs = append(errs, fmt.Sprintf("rule[%d]: %v", i, err))
+		}
+		if strings.TrimSpace(r.Interface) != "" && !ifaceRe.MatchString(strings.TrimSpace(r.Interface)) {
+			errs = append(errs, fmt.Sprintf("rule[%d]: invalid interface %q", i, r.Interface))
+		}
 		if strings.TrimSpace(r.Port) != "" && r.Port != "any" {
 			if !portSpecRe.MatchString(strings.TrimSpace(r.Port)) {
 				errs = append(errs, fmt.Sprintf("rule[%d]: invalid port %q", i, r.Port))
@@ -123,29 +356,70 @@ func ValidateState(s model.FirewallState) (errs []string, warnings []string, ris
 				errs = append(errs, fmt.Sprintf("rule[%d]: port %q out of range 1..65535", i, r.Port))
 			}
 		}
-		if strings.ContainsAny(r.Source+r.Comment, "\r\n;`$") {
-			errs = append(errs, fmt.Sprintf("rule[%d]: forbidden characters in source/comment", i))
+		if strings.ContainsAny(r.Comment, "\r\n;`$") {
+			errs = append(errs, fmt.Sprintf("rule[%d]: forbidden characters in comment", i))
 		}
-		if r.Enabled && r.Direction == "in" && (r.Port == "22" || r.Port == "any" || r.Port == "") && (r.Protocol == "tcp" || r.Protocol == "any") {
-			if r.Action == "allow" {
-				allowsSSH = true
-			} else if r.Action == "deny" {
-				deniesSSH = true
+		if r.Enabled && r.Direction == "in" && (r.Protocol == "tcp" || r.Protocol == "any") {
+			for _, p := range protected {
+				if portMatches(r.Port, p) {
+					if r.Action == "allow" {
+						allowedPort[p] = true
+					} else if r.Action == "deny" {
+						deniedPort[p] = true
+					}
+				}
 			}
 		}
 	}
-	if s.Enabled && s.DefaultInbound == "deny" && !allowsSSH {
-		warnings = append(warnings, "高危警告：默认拒绝入站且未放行 SSH 22/tcp，可能锁死远程连接！")
-		risk = "high"
-	}
-	if s.Enabled && deniesSSH {
-		warnings = append(warnings, "高危警告：检测到明确拒绝 SSH 22/tcp 的规则，Deadman 自动回滚已就绪。")
-		risk = "high"
-	}
-	if s.Enabled && !s.DockerGuard {
-		warnings = append(warnings, "安全提示：未启用 DOCKER-USER 防护链，Docker 发布的容器端口可能绕过宿主机防火墙。")
+
+	if s.Enabled {
+		for _, p := range protected {
+			if deniedPort[p] {
+				warnings = append(warnings, fmt.Sprintf("HIGH RISK: rule explicitly denies protected port %d/tcp", p))
+				risk = "high"
+			}
+		}
+		// SSH (22) must stay reachable under default-deny inbound.
+		if s.DefaultInbound == "deny" && containsInt(protected, 22) && !allowedPort[22] {
+			warnings = append(warnings, "HIGH RISK: default inbound is deny and SSH port 22/tcp is not allowed")
+			risk = "high"
+		}
+		if !s.DockerGuard {
+			warnings = append(warnings, "DOCKER-USER guard disabled: published container ports may bypass host firewall")
+		}
 	}
 	return errs, warnings, risk
+}
+
+func protectedViolations(s model.FirewallState) []string {
+	if !s.Enabled {
+		return nil
+	}
+	protected := s.ProtectedPorts
+	if len(protected) == 0 {
+		protected = []int{22, 8090}
+	}
+	var violations []string
+	allowsSSH := false
+	for _, r := range s.Rules {
+		if !r.Enabled || r.Direction != "in" || (r.Protocol != "tcp" && r.Protocol != "any") {
+			continue
+		}
+		for _, p := range protected {
+			if portMatches(r.Port, p) {
+				if r.Action == "deny" {
+					violations = append(violations, fmt.Sprintf("protected port %d/tcp is explicitly denied", p))
+				}
+				if p == 22 && r.Action == "allow" {
+					allowsSSH = true
+				}
+			}
+		}
+	}
+	if s.DefaultInbound == "deny" && containsInt(protected, 22) && !allowsSSH {
+		violations = append(violations, "default inbound deny removes SSH port 22/tcp allow rule")
+	}
+	return violations
 }
 
 func RenderUFW(s model.FirewallState) []string {
@@ -161,7 +435,7 @@ func RenderUFW(s model.FirewallState) []string {
 		if r.Direction == "out" {
 			dir = "out"
 		}
-		port := r.Port
+		port := strings.TrimSpace(r.Port)
 		if port == "" {
 			port = "any"
 		}
@@ -169,7 +443,7 @@ func RenderUFW(s model.FirewallState) []string {
 		if r.Protocol == "tcp" || r.Protocol == "udp" {
 			proto = " proto " + r.Protocol
 		}
-		src := r.Source
+		src := strings.TrimSpace(r.Source)
 		if src == "" {
 			src = "any"
 		}
@@ -187,6 +461,7 @@ func RenderNFTables(s model.FirewallState) string {
 	var sb strings.Builder
 	sb.WriteString("#!/usr/sbin/nft -f\n")
 	sb.WriteString("# Generated by Keel Control Plane (Config-as-Source)\n")
+	sb.WriteString("table inet keel_filter\ndelete table inet keel_filter\n")
 	sb.WriteString("table inet keel_filter {\n")
 	inPol := "accept"
 	if s.Enabled && s.DefaultInbound == "deny" {
@@ -207,6 +482,8 @@ func RenderNFTables(s model.FirewallState) string {
 	}
 	sb.WriteString("    }\n")
 	fmt.Fprintf(&sb, "    chain output {\n        type filter hook output priority 0; policy %s;\n", outPol)
+	sb.WriteString("        ct state established,related accept\n")
+	sb.WriteString("        oif lo accept\n")
 	for _, r := range s.Rules {
 		if !r.Enabled || r.Direction != "out" {
 			continue
@@ -216,11 +493,16 @@ func RenderNFTables(s model.FirewallState) string {
 	sb.WriteString("    }\n")
 	sb.WriteString("}\n")
 	if s.DockerGuard && s.Enabled {
-		sb.WriteString("\n# DOCKER-USER guard chain (prevents published container ports bypassing host firewall)\n")
+		sb.WriteString("\n# DOCKER-USER guard chain hooked on forward (priority -1 runs before Docker rules)\n")
+		sb.WriteString("table inet keel_docker_guard\ndelete table inet keel_docker_guard\n")
 		sb.WriteString("table inet keel_docker_guard {\n")
 		sb.WriteString("    chain docker_user {\n")
+		sb.WriteString("        type filter hook forward priority -1; policy accept;\n")
 		sb.WriteString("        ct state established,related accept\n")
 		sb.WriteString("        iif lo accept\n")
+		sb.WriteString("        oifname { \"docker*\", \"br-*\" } jump keel_docker_in\n")
+		sb.WriteString("    }\n")
+		sb.WriteString("    chain keel_docker_in {\n")
 		for _, r := range s.Rules {
 			if r.Enabled && r.Direction == "in" && r.Action == "allow" {
 				sb.WriteString("        " + formatNFTRule(r) + "\n")
@@ -235,21 +517,57 @@ func RenderNFTables(s model.FirewallState) string {
 
 func formatNFTRule(r model.FirewallRule) string {
 	var parts []string
-	if r.Source != "" && r.Source != "any" {
-		parts = append(parts, "ip saddr "+r.Source)
-	}
-	if r.Protocol == "tcp" || r.Protocol == "udp" {
-		parts = append(parts, r.Protocol)
-		if r.Port != "" && r.Port != "any" {
-			parts = append(parts, "dport "+strings.ReplaceAll(r.Port, ":", "-"))
+	if iface := strings.TrimSpace(r.Interface); iface != "" {
+		if r.Direction == "out" {
+			parts = append(parts, fmt.Sprintf("oifname %q", iface))
+		} else {
+			parts = append(parts, fmt.Sprintf("iifname %q", iface))
 		}
 	}
+	src := strings.TrimSpace(r.Source)
+	if src != "" && !strings.EqualFold(src, "any") {
+		if strings.Contains(src, ":") || r.Family == "ipv6" {
+			parts = append(parts, "ip6 saddr "+src)
+		} else {
+			parts = append(parts, "ip saddr "+src)
+		}
+	} else if r.Family == "ipv4" {
+		parts = append(parts, "meta nfproto ipv4")
+	} else if r.Family == "ipv6" {
+		parts = append(parts, "meta nfproto ipv6")
+	}
+
+	port := strings.TrimSpace(r.Port)
+	hasPort := port != "" && !strings.EqualFold(port, "any")
+	nftPort := strings.ReplaceAll(port, ":", "-")
+	switch r.Protocol {
+	case "tcp", "udp":
+		parts = append(parts, r.Protocol)
+		if hasPort {
+			parts = append(parts, "dport "+nftPort)
+		}
+	default: // "any"
+		if hasPort {
+			// NEVER drop port restriction when protocol is "any".
+			parts = append(parts, "meta l4proto { tcp, udp } th dport "+nftPort)
+		}
+	}
+
 	verdict := "accept"
 	if r.Action == "deny" {
 		verdict = "drop"
 	}
 	parts = append(parts, verdict)
 	return strings.Join(parts, " ")
+}
+
+func renderForDriver(drv Driver, s model.FirewallState) string {
+	switch drv.Name() {
+	case "ufw":
+		return strings.Join(RenderUFW(s), "\n") + "\n"
+	default:
+		return RenderNFTables(s)
+	}
 }
 
 func (m *Manager) Preview(next model.FirewallState) (model.PreviewResult, error) {
@@ -262,6 +580,7 @@ func (m *Manager) Preview(next model.FirewallState) (model.PreviewResult, error)
 	before := string(beforeBytes) + "\n"
 	nextCopy := next
 	nextCopy.Revision = curr.Revision + 1
+	nextCopy.Driver = m.DriverName()
 	nextCopy.UpdatedAt = time.Now().UTC()
 	afterBytes, _ := json.MarshalIndent(nextCopy, "", "  ")
 	after := string(afterBytes) + "\n"
@@ -281,25 +600,46 @@ func (m *Manager) Preview(next model.FirewallState) (model.PreviewResult, error)
 	}, nil
 }
 
-// Apply atomically updates rules, snapshots the prior revision, and arms a Deadman auto-rollback timer.
-// Passing expectedRevision > 0 enforces optimistic concurrency (ErrRuleStale).
-func (m *Manager) Apply(next model.FirewallState, expectedRevision int64, author, source string, deadmanDuration time.Duration) (model.FirewallState, model.Revision, model.DeadmanStatus, error) {
+// Apply preserves backward signature while delegating to ApplyWithOptions.
+func (m *Manager) Apply(next model.FirewallState, expectedRevision int, author, source string, deadmanDuration time.Duration) (model.FirewallState, model.Revision, model.DeadmanStatus, error) {
+	out, err := m.ApplyWithOptions(next, ApplyOptions{
+		ExpectedRevision: expectedRevision,
+		DeadmanDuration:  deadmanDuration,
+	}, author, source)
+	if err != nil {
+		return model.FirewallState{}, model.Revision{}, model.DeadmanStatus{}, err
+	}
+	return out.State, out.Revision, out.Deadman, nil
+}
+
+// ApplyWithOptions validates rules, enforces optimistic concurrency + ProtectedPorts,
+// executes the active OS driver (with rollback on error), persists state + rendered nftables,
+// and arms an OS-level Deadman auto-rollback timer.
+func (m *Manager) ApplyWithOptions(next model.FirewallState, opts ApplyOptions, author, source string) (ApplyOutput, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	curr, err := m.getStateLocked()
 	if err != nil {
-		return model.FirewallState{}, model.Revision{}, model.DeadmanStatus{}, err
+		return ApplyOutput{}, err
 	}
-	if expectedRevision > 0 && expectedRevision != curr.Revision {
-		return model.FirewallState{}, model.Revision{}, model.DeadmanStatus{}, ErrRuleStale
+	if opts.ExpectedRevision > 0 && opts.ExpectedRevision != curr.Revision {
+		return ApplyOutput{}, ErrRuleStale
 	}
 	errs, _, _ := ValidateState(next)
 	if len(errs) > 0 {
-		return model.FirewallState{}, model.Revision{}, model.DeadmanStatus{}, errors.New(strings.Join(errs, "; "))
+		return ApplyOutput{}, errors.New(strings.Join(errs, "; "))
+	}
+	if !opts.AllowProtectedOverride {
+		if viols := protectedViolations(next); len(viols) > 0 {
+			return ApplyOutput{}, fmt.Errorf("%w: %s", ErrProtectedBlock, strings.Join(viols, "; "))
+		}
 	}
 
-	// Ensure baseline previous state is snapshotted so Deadman rollback always has a target.
+	drv := m.activeDriverLocked()
+	prevRendered := renderForDriver(drv, curr)
+
+	// Always snapshot exact pre-change state so Deadman & Plan rollback restore accurately.
 	prevBytes, _ := json.MarshalIndent(curr, "", "  ")
 	prevRev, err := m.store.AtomicWrite(rulesRelPath, string(prevBytes)+"\n", store.WriteMeta{
 		Target:  "firewall",
@@ -308,10 +648,11 @@ func (m *Manager) Apply(next model.FirewallState, expectedRevision int64, author
 		Source:  source,
 	})
 	if err != nil {
-		return model.FirewallState{}, model.Revision{}, model.DeadmanStatus{}, err
+		return ApplyOutput{}, err
 	}
 
 	next.Revision = curr.Revision + 1
+	next.Driver = drv.Name()
 	next.UpdatedAt = time.Now().UTC()
 	if len(next.ProtectedPorts) == 0 {
 		next.ProtectedPorts = curr.ProtectedPorts
@@ -321,28 +662,124 @@ func (m *Manager) Apply(next model.FirewallState, expectedRevision int64, author
 			next.Rules[i].ID = fmt.Sprintf("rule-%d-%d", next.Revision, i+1)
 		}
 	}
-	nextBytes, _ := json.MarshalIndent(next, "", "  ")
-	rev, err := m.store.AtomicWrite(rulesRelPath, string(nextBytes)+"\n", store.WriteMeta{
-		Target:  "firewall",
-		Summary: fmt.Sprintf("apply firewall rev %d (%d rules, docker_guard=%v)", next.Revision, len(next.Rules), next.DockerGuard),
-		Author:  author,
-		Source:  source,
-	})
-	if err != nil {
-		return model.FirewallState{}, model.Revision{}, model.DeadmanStatus{}, err
-	}
-	_, _ = m.store.AtomicWrite(nftRelPath, RenderNFTables(next), store.WriteMeta{
-		Target:  "firewall:nft",
-		Summary: fmt.Sprintf("render nftables rev %d", next.Revision),
-		Author:  author,
-		Source:  source,
-	})
+	nextRendered := renderForDriver(drv, next)
+	nextNFT := RenderNFTables(next)
 
-	if deadmanDuration <= 0 {
-		deadmanDuration = 60 * time.Second
+	applied := false
+	dryRun := true
+	if drv.Available() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err = drv.Apply(ctx, nextRendered)
+		cancel()
+		if err != nil {
+			_ = m.store.AppendAudit(model.AuditEvent{
+				Actor:   author,
+				Source:  source,
+				Action:  "firewall.apply",
+				Target:  drv.Name(),
+				Status:  "error",
+				Summary: "driver apply failed: " + err.Error(),
+			})
+			return ApplyOutput{Driver: drv.Name(), PrevRevision: prevRev}, err
+		}
+		applied = true
+		dryRun = false
 	}
-	m.armDeadmanLocked(prevRev.ID, deadmanDuration, fmt.Sprintf("firewall rev %d -> %d", curr.Revision, next.Revision))
-	return next, rev, m.deadmanStatusLocked(), nil
+
+	nextBytes, _ := json.MarshalIndent(next, "", "  ")
+	revs, err := m.store.AtomicWriteBatch([]store.WriteOp{
+		{
+			Rel:     rulesRelPath,
+			Content: string(nextBytes) + "\n",
+			Target:  "firewall",
+			Summary: fmt.Sprintf("apply firewall rev %d (%d rules, driver=%s, docker_guard=%v)", next.Revision, len(next.Rules), drv.Name(), next.DockerGuard),
+		},
+		{
+			Rel:     nftRelPath,
+			Content: nextNFT,
+			Target:  "firewall:nft",
+			Summary: fmt.Sprintf("render nftables rev %d", next.Revision),
+		},
+	}, store.WriteMeta{Author: author, Source: source, Summary: fmt.Sprintf("apply firewall rev %d", next.Revision)})
+	if err != nil || len(revs) == 0 {
+		if applied {
+			_ = drv.Restore(context.WithoutCancel(context.Background()), prevRendered)
+		}
+		return ApplyOutput{Driver: drv.Name(), PrevRevision: prevRev}, err
+	}
+
+	m.lastPrevRev = prevRev.ID
+	m.prevNFT = prevRendered
+	dur := opts.DeadmanDuration
+	if dur <= 0 {
+		dur = 60 * time.Second
+	}
+	m.armDeadmanLocked(prevRev.ID, drv.Name(), dur, fmt.Sprintf("firewall rev %d -> %d", curr.Revision, next.Revision))
+	return ApplyOutput{
+		State:        next,
+		PrevRevision: prevRev,
+		Revision:     revs[0],
+		Deadman:      m.deadmanStatusLocked(),
+		Driver:       drv.Name(),
+		Applied:      applied,
+		DryRun:       dryRun,
+	}, nil
+}
+
+func (m *Manager) AddRule(r model.FirewallRule, expectedRevision int, author, source string) (model.FirewallState, model.Revision, error) {
+	curr, err := m.GetState()
+	if err != nil {
+		return model.FirewallState{}, model.Revision{}, err
+	}
+	if r.ID == "" {
+		r.ID = store.NewID("fw")
+	}
+	curr.Rules = append(curr.Rules, r)
+	out, err := m.ApplyWithOptions(curr, ApplyOptions{ExpectedRevision: expectedRevision}, author, source)
+	return out.State, out.Revision, err
+}
+
+func (m *Manager) UpdateRule(id string, r model.FirewallRule, expectedRevision int, author, source string) (model.FirewallState, model.Revision, error) {
+	curr, err := m.GetState()
+	if err != nil {
+		return model.FirewallState{}, model.Revision{}, err
+	}
+	found := false
+	for i := range curr.Rules {
+		if curr.Rules[i].ID == id {
+			r.ID = id
+			curr.Rules[i] = r
+			found = true
+			break
+		}
+	}
+	if !found {
+		return model.FirewallState{}, model.Revision{}, store.ErrNotFound
+	}
+	out, err := m.ApplyWithOptions(curr, ApplyOptions{ExpectedRevision: expectedRevision}, author, source)
+	return out.State, out.Revision, err
+}
+
+func (m *Manager) DeleteRule(id string, expectedRevision int, author, source string) (model.FirewallState, model.Revision, error) {
+	curr, err := m.GetState()
+	if err != nil {
+		return model.FirewallState{}, model.Revision{}, err
+	}
+	kept := make([]model.FirewallRule, 0, len(curr.Rules))
+	found := false
+	for _, r := range curr.Rules {
+		if r.ID == id {
+			found = true
+			continue
+		}
+		kept = append(kept, r)
+	}
+	if !found {
+		return model.FirewallState{}, model.Revision{}, store.ErrNotFound
+	}
+	curr.Rules = kept
+	out, err := m.ApplyWithOptions(curr, ApplyOptions{ExpectedRevision: expectedRevision}, author, source)
+	return out.State, out.Revision, err
 }
 
 func (m *Manager) Confirm(author, source string) (model.DeadmanStatus, error) {
@@ -352,11 +789,14 @@ func (m *Manager) Confirm(author, source string) (model.DeadmanStatus, error) {
 		return model.DeadmanStatus{}, nil
 	}
 	if m.timer != nil {
-		m.timer.Stop()
+		if m.timer.Stop() {
+			m.wg.Done()
+		}
 		m.timer = nil
 	}
 	summary := m.deadman.Summary
 	m.deadman = model.DeadmanStatus{}
+	m.prevNFT = ""
 	_ = m.store.RemovePrivate(deadmanRelPath)
 	_ = m.store.AppendAudit(model.AuditEvent{
 		Actor:   author,
@@ -372,19 +812,36 @@ func (m *Manager) Confirm(author, source string) (model.DeadmanStatus, error) {
 func (m *Manager) RollbackNow(author, source string) (model.FirewallState, model.Revision, error) {
 	m.mu.Lock()
 	revID := m.deadman.RevisionID
+	drv := m.activeDriverLocked()
+	prevRendered := m.prevNFT
 	if m.timer != nil {
-		m.timer.Stop()
+		if m.timer.Stop() {
+			m.wg.Done()
+		}
 		m.timer = nil
 	}
 	m.deadman = model.DeadmanStatus{}
+	m.prevNFT = ""
 	m.mu.Unlock()
 
 	if revID == "" {
-		revs, err := m.store.ListRevisions("firewall", 5)
-		if err != nil || len(revs) < 2 {
+		revs, err := m.store.ListRevisions("firewall", 10)
+		if err != nil {
+			return model.FirewallState{}, model.Revision{}, err
+		}
+		for _, r := range revs {
+			if r.Target == "firewall" { // skip firewall:nft revisions
+				if revID == "" {
+					revID = "skip-first"
+				} else {
+					revID = r.ID
+					break
+				}
+			}
+		}
+		if revID == "" || revID == "skip-first" {
 			return model.FirewallState{}, model.Revision{}, errors.New("no previous firewall revision available")
 		}
-		revID = revs[1].ID
 	}
 	newRev, err := m.store.RollbackRevision(revID, author, source)
 	if err != nil {
@@ -392,13 +849,30 @@ func (m *Manager) RollbackNow(author, source string) (model.FirewallState, model
 	}
 	_ = m.store.RemovePrivate(deadmanRelPath)
 	st, _ := m.GetState()
-	_, _ = m.store.AtomicWrite(nftRelPath, RenderNFTables(st), store.WriteMeta{
+	_ = m.ReconcileRenderedConfig(author, source)
+	if drv.Available() {
+		if prevRendered == "" {
+			prevRendered = renderForDriver(drv, st)
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 10*time.Second)
+		_ = drv.Restore(ctx, prevRendered)
+		cancel()
+	}
+	return st, newRev, nil
+}
+
+func (m *Manager) ReconcileRenderedConfig(author, source string) error {
+	st, err := m.GetState()
+	if err != nil {
+		return err
+	}
+	_, err = m.store.AtomicWrite(nftRelPath, RenderNFTables(st), store.WriteMeta{
 		Target:  "firewall:nft",
-		Summary: "regenerate nftables after rollback",
+		Summary: "reconcile nftables config",
 		Author:  author,
 		Source:  source,
 	})
-	return st, newRev, nil
+	return err
 }
 
 func (m *Manager) Deadman() model.DeadmanStatus {
@@ -419,14 +893,17 @@ func (m *Manager) deadmanStatusLocked() model.DeadmanStatus {
 	return st
 }
 
-func (m *Manager) armDeadmanLocked(rollbackRevID string, dur time.Duration, summary string) {
+func (m *Manager) armDeadmanLocked(rollbackRevID, driverName string, dur time.Duration, summary string) {
 	if m.timer != nil {
-		m.timer.Stop()
+		if m.timer.Stop() {
+			m.wg.Done()
+		}
 	}
 	now := time.Now().UTC()
 	exp := now.Add(dur)
 	m.deadman = model.DeadmanStatus{
 		Active:     true,
+		Driver:     driverName,
 		RevisionID: rollbackRevID,
 		ArmedAt:    &now,
 		ExpiresAt:  &exp,
@@ -435,29 +912,37 @@ func (m *Manager) armDeadmanLocked(rollbackRevID string, dur time.Duration, summ
 	raw, _ := json.MarshalIndent(m.deadman, "", "  ")
 	_ = m.store.WritePrivate(deadmanRelPath, string(raw)+"\n")
 
+	m.wg.Add(1)
 	m.timer = time.AfterFunc(dur, func() {
+		defer m.wg.Done()
 		m.autoRollback(rollbackRevID, summary)
 	})
 }
 
 func (m *Manager) autoRollback(rollbackRevID, summary string) {
 	m.mu.Lock()
-	if !m.deadman.Active || m.deadman.RevisionID != rollbackRevID {
+	if m.closed || !m.deadman.Active || m.deadman.RevisionID != rollbackRevID {
 		m.mu.Unlock()
 		return
 	}
+	drv := m.activeDriverLocked()
+	prevRendered := m.prevNFT
 	m.deadman = model.DeadmanStatus{}
+	m.prevNFT = ""
 	m.timer = nil
 	m.mu.Unlock()
 
 	if _, err := m.store.RollbackRevision(rollbackRevID, "deadman-timer", "system"); err == nil {
 		st, _ := m.GetState()
-		_, _ = m.store.AtomicWrite(nftRelPath, RenderNFTables(st), store.WriteMeta{
-			Target:  "firewall:nft",
-			Summary: "deadman auto-rollback nftables",
-			Author:  "deadman-timer",
-			Source:  "system",
-		})
+		_ = m.ReconcileRenderedConfig("deadman-timer", "system")
+		if drv.Available() {
+			if prevRendered == "" {
+				prevRendered = renderForDriver(drv, st)
+			}
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 10*time.Second)
+			_ = drv.Restore(ctx, prevRendered)
+			cancel()
+		}
 	}
 	_ = m.store.RemovePrivate(deadmanRelPath)
 	_ = m.store.AppendAudit(model.AuditEvent{
@@ -470,9 +955,8 @@ func (m *Manager) autoRollback(rollbackRevID, summary string) {
 	})
 }
 
-// recoverDeadmanOnStart restores persisted Deadman state across restarts and rolls back immediately if expired.
 func (m *Manager) recoverDeadmanOnStart() {
-	raw, err := m.store.ReadFile(deadmanRelPath)
+	raw, err := m.store.ReadPrivate(deadmanRelPath)
 	if err != nil {
 		return
 	}
@@ -490,10 +974,39 @@ func (m *Manager) recoverDeadmanOnStart() {
 	}
 	m.mu.Lock()
 	m.deadman = st
+	m.wg.Add(1)
 	m.timer = time.AfterFunc(rem, func() {
+		defer m.wg.Done()
 		m.autoRollback(st.RevisionID, st.Summary)
 	})
 	m.mu.Unlock()
+}
+
+func portMatches(spec string, target int) bool {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || strings.EqualFold(spec, "any") {
+		return true
+	}
+	parts := strings.Split(spec, ":")
+	if len(parts) == 1 {
+		n, err := strconv.Atoi(parts[0])
+		return err == nil && n == target
+	}
+	if len(parts) == 2 {
+		a, err1 := strconv.Atoi(parts[0])
+		b, err2 := strconv.Atoi(parts[1])
+		return err1 == nil && err2 == nil && target >= a && target <= b
+	}
+	return false
+}
+
+func containsInt(list []int, v int) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 func validPortRange(spec string) bool {

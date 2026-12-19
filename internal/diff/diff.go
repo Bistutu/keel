@@ -18,6 +18,11 @@ func SHA256Hex(content string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// HasChanges reports whether before and after differ.
+func HasChanges(before, after string) bool {
+	return before != after
+}
+
 type opKind byte
 
 const (
@@ -34,8 +39,14 @@ type diffOp struct {
 // Unified computes a unified diff between before and after for path.
 // It returns an empty string when before and after are identical.
 func Unified(path, before, after string, contextLines int) string {
+	out, _ := UnifiedLimited(path, before, after, contextLines, 0)
+	return out
+}
+
+// UnifiedLimited computes a unified diff and optionally caps total output bytes.
+func UnifiedLimited(path, before, after string, contextLines, maxOutputBytes int) (string, bool) {
 	if before == after {
-		return ""
+		return "", false
 	}
 	if contextLines < 0 {
 		contextLines = 3
@@ -53,7 +64,6 @@ func Unified(path, before, after string, contextLines int) string {
 		headerB = "+++ /dev/null"
 	}
 
-	// Trim common prefix and suffix before running Myers diff.
 	prefix := 0
 	for prefix < len(a) && prefix < len(b) && a[prefix] == b[prefix] {
 		prefix++
@@ -97,7 +107,7 @@ func Unified(path, before, after string, contextLines int) string {
 
 	hunks := buildHunks(ops, contextLines)
 	if len(hunks) == 0 {
-		return ""
+		return "", false
 	}
 
 	var sb strings.Builder
@@ -109,6 +119,10 @@ func Unified(path, before, after string, contextLines int) string {
 	for _, h := range hunks {
 		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", h.oldStart, h.oldCount, h.newStart, h.newCount)
 		for _, op := range h.ops {
+			if maxOutputBytes > 0 && sb.Len() >= maxOutputBytes {
+				sb.WriteString("\\ Diff truncated for large input\n")
+				return sb.String(), true
+			}
 			switch op.kind {
 			case opEqual:
 				sb.WriteByte(' ')
@@ -124,16 +138,25 @@ func Unified(path, before, after string, contextLines int) string {
 	if truncated {
 		sb.WriteString("\\ Diff truncated for large input\n")
 	}
-	return sb.String()
+	return sb.String(), truncated
 }
 
-// SummarizeStats counts added and removed lines in a unified diff string.
+// SummarizeStats counts added and removed lines in a unified diff string,
+// distinguishing file headers from content lines beginning with "++" or "--".
 func SummarizeStats(unified string) (added, removed int) {
 	if unified == "" {
 		return 0, 0
 	}
+	inHunk := false
 	for _, line := range strings.Split(unified, "\n") {
-		if strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "@@") {
+		if strings.HasPrefix(line, "@@ ") {
+			inHunk = true
+			continue
+		}
+		if !inHunk {
+			continue
+		}
+		if strings.HasPrefix(line, "\\ ") {
 			continue
 		}
 		if strings.HasPrefix(line, "+") {
@@ -150,6 +173,7 @@ func splitLines(s string) []string {
 		return nil
 	}
 	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
 	lines := strings.Split(s, "\n")
 	if len(lines) > 0 && lines[len(lines)-1] == "" {
 		lines = lines[:len(lines)-1]
@@ -157,8 +181,8 @@ func splitLines(s string) []string {
 	return lines
 }
 
-// myersDiff computes a shortest edit script using Myers O((N+M)D) algorithm.
-// Returns ok=false if edit distance exceeds maxD.
+// myersDiff computes a shortest edit script using Myers O((N+M)D) algorithm
+// with compact int32 triangular snapshots (storing only [-d..d] per step).
 func myersDiff(a, b []string, maxD int) ([]diffOp, bool) {
 	n := len(a)
 	m := len(b)
@@ -167,30 +191,29 @@ func myersDiff(a, b []string, maxD int) ([]diffOp, bool) {
 		limit = maxD
 	}
 	offset := limit + 1
-	size := 2*offset + 1
-	v := make([]int, size)
-	trace := make([][]int, 0, limit+1)
+	v := make([]int32, 2*offset+1)
+	trace := make([][]int32, 0, min(limit+1, 64))
 
 	found := false
 	for d := 0; d <= limit; d++ {
-		snap := make([]int, size)
-		copy(snap, v)
+		snap := make([]int32, 2*d+1)
+		copy(snap, v[offset-d:offset+d+1])
 		trace = append(trace, snap)
 
 		for k := -d; k <= d; k += 2 {
-			var x int
+			var x int32
 			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
 				x = v[offset+k+1]
 			} else {
 				x = v[offset+k-1] + 1
 			}
-			y := x - k
-			for x < n && y < m && a[x] == b[y] {
+			y := x - int32(k)
+			for int(x) < n && int(y) < m && a[x] == b[y] {
 				x++
 				y++
 			}
 			v[offset+k] = x
-			if x >= n && y >= m {
+			if int(x) >= n && int(y) >= m {
 				found = true
 				break
 			}
@@ -203,21 +226,23 @@ func myersDiff(a, b []string, maxD int) ([]diffOp, bool) {
 		return nil, false
 	}
 
-	// Backtrack from (n, m) to (0, 0).
+	getV := func(d, k int) int32 {
+		return trace[d][k+d]
+	}
+
 	x, y := n, m
 	rev := make([]diffOp, 0, n+m)
 	for d := len(trace) - 1; d >= 0; d-- {
-		vd := trace[d]
 		k := x - y
 		var prevK int
 		if d == 0 {
 			prevK = 0
-		} else if k == -d || (k != d && vd[offset+k-1] < vd[offset+k+1]) {
+		} else if k == -d || (k != d && getV(d, k-1) < getV(d, k+1)) {
 			prevK = k + 1
 		} else {
 			prevK = k - 1
 		}
-		prevX := vd[offset+prevK]
+		prevX := int(getV(d, prevK))
 		prevY := prevX - prevK
 
 		for x > prevX && y > prevY {
@@ -274,7 +299,6 @@ type hunk struct {
 }
 
 func buildHunks(ops []diffOp, context int) []hunk {
-	// Locate indices of all non-equal ops.
 	var changes []int
 	for i, op := range ops {
 		if op.kind != opEqual {
@@ -285,7 +309,6 @@ func buildHunks(ops []diffOp, context int) []hunk {
 		return nil
 	}
 
-	// Precompute 1-based line numbers before each op.
 	oldPos := make([]int, len(ops)+1)
 	newPos := make([]int, len(ops)+1)
 	o, n := 1, 1
