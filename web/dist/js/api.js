@@ -286,4 +286,28 @@ export const keelAPI = {
   alertState: (s) => api('/api/v1/alerts/state', { signal: s }),
   audit: (params = {}, s) => api(`/api/v1/audit${buildQuery(params)}`, { signal: s }),
   auditExportURL: (format = 'jsonl') => `/api/v1/audit/export${buildQuery({ format })}`,
+
+  // Databases (PR #6 — #108)
+  dbDrivers: (s) => api('/api/v1/databases/drivers', { signal: s }),
+  dbConnections: (s) => api('/api/v1/databases/connections', { signal: s }),
+  saveDBConnection: (body, isEdit) => api(isEdit ? `/api/v1/databases/connections/${encodeURIComponent(body.id)}` : '/api/v1/databases/connections', { method: isEdit ? 'PUT' : 'POST', body }),
+  deleteDBConnection: (id) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  pingDBConnection: (id) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}/ping`, { method: 'POST' }),
+  listDBs: (id, s) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}/dbs`, { signal: s }),
+  createDB: (id, body) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}/dbs`, { method: 'POST', body }),
+  dropDB: (id, db) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}/dbs/${encodeURIComponent(db)}?confirm=1`, { method: 'DELETE', body: { confirm: true } }),
+  listDBTables: (id, db, s) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}/dbs/${encodeURIComponent(db)}/tables`, { signal: s }),
+  createDBUser: (id, body) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}/users`, { method: 'POST', body }),
+  dumpDB: (id, db) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}/dbs/${encodeURIComponent(db)}/dump`, { method: 'POST' }),
+  queryDB: (id, body) => api(`/api/v1/databases/connections/${encodeURIComponent(id)}/query`, { method: 'POST', body }),
+
+  // ACME / Let's Encrypt (PR #6 — #108)
+  acmeInfo: (s) => api('/api/v1/acme/info', { signal: s }),
+  saveACMECloudflareToken: (token) => api('/api/v1/acme/cloudflare-token', { method: 'PUT', body: { token } }),
+  acmeOrders: (s) => api('/api/v1/acme/orders', { signal: s }),
+  createACMEOrder: (body) => api('/api/v1/acme/orders', { method: 'POST', body }),
+  verifyACMEOrder: (id) => api(`/api/v1/acme/orders/${encodeURIComponent(id)}/verify`, { method: 'POST' }),
+  deleteACMEOrder: (id) => api(`/api/v1/acme/orders/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  acmeRenewDue: (withinDays = 30) => api('/api/v1/acme/renew-due', { method: 'POST', body: { within_days: withinDays } }),
+  acmeLogs: (limit = 50, s) => api(`/api/v1/acme/logs${buildQuery({ limit })}`, { signal: s }),
 };

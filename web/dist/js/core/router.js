@@ -3,7 +3,7 @@
 
 export const NAV_GROUPS = [
   { key: 'groupMonitor', items: ['overview', 'processes', 'topology', 'logs'] },
-  { key: 'groupDeploy', items: ['sites', 'containers', 'apps', 'services'] },
+  { key: 'groupDeploy', items: ['sites', 'containers', 'apps', 'databases', 'services'] },
   { key: 'groupSystem', items: ['files', 'terminal', 'firewall', 'automation'] },
   { key: 'groupControl', items: ['plans', 'alerts', 'settings'] },
 ];
@@ -15,6 +15,9 @@ export const ROUTE_ALIASES = {
   docker: { view: 'containers', params: { tab: 'containers' } },
   certs: { view: 'sites', params: { tab: 'certs' } },
   ssl: { view: 'sites', params: { tab: 'certs' } },
+  acme: { view: 'sites', params: { tab: 'acme' } },
+  db: { view: 'databases', params: {} },
+  database: { view: 'databases', params: {} },
   proxy: { view: 'sites', params: { tab: 'proxy' } },
   ops: { view: 'logs', params: {} },
   console: { view: 'terminal', params: {} },

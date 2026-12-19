@@ -5,12 +5,15 @@ import {
   esc,
   asArray,
   openDrawer,
+  openModal,
   confirmDialog,
   toast,
   withBusy,
   formatTime,
   badgeForRisk,
   badgeForStatus,
+  registerCopyPayload,
+  bindCopyHandlers,
 } from '../core/dom.js';
 import { renderDiff, renderCommands, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
@@ -18,7 +21,8 @@ import { cardHead, tabsBar, emptyState, splitHeadersText } from '../core/widgets
 
 export async function mount(el, ctx) {
   const t = ctx.t;
-  let tab = ctx.route.params?.tab === 'certs' ? 'certs' : 'sites';
+  const valid = ['sites', 'certs', 'acme'];
+  let tab = valid.includes(ctx.route.params?.tab) ? ctx.route.params.tab : 'sites';
 
   const render = async () => {
     el.innerHTML = `<div class="card">
@@ -26,6 +30,7 @@ export async function mount(el, ctx) {
         [
           { id: 'sites', label: t('sitesTabSites'), icon: 'sites' },
           { id: 'certs', label: t('sitesTabCerts'), icon: 'lock' },
+          { id: 'acme', label: t('sitesTabACME'), icon: 'shield' },
         ],
         tab,
         'sites-tabs'
@@ -40,6 +45,7 @@ export async function mount(el, ctx) {
     );
     const body = el.querySelector('#sites-tab-body');
     if (tab === 'certs') await renderCerts(body, ctx, render);
+    else if (tab === 'acme') await renderACME(body, ctx, render);
     else await renderSitesList(body, ctx, render);
   };
 
@@ -341,6 +347,174 @@ async function renderCerts(body, ctx, reload) {
       withBusy(b, async () => {
         try {
           await keelAPI.deleteCert(b.dataset.certDel);
+          toast(t('delete'), 'ok');
+          reload();
+        } catch (err) { toast(err.message, 'error'); }
+      });
+    })
+  );
+}
+
+async function renderACME(body, ctx, reload) {
+  const t = ctx.t;
+  const [info, ordersResp, logsResp] = await Promise.all([
+    keelAPI.acmeInfo(ctx.scope.signal).catch(() => ({})),
+    keelAPI.acmeOrders(ctx.scope.signal).catch(() => []),
+    keelAPI.acmeLogs(50, ctx.scope.signal).catch(() => []),
+  ]);
+  const orders = asArray(ordersResp);
+  const logs = asArray(logsResp);
+
+  body.innerHTML = `
+    ${cardHead({
+      title: t('acmeTitle'),
+      subtitle: t('acmeSub'),
+      actionsHTML: `<div class="toolbar-inline">
+        <button type="button" class="btn btn-sm" id="acme-renew">${icon('refresh', 13)}<span>${esc(t('acmeRenewDue'))}</span></button>
+        <button type="button" class="btn btn-primary btn-sm" id="acme-new">${icon('plus', 13)}<span>${esc(t('acmeNewOrder'))}</span></button>
+      </div>`,
+    })}
+    <div class="card-body stack-v">
+      <div class="card">
+        <div class="card-body row-between">
+          <div>
+            <div class="row"><strong>${esc(t('acmeCFTitle'))}</strong> ${info?.has_cloudflare_token ? `<span class="badge ok">${esc(t('acmeCFConfigured'))}</span>` : ''}</div>
+            <div class="text-xs subtle mt-sm">${esc(t('acmeCFHint'))}</div>
+          </div>
+          <div class="toolbar-inline">
+            <input class="input mono toolbar-search" id="acme-cf-tok" type="password" placeholder="cf_..." autocomplete="new-password" />
+            <button type="button" class="btn btn-sm" id="acme-cf-save">${esc(t('save'))}</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="table-wrap is-cards"><table class="responsive-table">
+        <thead><tr><th>${esc(t('colDomains'))}</th><th>Challenge</th><th>${esc(t('colStatus'))}</th><th>Proof / Record</th><th>${esc(t('colActions'))}</th></tr></thead>
+        <tbody>${
+          orders.length === 0
+            ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'lock', title: t('acmeOrdersEmpty') })}</td></tr>`
+            : orders
+                .map((o) => {
+                  const chList = asArray(o.challenges);
+                  const proofs = chList
+                    .map((ch) => {
+                      const val = ch.type === 'dns-01' ? `${ch.dns_name || '_acme-challenge'} = ${ch.dns_value || ''}` : `${ch.http_path || '/.well-known/acme-challenge/' + ch.token}`;
+                      const ref = registerCopyPayload(ch.type === 'dns-01' ? ch.dns_value || '' : ch.key_auth || '');
+                      return `<div class="row gap-xs"><span class="mono text-xs truncate max-w-220" title="${esc(val)}">${esc(val)}</span><button type="button" class="btn btn-sm btn-ghost" data-copy-ref="${ref}">${esc(t('copy'))}</button></div>`;
+                    })
+                    .join('');
+                  return `<tr>
+                    <td class="col-primary mono text-xs fw-500">${asArray(o.domains).map(esc).join(', ')}${o.staging ? ' <span class="badge">staging</span>' : ''}</td>
+                    <td class="mono text-xs" data-label="Challenge">${esc(o.challenge_type)}${o.dns_provider ? `/${esc(o.dns_provider)}` : ''}</td>
+                    <td data-label="${esc(t('colStatus'))}">${badgeForStatus(o.status)}${o.last_error ? `<div class="text-xs text-danger">${esc(o.last_error)}</div>` : ''}</td>
+                    <td data-label="Record">${proofs || '-'}</td>
+                    <td class="col-actions"><div class="table-actions">
+                      ${o.status !== 'valid' ? `<button type="button" class="btn btn-sm btn-primary" data-acme-ver="${esc(o.id)}">${esc(t('acmeVerify'))}</button>` : ''}
+                      <button type="button" class="btn btn-sm btn-danger" data-acme-del="${esc(o.id)}">${esc(t('delete'))}</button>
+                    </div></td>
+                  </tr>`;
+                })
+                .join('')
+        }</tbody>
+      </table></div>
+
+      <div class="stack-v gap-sm">
+        <strong class="text-sm">${esc(t('acmeLogsTitle'))}</strong>
+        <div class="table-wrap is-cards"><table class="responsive-table">
+          <thead><tr><th>Time</th><th>Action</th><th>${esc(t('colStatus'))}</th><th>Message</th></tr></thead>
+          <tbody>${
+            logs.length === 0
+              ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'logs', title: t('acmeLogsEmpty') })}</td></tr>`
+              : logs.map((l) => `<tr><td class="num text-xs nowrap" data-label="Time">${formatTime(l.timestamp, ctx.lang())}</td><td class="mono text-xs" data-label="Action">${esc(l.action)}</td><td data-label="Status">${badgeForStatus(l.status)}</td><td class="col-primary text-xs muted">${esc(l.message)}</td></tr>`).join('')
+          }</tbody>
+        </table></div>
+      </div>
+    </div>
+  `;
+
+  bindCopyHandlers(body);
+
+  body.querySelector('#acme-cf-save')?.addEventListener('click', (e) =>
+    withBusy(e.currentTarget, async () => {
+      const tok = body.querySelector('#acme-cf-tok').value.trim();
+      if (!tok) return;
+      try {
+        await keelAPI.saveACMECloudflareToken(tok);
+        body.querySelector('#acme-cf-tok').value = '';
+        toast(t('acmeCFConfigured'), 'ok');
+        reload();
+      } catch (err) { toast(err.message, 'error'); }
+    })
+  );
+
+  body.querySelector('#acme-renew')?.addEventListener('click', (e) =>
+    withBusy(e.currentTarget, async () => {
+      try {
+        await keelAPI.acmeRenewDue(30);
+        toast(t('acmeRenewDue'), 'ok');
+        reload();
+      } catch (err) { toast(err.message, 'error'); }
+    })
+  );
+
+  body.querySelector('#acme-new')?.addEventListener('click', () => {
+    openModal({
+      title: t('acmeNewOrder'),
+      size: 'sm',
+      bodyHTML: `
+        <div class="field"><label for="ao-dom">${esc(t('colDomains'))} (,)</label><input class="input mono" id="ao-dom" placeholder="example.com" /></div>
+        <div class="field"><label for="ao-mail">Email</label><input class="input" id="ao-mail" type="email" placeholder="admin@example.com" /></div>
+        <div class="field"><label for="ao-ch">Challenge</label><select class="select" id="ao-ch">
+          <option value="http-01">HTTP-01</option>
+          <option value="dns-01-manual">DNS-01 (manual)</option>
+          <option value="dns-01-cloudflare">DNS-01 (Cloudflare)</option>
+        </select></div>
+        <label class="checkbox"><input type="checkbox" id="ao-stg" checked /> ${esc(t('acmeStaging'))}</label>
+      `,
+      footerHTML: `<button type="button" class="btn btn-primary" id="ao-go">${esc(t('create'))}</button>`,
+      onMount: (root, close) => {
+        root.querySelector('#ao-go')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            const ch = root.querySelector('#ao-ch').value;
+            const challengeType = ch.startsWith('dns-01') ? 'dns-01' : 'http-01';
+            const dnsProvider = ch === 'dns-01-cloudflare' ? 'cloudflare' : ch === 'dns-01-manual' ? 'manual' : '';
+            try {
+              await keelAPI.createACMEOrder({
+                domains: root.querySelector('#ao-dom').value.split(',').map((x) => x.trim()).filter(Boolean),
+                email: root.querySelector('#ao-mail').value.trim(),
+                challenge_type: challengeType,
+                dns_provider: dnsProvider,
+                staging: root.querySelector('#ao-stg').checked,
+              });
+              toast(t('acmeNewOrder'), 'ok');
+              close();
+              reload();
+            } catch (err) { toast(err.message, 'error'); }
+          })
+        );
+      },
+    });
+  });
+
+  body.querySelectorAll('[data-acme-ver]').forEach((b) =>
+    b.addEventListener('click', () =>
+      withBusy(b, async () => {
+        try {
+          await keelAPI.verifyACMEOrder(b.dataset.acmeVer);
+          toast(t('acmeVerify'), 'ok');
+          reload();
+        } catch (err) { toast(err.message, 'error'); }
+      })
+    )
+  );
+
+  body.querySelectorAll('[data-acme-del]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name: b.dataset.acmeDel }), message: t('confirmDeleteIrreversible'), danger: true });
+      if (!ok) return;
+      withBusy(b, async () => {
+        try {
+          await keelAPI.deleteACMEOrder(b.dataset.acmeDel);
           toast(t('delete'), 'ok');
           reload();
         } catch (err) { toast(err.message, 'error'); }

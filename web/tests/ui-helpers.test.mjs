@@ -23,6 +23,7 @@ const ALL_VIEW_MODULES = [
   'sites.js',
   'docker.js',
   'apps.js',
+  'databases.js',
   'services.js',
   'files.js',
   'terminal.js',
@@ -125,7 +126,14 @@ test('PR #5 archive helper and File Manager/App Store API methods exist', () => 
   assert.equal(isArchiveFilename('site.TGZ'), true);
   assert.equal(isArchiveFilename('assets.zip'), true);
   assert.equal(isArchiveFilename('compose.yaml'), false);
-  for (const fn of ['fileBatch', 'fileTrash', 'fileTrashRestore', 'fileTrashEmpty', 'fileArchive', 'fileExtract', 'fileFetch', 'apps', 'appPreview', 'appDeploy']) {
+  for (const fn of [
+    'fileBatch', 'fileTrash', 'fileTrashRestore', 'fileTrashEmpty',
+    'fileArchive', 'fileExtract', 'fileFetch',
+    'apps', 'appPreview', 'appDeploy',
+    'dbDrivers', 'dbConnections', 'saveDBConnection', 'deleteDBConnection', 'pingDBConnection',
+    'listDBs', 'createDB', 'dropDB', 'listDBTables', 'createDBUser', 'dumpDB', 'queryDB',
+    'acmeInfo', 'saveACMECloudflareToken', 'acmeOrders', 'createACMEOrder', 'verifyACMEOrder', 'deleteACMEOrder', 'acmeRenewDue', 'acmeLogs',
+  ]) {
     assert.equal(typeof keelAPI[fn], 'function', `missing keelAPI.${fn}`);
   }
 });
