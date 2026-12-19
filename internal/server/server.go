@@ -687,6 +687,9 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/acme/renew-due", s.withAuth(model.ScopeOperator, false, s.handleACMERenewDue))
 	m.HandleFunc("GET /api/v1/acme/logs", s.withAuth(model.ScopeReadOnly, false, s.handleACMELogs))
 
+	// SSH Hardening, Fail2ban, Toolbox, Snippets, Site Access-Stats & Docker Create (PR #7)
+	s.registerSysSecRoutes(m)
+
 	// Settings (PUT is session-only!)
 	m.HandleFunc("GET /api/v1/settings", s.withAuth(model.ScopeReadOnly, false, s.handleGetSettings))
 	m.HandleFunc("PUT /api/v1/settings", s.withAuth(model.ScopeOperator, true, s.handleSaveSettings))

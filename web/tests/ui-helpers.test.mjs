@@ -28,6 +28,7 @@ const ALL_VIEW_MODULES = [
   'files.js',
   'terminal.js',
   'firewall.js',
+  'security.js',
   'cron-backups.js',
   'plans.js',
   'audit-alerts.js',
@@ -100,7 +101,7 @@ test('widgets helpers parse env/headers and localize attention items cleanly', (
   }
 });
 
-test('all 15 modular view files import cleanly and export mount()', async () => {
+test('all 17 modular view files import cleanly and export mount()', async () => {
   for (const file of ALL_VIEW_MODULES) {
     const mod = await import(`../dist/js/views/${file}`);
     assert.equal(typeof mod.mount, 'function', `views/${file} must export mount(el, ctx)`);
@@ -133,6 +134,11 @@ test('PR #5 archive helper and File Manager/App Store API methods exist', () => 
     'dbDrivers', 'dbConnections', 'saveDBConnection', 'deleteDBConnection', 'pingDBConnection',
     'listDBs', 'createDB', 'dropDB', 'listDBTables', 'createDBUser', 'dumpDB', 'queryDB',
     'acmeInfo', 'saveACMECloudflareToken', 'acmeOrders', 'createACMEOrder', 'verifyACMEOrder', 'deleteACMEOrder', 'acmeRenewDue', 'acmeLogs',
+    'sshGet', 'sshPreview', 'sshSave', 'sshKeys', 'sshKeyAdd', 'sshKeyDelete',
+    'fail2ban', 'fail2banUnban', 'hostSessions',
+    'toolboxInfo', 'toolboxHosts', 'toolboxHostsPreview', 'toolboxHostsSave',
+    'terminalSnippets', 'saveTerminalSnippet', 'deleteTerminalSnippet',
+    'siteAccessStats', 'dockerCreateNetwork', 'dockerCreateVolume',
   ]) {
     assert.equal(typeof keelAPI[fn], 'function', `missing keelAPI.${fn}`);
   }
