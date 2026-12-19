@@ -1,4 +1,4 @@
-# Keel MCP Server Guide (v1.0.1)
+# Keel MCP Server Guide (v1.1.0)
 
 Keel exposes **18 grouped MCP tools**, **6 static Resources**, **4 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`) on both local **stdio** (`keel mcp`) and **HTTP** (`POST /mcp`).
 
@@ -77,7 +77,7 @@ sequenceDiagram
 | `keel_stack` | `read_only` | `action`: `list \| get \| preview \| env_keys`, `name`, `include_yaml`, `op`, `stack` | `.env` values always redacted |
 | `keel_docker` | `read_only` | `action`: `info \| containers \| images \| volumes \| networks \| stats \| convert_run`, `all`, `command` | Pure-Go `docker run` converter (never executes `docker run`) |
 | `keel_service` | `read_only` | `action`: `list \| get \| preview`, `name`, `op`, `service` | Status & rendered `systemd` unit preview |
-| `keel_catalog` | `read_only` | `action`: `list \| get \| render`, `id`, `category`, `query`, `values` | 16 offline Compose templates (secrets replaced w/ placeholders) |
+| `keel_catalog` | `read_only` | `action`: `list \| get \| render`, `id`, `category`, `query`, `values` | 24 bilingual offline Compose templates (secrets replaced w/ placeholders) |
 | `keel_certs` | `read_only` | `action`: `list \| get \| check`, `id`, `host`, `port` | Timeout-bounded TLS check (`netguard` SSRF guard!) |
 | `keel_firewall` | `read_only` | `action`: `get \| preview`, `state` | Shows `DOCKER-USER` guard, `protected_ports`, Deadman status |
 | `keel_files` | `read_only` | `action`: `list \| read \| search \| diff`, `path`, `query`, `start_line`, `end_line`, `proposed` | Hard-blocks `auth/`, `secrets/`, `*.env`, `*.key`, archives |

@@ -1,4 +1,4 @@
-# Keel REST, SSE & WebSocket API Reference (v1.0.1)
+# Keel REST, SSE & WebSocket API Reference (v1.1.0)
 
 Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protected `POST /mcp`).
 
@@ -21,6 +21,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | Method | Path | Auth | Notes |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/healthz` | None | `{"ok":true,"status":"ok","version":"..."}` (un-gzipped, `no-store`) |
+| `GET` | `/.well-known/acme-challenge/{token}` | None | Native ACME HTTP-01 challenge response |
 | `POST` | `/mcp` | Bearer `keel_` token | MCP JSON-RPC 2.0 (see [MCP.md](./MCP.md)) |
 
 ## Auth, Users & Tokens
@@ -45,7 +46,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 
 | Method | Path | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/meta/capabilities` | `read_only` | Active OS drivers (`proxy`, `firewall`, `docker`, `systemctl`), `allow_shell`, `pty_available` (`false` in non-CGO pipe mode) |
+| `GET` | `/meta/capabilities` | `read_only` | Active OS drivers (`proxy`, `firewall`, `docker`, `systemctl`), `allow_shell`, `pty_available` (`true` on Linux zero-CGO PTY; `false` on pipe fallback) |
 | `GET` | `/dashboard/snapshot` | `read_only` | Batched overview + topology + pending counts for instant load |
 | `GET` | `/metrics/history` | `read_only` | Tiered history (`1m`, `10m`, `1h`, `6h`, `24h`) |
 | `GET` | `/host/history` | `read_only` | Alias of `/metrics/history` |
@@ -62,6 +63,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `POST` | `/sites/preview` | `read_only` | Validate, domain-conflict check, unified diff, dry-run & equivalent commands |
 | `GET` / `PUT` / `DELETE` | `/sites/{name}` | `read_only` / `operator` | Read, update, or delete site |
 | `POST` | `/sites/{name}/probe` | `read_only` | `netguard`-guarded upstream HTTP probe (metadata/link-local blocked) |
+| `GET` | `/sites/{name}/access-stats` | `read_only` | Mixed Nginx combined + Caddy JSON analytics (`2xx/3xx/4xx/5xx`, top paths/IPs, errors) |
 | `GET` | `/sites/{name}/revisions` | `read_only` | Site revision history |
 
 ## Compose Stacks & App Store
@@ -74,7 +76,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `POST` | `/stacks/{name}/action` | `operator` | Lifecycle action (`up`, `down`, `restart`, `pull`) |
 | `POST` | `/stacks/{name}/adopt` | `operator` | Adopt manual SSH edit into revision history |
 | `GET` | `/stacks/{name}/env` | `read_sensitive` | Plaintext `.env` values; **audit-logged (`secret.read`) without values** |
-| `GET` | `/apps` | `read_only` | List 16 offline embedded Compose templates (`?category=...&q=...`) |
+| `GET` | `/apps` | `read_only` | List 24 bilingual offline embedded Compose templates (`?category=...&q=...`) |
 | `GET` | `/apps/{id}` | `read_only` | Template metadata & typed `form_fields` |
 | `POST` | `/apps/{id}/preview` | `read_only` | Render `compose.yaml` + `.env` preview |
 | `POST` | `/apps/{id}/deploy` | `propose_only` | Submit deployment as a reviewable Change Plan (or apply if operator) |
@@ -91,9 +93,9 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `GET` | `/docker/images` | `read_only` | List local images |
 | `POST` | `/docker/images/pull` | `operator` | Pull image reference |
 | `DELETE` | `/docker/images/{id}` | `operator` | Remove image |
-| `GET` | `/docker/volumes` | `read_only` | List volumes |
+| `GET` / `POST` | `/docker/volumes` | `read_only` / `operator` | List or create volumes |
 | `DELETE` | `/docker/volumes/{name}` | `operator` | Remove volume |
-| `GET` | `/docker/networks` | `read_only` | List networks |
+| `GET` / `POST` | `/docker/networks` | `read_only` / `operator` | List or create networks |
 | `GET` | `/docker/df` | `read_only` | `docker system df` summary |
 | `POST` | `/docker/prune` | `operator` `[session]` | Prune unused resources |
 | `POST` | `/docker/convert` | `read_only` | Pure-Go `docker run` → `compose.yaml` + `.env` draft |
@@ -193,6 +195,49 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 | `POST` | `/files/upload` | `operator` | Bounded atomic upload (`32 MiB` cap) |
 | `GET` | `/files/download` | `read_only` | Stream file download |
 | `GET` | `/files/search` | `read_only` | Bounded filename/content search (max 100 hits / 4000 files / depth 8) |
+| `POST` | `/files/batch` | `operator` `[session]` | Multi-select copy/move/delete/compress |
+| `GET` / `DELETE` | `/files/trash` | `read_only` / `operator` `[session]` | List or empty `.keel-trash` |
+| `POST` | `/files/trash/restore` | `operator` | Restore item from `.keel-trash` |
+| `POST` | `/files/archive` | `operator` | Create `.tar.gz` or `.zip` archive |
+| `POST` | `/files/extract` | `operator` | Tar-slip/zip-slip safe extract |
+| `POST` | `/files/fetch` | `operator` | `netguard` SSRF-guarded remote URL download |
+
+## Databases (`internal/dbmgr`) & ACME (`internal/acme`)
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/databases/drivers` | `read_only` | Installed DB CLI availability (MySQL/MariaDB/PostgreSQL/Redis/SQLite) |
+| `GET` / `POST` | `/databases/connections` | `read_only` / `operator` `[session]` | List or create connection (passwords vaulted in `secrets/`) |
+| `PUT` / `DELETE` | `/databases/connections/{id}` | `operator` `[session]` | Update or delete connection |
+| `POST` | `/databases/connections/{id}/ping` | `read_only` | Test connectivity |
+| `GET` / `POST` | `/databases/connections/{id}/dbs` | `read_only` / `operator` `[session]` | List or create database |
+| `DELETE` | `/databases/connections/{id}/dbs/{db}` | `operator` `[session]` | Drop database |
+| `GET` | `/databases/connections/{id}/dbs/{db}/tables` | `read_only` | List tables / keyspace summary |
+| `POST` | `/databases/connections/{id}/users` | `operator` `[session]` | Create DB-scoped user |
+| `POST` | `/databases/connections/{id}/dbs/{db}/dump` | `operator` `[session]` | Create `0600` gzip + SHA-256 dump |
+| `POST` | `/databases/connections/{id}/query` | `operator` | Read-only SQL/Redis workbench by default |
+| `GET` | `/acme/info` | `read_only` | ACME account & provider status |
+| `PUT` | `/acme/cloudflare-token` | `operator` `[session]` | Store Cloudflare DNS-01 token in `secrets/` |
+| `GET` / `POST` | `/acme/orders` | `read_only` / `operator` | List or create Let's Encrypt v2 orders |
+| `GET` / `DELETE` | `/acme/orders/{id}` | `read_only` / `operator` | Inspect or delete order |
+| `POST` | `/acme/orders/{id}/verify` | `operator` | Trigger HTTP-01 / DNS-01 challenge verification |
+| `POST` | `/acme/renew-due` | `operator` | Renew expiring orders |
+| `GET` | `/acme/logs` | `read_only` | ACME renewal/issuance logs |
+
+## SSH Hardening, Fail2ban & Toolbox (`internal/syssec`)
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` / `PUT` | `/security/ssh` | `read_only` / `operator` `[session]` | Read or save `sshd_config` (backup + `sshd -t`) |
+| `POST` | `/security/ssh/preview` | `read_only` | Preview `sshd_config` diff & validation |
+| `GET` / `POST` | `/security/ssh/keys` | `read_only` / `operator` `[session]` | List or add `authorized_keys` (rejects malformed/dups) |
+| `DELETE` | `/security/ssh/keys/{id}` | `operator` `[session]` | Remove SSH public key |
+| `GET` | `/security/fail2ban` | `read_only` | Fail2ban jails & banned IP status |
+| `POST` | `/security/fail2ban/unban` | `operator` `[session]` | Unban IP (strict IP validation) |
+| `GET` | `/security/sessions` | `read_only` | Active OS SSH/TTY login sessions |
+| `GET` | `/toolbox/info` | `read_only` | Hostname, DNS, Timezone, Swap & Kernel details |
+| `GET` / `PUT` | `/toolbox/hosts` | `read_only` / `operator` `[session]` | Read or save `/etc/hosts` |
+| `POST` | `/toolbox/hosts/preview` | `read_only` | Preview `/etc/hosts` diff & validation |
 
 ## Logs, Diagnostic Console & Terminal WS
 
@@ -203,8 +248,10 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 | `GET` | `/logs/stream` | `read_only` | Delta SSE (`text/event-stream`, pre-header source check, 15s `: keepalive`) |
 | `GET` | `/logs/download` | `operator` | Download filtered log snapshot |
 | `POST` | `/console/exec` | `operator` `[session]` | Allow-listed diagnostics unless `--allow-shell` is enabled; audited & redacted |
-| `GET` | `/terminal/ws` | `operator` `[session]` | RFC 6455 WebSocket shell (`--allow-shell` + Origin check; non-CGO **`mode: "pipe"`**, **`pty_available: false`**) |
+| `GET` | `/terminal/ws` | `operator` `[session]` | RFC 6455 WebSocket shell (`--allow-shell` + Origin check; zero-CGO Linux PTY w/ `pipe` fallback) |
 | `GET` | `/terminal/sessions` | `operator` `[session]` | List active interactive sessions |
+| `GET` / `POST` | `/terminal/snippets` | `read_only` / `operator` | List or save Quick Command Snippets |
+| `DELETE` | `/terminal/snippets/{id}` | `operator` | Delete saved snippet |
 
 ## Settings
 

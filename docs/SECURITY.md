@@ -1,4 +1,4 @@
-# Keel Security Model (v1.0.1)
+# Keel Security Model (v1.1.0)
 
 Keel treats **every caller** — browser, API token, AI agent, and local file input — as untrusted until verified.
 
@@ -40,7 +40,9 @@ Keel treats **every caller** — browser, API token, AI agent, and local file in
 - **Outbound SSRF Guard (`internal/netguard`)**: Alert webhooks and remote TLS checks use an IP-pinned `net.Dialer.Control` dialer with `Proxy: nil`, blocking metadata (`169.254.169.254`), link-local, unspecified, multicast, and internal/loopback targets (loopback allowed only for explicit local upstream `ProbeSite`).
 - **Console & Terminal**:
   - `POST /api/v1/console/exec` defaults to a strict read-only binary allow-list with per-command argument validation (blocks `date -s`, `ps eww`/`-E`/`auxe`, `ls /etc`/`..`, `hostname <arg>`, and all shell metacharacters) and bounded 256 KiB output.
-  - Full shell execution and WebSocket `GET /api/v1/terminal/ws` require **both** `--allow-shell` CLI flag and an interactive admin session. **Honest transport note**: pure-stdlib non-CGO builds use pipe mode (`mode: "pipe"`, `pty_available: false`); full interactive PTY programs (`vim`, `top`, window resize ioctls) are not yet available without platform PTY bindings.
+  - Full shell execution and WebSocket `GET /api/v1/terminal/ws` require **both** `--allow-shell` CLI flag and an interactive admin session. On Linux, Keel uses a pure-Go zero-CGO PTY (`pty_linux.go`); on non-Linux hosts it gracefully falls back to pipe mode (`pty_available: false` reported honestly in `/api/v1/meta/capabilities`).
+- **Databases, ACME & File Archives**: Database passwords and Cloudflare DNS-01 tokens live exclusively in `secrets/` (`0600`); SQL/Redis workbench defaults to read-only; DB dumps save `0600` gzip + SHA-256; File Manager extraction enforces tar-slip/zip-slip guards, soft-delete uses `.keel-trash`, and remote URL fetch uses `internal/netguard`.
+- **SSH & Fail2ban**: `sshd_config` writes require diff preview, create backups, and validate via `sshd -t` before saving; Fail2ban unban strictly validates IP/CIDR syntax and requires `sessionOnly`.
 - **Cron Execution**: Blocks shell interpreters (`sh`, `bash`, `zsh`, etc.), inline evaluators (`python* -c`, `perl -e`, `node -e`, `php -r`, `lua -e`), and shell metacharacters unless both daemon `--allow-shell` and `settings.AllowShell` are enabled.
 - **CSV Audit Export**: Neutralizes spreadsheet formula prefixes (`=`, `+`, `-`, `@`, tab, CR).
 
