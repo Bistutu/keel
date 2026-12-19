@@ -1,0 +1,6 @@
+.local-evidence/
+data/
+dist/
+/keel
+*.log
+.DS_Store
