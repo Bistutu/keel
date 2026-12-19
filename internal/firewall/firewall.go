@@ -409,8 +409,8 @@ func (m *Manager) Deadman() model.DeadmanStatus {
 
 func (m *Manager) deadmanStatusLocked() model.DeadmanStatus {
 	st := m.deadman
-	if st.Active {
-		rem := int(time.Until(st.ExpiresAt).Seconds())
+	if st.Active && st.ExpiresAt != nil {
+		rem := int(time.Until(*st.ExpiresAt).Seconds())
 		if rem < 0 {
 			rem = 0
 		}
@@ -424,11 +424,12 @@ func (m *Manager) armDeadmanLocked(rollbackRevID string, dur time.Duration, summ
 		m.timer.Stop()
 	}
 	now := time.Now().UTC()
+	exp := now.Add(dur)
 	m.deadman = model.DeadmanStatus{
 		Active:     true,
 		RevisionID: rollbackRevID,
-		ArmedAt:    now,
-		ExpiresAt:  now.Add(dur),
+		ArmedAt:    &now,
+		ExpiresAt:  &exp,
 		Summary:    summary,
 	}
 	raw, _ := json.MarshalIndent(m.deadman, "", "  ")
@@ -476,10 +477,10 @@ func (m *Manager) recoverDeadmanOnStart() {
 		return
 	}
 	var st model.DeadmanStatus
-	if json.Unmarshal([]byte(raw), &st) != nil || !st.Active || st.RevisionID == "" {
+	if json.Unmarshal([]byte(raw), &st) != nil || !st.Active || st.RevisionID == "" || st.ExpiresAt == nil {
 		return
 	}
-	rem := time.Until(st.ExpiresAt)
+	rem := time.Until(*st.ExpiresAt)
 	if rem <= 0 {
 		m.mu.Lock()
 		m.deadman = st

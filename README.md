@@ -25,9 +25,21 @@
 # 构建单二进制（无需联网、无需 node_modules）
 make build
 
+# （可选）填充演示站点、Compose Stack、SSH 漂移与待审 AI 提案
+./dist/keel seed --data ./data
+
 # 启动控制面（默认仅绑定本机回环地址）
 ./dist/keel serve --data ./data --addr 127.0.0.1:8090
 ```
+
+## v1.0 新增产品与性能特性
+
+- **后台采样环形缓冲 + Drift TTL 缓存**：60 点 CPU/内存趋势 SVG Sparkline，`/api/v1/overview` 热缓存响应达亚毫秒级。
+- **Gzip 传输压缩 + ETag `304` 缓存协商**：嵌入式静态资源极速加载。
+- **服务路由拓扑图**：自动映射 `域名 → Caddy/Nginx → 上游/Stack/systemd → 监听端口`，标出未监听异常端口，并支持一键 HTTP 上游探测（`/api/v1/sites/{name}/probe`）。
+- **双模式 Diff 对比器**：统一 / 并排（Side-by-Side）切换、真实行号、`+N / -M` 统计与一键复制。
+- **真实 Cron 调度器与可逆备份恢复**：5 字段表达式匹配、自动保留策略裁剪、恢复前预检文件清单与前置安全快照备份（防 tar slip）。
+- **会话管理与密码轮换**：列出活跃会话、一键踢出其他设备、Webhook 变更地址防密钥复用（`secret_target_changed`）。
 
 打开 `http://127.0.0.1:8090` 完成首次管理员初始化（无弱默认密码）。
 

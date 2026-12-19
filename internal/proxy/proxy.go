@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os/exec"
 	"regexp"
@@ -340,6 +341,43 @@ func (m *Manager) SaveSite(s model.Site, author, source string) (model.Site, mod
 		Source:  source,
 	})
 	return s, rev, preview, nil
+}
+
+// ProbeSite checks live HTTP responsiveness and latency for a site's configured upstream.
+func (m *Manager) ProbeSite(ctx context.Context, name string) (model.SiteProbeResult, error) {
+	s, err := m.GetSite(name)
+	if err != nil {
+		return model.SiteProbeResult{}, err
+	}
+	res := model.SiteProbeResult{Site: s.Name, Upstream: s.Upstream}
+	if strings.TrimSpace(s.Upstream) == "" {
+		res.Error = "static site has no upstream URL to probe"
+		return res, nil
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	client := &http.Client{
+		Timeout: 4 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, s.Upstream, nil)
+	if err != nil {
+		res.Error = err.Error()
+		return res, nil
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	res.LatencyMs = time.Since(start).Milliseconds()
+	if err != nil {
+		res.Error = err.Error()
+		return res, nil
+	}
+	_ = resp.Body.Close()
+	res.Status = resp.StatusCode
+	res.OK = resp.StatusCode < 500
+	return res, nil
 }
 
 func (m *Manager) DeleteSite(name, author, source string) (model.Revision, error) {

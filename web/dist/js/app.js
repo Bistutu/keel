@@ -1,6 +1,6 @@
 import { api, setCSRF } from './api.js';
 import { createT } from './i18n.js';
-import { esc, keelLogo, openModal, toast, filterCommandItems } from './ui.js';
+import { esc, keelLogo, openModal, toast, filterCommandItems, setUILabels } from './ui.js';
 import { renderView, cleanupViewResources } from './views.js';
 
 const state = {
@@ -25,9 +25,15 @@ function toggleTheme() {
   renderCurrentShell();
 }
 
+function syncLangLabels() {
+  const t = createT(state.lang);
+  setUILabels({ unified: t('diffUnified'), split: t('diffSplit'), copy: t('diffCopy'), empty: t('diffEmpty') });
+}
+
 function toggleLang() {
   state.lang = state.lang === 'zh' ? 'en' : 'zh';
   localStorage.setItem('keel_lang', state.lang);
+  syncLangLabels();
   renderCurrentShell();
 }
 
@@ -59,16 +65,16 @@ function renderAuthScreen() {
         ${keelLogo(34)}
         <div>
           <h1>Keel</h1>
-          <div style="font-size:12px;color:var(--text-subtle)">${esc(t('brandTag'))}</div>
+          <div class="text-xs subtle">${esc(t('brandTag'))}</div>
         </div>
       </div>
-      <h2 style="margin:0 0 6px;font-size:17px">${esc(isSetup ? t('setupTitle') : t('loginTitle'))}</h2>
+      <h2 class="auth-heading">${esc(isSetup ? t('setupTitle') : t('loginTitle'))}</h2>
       <p class="auth-sub">${esc(isSetup ? t('setupSub') : t('loginSub'))}</p>
       <form id="auth-form">
         <div class="field"><label>${esc(t('username'))}</label><input class="input" id="au-user" autocomplete="username" value="${isSetup ? 'admin' : ''}" required /></div>
         <div class="field"><label>${esc(t('password'))}</label><input class="input" id="au-pass" type="password" autocomplete="${isSetup ? 'new-password' : 'current-password'}" placeholder="${isSetup ? '至少 8 位强密码' : ''}" required /></div>
         ${!isSetup ? `<div class="field"><label>${esc(t('totp'))}</label><input class="input mono" id="au-totp" inputmode="numeric" placeholder="000000" /></div>` : ''}
-        <button class="btn btn-primary" style="width:100%;margin-top:6px;padding:9px" type="submit">${esc(isSetup ? t('setupBtn') : t('loginBtn'))}</button>
+        <button class="btn btn-primary auth-submit" type="submit">${esc(isSetup ? t('setupBtn') : t('loginBtn'))}</button>
       </form>
       <div class="auth-foot">
         <span>Apache-2.0 · Zero Lock-in</span>
@@ -109,7 +115,8 @@ function renderShell() {
   const app = document.getElementById('app');
   app.className = 'shell';
   app.innerHTML = `
-    <aside class="sidebar">
+    <div class="sidebar-scrim" id="sidebar-scrim"></div>
+    <aside class="sidebar" id="sidebar">
       <div class="brand">
         ${keelLogo(26)}
         <div>
@@ -142,6 +149,7 @@ function renderShell() {
     </aside>
     <div class="main-col">
       <header class="topbar">
+        <button class="btn btn-ghost btn-sm menu-toggle" id="btn-menu" aria-label="Menu">☰</button>
         <span class="topbar-title">${esc(t('nav_' + state.route))}</span>
         <div class="topbar-spacer"></div>
         <button class="cmdk-trigger" id="btn-cmdk"><span>${esc(t('searchCmd'))}</span><span class="kbd">⌘K</span></button>
@@ -149,11 +157,20 @@ function renderShell() {
         <button class="btn btn-ghost btn-sm" id="btn-theme">${state.theme === 'dark' ? '☀' : '☾'}</button>
       </header>
       <div id="deadman-slot">${renderDeadmanBanner(dm, t)}</div>
-      <main class="content" id="view-root"><div class="empty">加载中...</div></main>
+      <main class="content" id="view-root"><div class="stack-v"><div class="skel skel-lg"></div><div class="grid-4"><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div></div></div></main>
     </div>
   `;
 
-  app.querySelectorAll('[data-nav]').forEach((b) => b.addEventListener('click', () => navigate(b.dataset.nav)));
+  const closeDrawer = () => {
+    app.querySelector('#sidebar')?.classList.remove('open');
+    app.querySelector('#sidebar-scrim')?.classList.remove('open');
+  };
+  app.querySelector('#btn-menu')?.addEventListener('click', () => {
+    app.querySelector('#sidebar')?.classList.toggle('open');
+    app.querySelector('#sidebar-scrim')?.classList.toggle('open');
+  });
+  app.querySelector('#sidebar-scrim')?.addEventListener('click', closeDrawer);
+  app.querySelectorAll('[data-nav]').forEach((b) => b.addEventListener('click', () => { closeDrawer(); navigate(b.dataset.nav); }));
   app.querySelector('#btn-cmdk').addEventListener('click', openCommandPalette);
   app.querySelector('#btn-lang').addEventListener('click', toggleLang);
   app.querySelector('#btn-theme').addEventListener('click', toggleTheme);
@@ -172,7 +189,7 @@ function renderDeadmanBanner(dm, t) {
   if (!dm || !dm.active) return '';
   return `<div class="deadman-bar">
     <span>⚠ 防火墙防失联倒计时：剩余 <strong class="num" id="dm-rem">${esc(dm.remaining_seconds)}</strong> 秒未确认将自动回滚（${esc(dm.summary || '')}）</span>
-    <span style="flex:1"></span>
+    <span class="spacer"></span>
     <button class="btn btn-sm btn-primary" id="dm-confirm">${esc(t('confirmKeep'))}</button>
     <button class="btn btn-sm btn-danger" id="dm-rollback">${esc(t('rollbackNow'))}</button>
   </div>`;
@@ -260,13 +277,23 @@ function renderCurrentShell() {
   }
 }
 
-function openCommandPalette() {
+async function openCommandPalette() {
   const t = createT(state.lang);
   const items = [
     ...NAV.flatMap((g) => g.items.map((id) => ({ label: t('nav_' + id), keywords: id, run: () => navigate(id) }))),
     { label: state.theme === 'dark' ? '切换浅色主题 / Light theme' : '切换深色主题 / Dark theme', keywords: 'theme dark light', run: toggleTheme },
     { label: '切换语言 / Toggle Language (中文/EN)', keywords: 'lang i18n english chinese', run: toggleLang },
   ];
+  try {
+    const [sites, stacks, plans] = await Promise.all([
+      api('/api/v1/sites').catch(() => []),
+      api('/api/v1/stacks').catch(() => []),
+      api('/api/v1/plans?status=pending').catch(() => []),
+    ]);
+    for (const s of sites || []) items.push({ label: `站点: ${s.name} (${(s.domains || []).join(', ')})`, keywords: `site ${s.name} ${(s.domains || []).join(' ')}`, run: () => navigate('sites') });
+    for (const st of stacks || []) items.push({ label: `Stack: ${st.name}`, keywords: `stack compose ${st.name}`, run: () => navigate('stacks') });
+    for (const p of plans || []) items.push({ label: `待审提案: ${p.title}`, keywords: `plan ai mcp ${p.title} ${p.resource_name}`, run: () => navigate('plans') });
+  } catch { /* ignore */ }
   openModal({
     title: t('searchCmd'),
     small: true,
@@ -302,6 +329,7 @@ window.addEventListener('hashchange', () => {
 
 (async function boot() {
   applyTheme();
+  syncLangLabels();
   try {
     state.auth = await api('/api/v1/auth/status');
     setCSRF(state.auth.csrf_token);

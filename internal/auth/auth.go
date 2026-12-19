@@ -61,6 +61,7 @@ type adminRecord struct {
 }
 
 type sessionRecord struct {
+	ID        string    `json:"id,omitempty"`
 	TokenHash string    `json:"token_hash"`
 	Username  string    `json:"username"`
 	CSRFToken string    `json:"csrf_token"`
@@ -213,6 +214,112 @@ func (m *Manager) Logout(rawToken string) error {
 		}
 	}
 	return m.saveSessionsLocked(kept)
+}
+
+func (m *Manager) ChangePassword(currentPass, newPass string) error {
+	if len(newPass) < 8 || len(newPass) > 128 {
+		return errors.New("new password must be 8-128 characters")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rec, err := m.loadAdminLocked()
+	if err != nil {
+		return ErrNotInitialized
+	}
+	salt, _ := hex.DecodeString(rec.SaltHex)
+	wantHash, _ := hex.DecodeString(rec.HashHex)
+	iters := rec.Iterations
+	if iters < 10_000 {
+		iters = pbkdf2Iterations
+	}
+	gotHash := pbkdf2SHA256([]byte(currentPass), salt, iters, len(wantHash))
+	if subtle.ConstantTimeCompare(gotHash, wantHash) != 1 {
+		return ErrInvalidCredentials
+	}
+	var newSalt [16]byte
+	if _, err := rand.Read(newSalt[:]); err != nil {
+		return err
+	}
+	newHash := pbkdf2SHA256([]byte(newPass), newSalt[:], pbkdf2Iterations, 32)
+	rec.SaltHex = hex.EncodeToString(newSalt[:])
+	rec.HashHex = hex.EncodeToString(newHash)
+	rec.Iterations = pbkdf2Iterations
+	return m.saveAdminLocked(rec)
+}
+
+func (m *Manager) ListSessions(currentRawToken string) []model.SessionSummary {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	curHash := ""
+	if currentRawToken != "" {
+		curHash = sha256Hex(currentRawToken)
+	}
+	now := time.Now().UTC()
+	sessions := m.loadSessionsLocked()
+	out := make([]model.SessionSummary, 0, len(sessions))
+	for _, s := range sessions {
+		if !now.Before(s.ExpiresAt) {
+			continue
+		}
+		sid := s.ID
+		if sid == "" && len(s.TokenHash) >= 12 {
+			sid = "ses_" + s.TokenHash[:12]
+		}
+		out = append(out, model.SessionSummary{
+			ID:        sid,
+			Username:  s.Username,
+			CreatedAt: s.CreatedAt,
+			ExpiresAt: s.ExpiresAt,
+			Current:   curHash != "" && s.TokenHash == curHash,
+		})
+	}
+	return out
+}
+
+func (m *Manager) RevokeSession(sessionID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sessions := m.loadSessionsLocked()
+	kept := make([]sessionRecord, 0, len(sessions))
+	found := false
+	for _, s := range sessions {
+		sid := s.ID
+		if sid == "" && len(s.TokenHash) >= 12 {
+			sid = "ses_" + s.TokenHash[:12]
+		}
+		if sid == sessionID {
+			found = true
+			continue
+		}
+		kept = append(kept, s)
+	}
+	if !found {
+		return store.ErrNotFound
+	}
+	return m.saveSessionsLocked(kept)
+}
+
+func (m *Manager) RevokeOtherSessions(currentRawToken string) (int, error) {
+	if currentRawToken == "" {
+		return 0, ErrUnauthorized
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	curHash := sha256Hex(currentRawToken)
+	sessions := m.loadSessionsLocked()
+	kept := make([]sessionRecord, 0, 1)
+	removed := 0
+	for _, s := range sessions {
+		if s.TokenHash == curHash {
+			kept = append(kept, s)
+		} else {
+			removed++
+		}
+	}
+	if err := m.saveSessionsLocked(kept); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 func (m *Manager) BeginTOTPSetup(issuer string) (secret, otpauthURL string, err error) {
@@ -468,6 +575,7 @@ func (m *Manager) createSessionLocked(username string) (string, Identity, error)
 		}
 	}
 	alive = append(alive, sessionRecord{
+		ID:        store.NewID("ses"),
 		TokenHash: sha256Hex(raw),
 		Username:  username,
 		CSRFToken: csrf,

@@ -59,9 +59,12 @@ type manifestEntry struct {
 // Store is the Config-as-Source filesystem store with content-addressed revisions,
 // drift detection, optional local git sync, and append-only JSONL audit logging.
 type Store struct {
-	mu         sync.Mutex
-	root       string
-	gitEnabled bool
+	mu          sync.Mutex
+	root        string
+	gitEnabled  bool
+	driftCached bool
+	driftAt     time.Time
+	driftItems  []model.DriftItem
 }
 
 // New initializes the Keel directory tree rooted at dataDir.
@@ -267,6 +270,7 @@ func (s *Store) atomicWriteLocked(rel, content string, meta WriteMeta, commitGit
 		if err := s.updateManifestLocked(norm, rev.Target, newSHA, rev.ID, false); err != nil {
 			return model.Revision{}, err
 		}
+		s.invalidateDriftLocked()
 		if commitGit && s.gitEnabled {
 			s.gitCommitLocked(rev.Summary, norm)
 		}
@@ -334,6 +338,7 @@ func (s *Store) DeleteFile(rel string, meta WriteMeta) (model.Revision, error) {
 	}
 	if !isSecretRel(norm) {
 		_ = s.updateManifestLocked(norm, rev.Target, "", rev.ID, true)
+		s.invalidateDriftLocked()
 		if s.gitEnabled {
 			s.gitCommitLocked(rev.Summary, norm)
 		}
@@ -545,10 +550,30 @@ func (s *Store) RollbackRevision(id, author, source string) (model.Revision, err
 }
 
 // DetectDrift compares every tracked non-secret config file on disk against its last recorded SHA-256.
+// Results are cached briefly (5s) and invalidated on every store mutation; call DetectDriftFresh to bypass.
 func (s *Store) DetectDrift() ([]model.DriftItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.driftCached && time.Since(s.driftAt) < 5*time.Second {
+		out := make([]model.DriftItem, len(s.driftItems))
+		copy(out, s.driftItems)
+		return out, nil
+	}
+	return s.detectDriftLocked()
+}
 
+func (s *Store) DetectDriftFresh() ([]model.DriftItem, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.detectDriftLocked()
+}
+
+func (s *Store) invalidateDriftLocked() {
+	s.driftCached = false
+	s.driftItems = nil
+}
+
+func (s *Store) detectDriftLocked() ([]model.DriftItem, error) {
 	manifest, err := s.loadManifestLocked()
 	if err != nil {
 		return nil, err
@@ -587,7 +612,12 @@ func (s *Store) DetectDrift() ([]model.DriftItem, error) {
 		})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Path < items[j].Path })
-	return items, nil
+	s.driftCached = true
+	s.driftAt = now
+	s.driftItems = items
+	out := make([]model.DriftItem, len(items))
+	copy(out, items)
+	return out, nil
 }
 
 // AdoptDrift accepts an out-of-band SSH edit on disk as the new canonical revision.
@@ -634,6 +664,7 @@ func (s *Store) AdoptDrift(rel, author, source string) (model.Revision, error) {
 	if err := s.updateManifestLocked(norm, target, newSHA, rev.ID, false); err != nil {
 		return model.Revision{}, err
 	}
+	s.invalidateDriftLocked()
 	if s.gitEnabled {
 		s.gitCommitLocked(rev.Summary, norm)
 	}
@@ -669,6 +700,7 @@ func (s *Store) SyncExpectedHash(rel string) error {
 	if err := s.writeBlobLocked(sum, string(raw)); err != nil {
 		return err
 	}
+	s.invalidateDriftLocked()
 	return s.updateManifestLocked(norm, defaultStr(entry.Target, norm), sum, entry.LastRevisionID, false)
 }
 

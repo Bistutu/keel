@@ -110,12 +110,12 @@ type FirewallState struct {
 }
 
 type DeadmanStatus struct {
-	Active           bool      `json:"active"`
-	RevisionID       string    `json:"revision_id,omitempty"`
-	ArmedAt          time.Time `json:"armed_at,omitempty"`
-	ExpiresAt        time.Time `json:"expires_at,omitempty"`
-	RemainingSeconds int       `json:"remaining_seconds"`
-	Summary          string    `json:"summary,omitempty"`
+	Active           bool       `json:"active"`
+	RevisionID       string     `json:"revision_id,omitempty"`
+	ArmedAt          *time.Time `json:"armed_at,omitempty"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	RemainingSeconds int        `json:"remaining_seconds"`
+	Summary          string     `json:"summary,omitempty"`
 }
 
 type ScheduleTask struct {
@@ -284,6 +284,64 @@ type Settings struct {
 	Language       string `json:"language"`
 	SiteBaseDir    string `json:"site_base_dir"`
 	InstanceName   string `json:"instance_name"`
+	WebhookURL     string `json:"webhook_url,omitempty"`
+	WebhookSecret  string `json:"webhook_secret,omitempty"`
+}
+
+type SessionSummary struct {
+	ID        string    `json:"id"`
+	Username  string    `json:"username"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+	Current   bool      `json:"current"`
+}
+
+type HistoryPoint struct {
+	Timestamp   time.Time `json:"timestamp"`
+	CPUPercent  float64   `json:"cpu_percent"`
+	MemPercent  float64   `json:"mem_percent"`
+	DiskPercent float64   `json:"disk_percent"`
+	Load1       float64   `json:"load1"`
+}
+
+type SiteProbeResult struct {
+	Site      string `json:"site"`
+	Upstream  string `json:"upstream"`
+	OK        bool   `json:"ok"`
+	Status    int    `json:"status,omitempty"`
+	LatencyMs int64  `json:"latency_ms"`
+	Error     string `json:"error,omitempty"`
+}
+
+type RestorePreview struct {
+	ArchiveID   string   `json:"archive_id"`
+	Filename    string   `json:"filename"`
+	FileCount   int      `json:"file_count"`
+	Files       []string `json:"files"`
+	Encrypted   bool     `json:"encrypted"`
+	SafetyNote  string   `json:"safety_note"`
+}
+
+type TopologyNode struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"` // "domain" | "proxy" | "upstream" | "stack" | "service" | "port"
+	Label  string `json:"label"`
+	Sub    string `json:"sub,omitempty"`
+	Status string `json:"status"` // "ok" | "warn" | "danger" | "info"
+	Route  string `json:"route,omitempty"`
+}
+
+type TopologyEdge struct {
+	From  string `json:"from"`
+	To    string `json:"to"`
+	Label string `json:"label,omitempty"`
+	OK    bool   `json:"ok"`
+}
+
+type TopologyGraph struct {
+	Nodes []TopologyNode `json:"nodes"`
+	Edges []TopologyEdge `json:"edges"`
+	Stats map[string]int `json:"stats"`
 }
 
 type APIToken struct {
@@ -303,6 +361,7 @@ type UserSummary struct {
 
 type Overview struct {
 	Host            HostMetrics     `json:"host"`
+	History         []HistoryPoint  `json:"history,omitempty"`
 	Attention       []AttentionItem `json:"attention"`
 	Counts          map[string]int  `json:"counts"`
 	ProxyEngine     string          `json:"proxy_engine"`

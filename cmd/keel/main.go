@@ -24,7 +24,7 @@ import (
 	"github.com/keel-panel/keel/internal/sysinfo"
 )
 
-const version = "0.1.0"
+const version = "1.0.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -52,6 +52,8 @@ func main() {
 		runBackup(args)
 	case "token":
 		runToken(args)
+	case "seed":
+		runSeed(args)
 	case "version", "--version", "-v":
 		fmt.Println("keel " + version)
 	case "help", "--help", "-h":
@@ -76,6 +78,7 @@ Usage:
   keel drift      [--data ./data]
   keel backup     [--data ./data] [--passphrase-env KEEL_BACKUP_KEY]
   keel token      create|list [--data ./data] [--name n] [--scope s]
+  keel seed       [--data ./data] (populate realistic demo sites, stack, drift & AI plan)
   keel version`)
 }
 
@@ -349,6 +352,65 @@ func runToken(args []string) {
 	default:
 		fatalf("unknown token subcommand: %s", sub)
 	}
+}
+
+func runSeed(args []string) {
+	fs := flag.NewFlagSet("seed", flag.ExitOnError)
+	dataDir := fs.String("data", envOr("KEEL_DATA_DIR", "./data"), "data directory")
+	_ = fs.Parse(args)
+	st, err := store.New(*dataDir)
+	if err != nil {
+		fatalf("open store: %v", err)
+	}
+	pr := proxy.New(st)
+	rt := runtime.New(st)
+	fw := firewall.New(st)
+	defer fw.Close()
+	pm := plans.New(st, pr, rt, fw)
+
+	_, _, _, _ = pr.SaveSite(model.Site{
+		Name: "blog", Domains: []string{"blog.example.com"}, Upstream: "http://127.0.0.1:4321",
+		AutoHTTPS: true, ForceHTTPS: true, WebSocket: true, MaxBodyMB: 20, Enabled: true,
+		Headers: map[string]string{"X-Frame-Options": "SAMEORIGIN"},
+	}, "seed", "cli")
+	_, _, _, _ = pr.SaveSite(model.Site{
+		Name: "docs", Domains: []string{"docs.example.com"}, StaticRoot: "/srv/www/docs",
+		AutoHTTPS: true, ForceHTTPS: true, Enabled: true,
+	}, "seed", "cli")
+	_, _, _ = rt.SaveStack(model.Stack{
+		Name: "uptime-kuma", Description: "服务可用性监控探针",
+		ComposeYAML: "services:\n  kuma:\n    image: louislam/uptime-kuma:1\n    restart: unless-stopped\n    ports:\n      - \"127.0.0.1:3001:3001\"\n",
+		Env:         map[string]string{"APP_ENV": "production", "ADMIN_TOKEN": "change-me-secret"},
+		Enabled:     true, AutoRestart: true,
+	}, "seed", "cli")
+	_, _, _ = rt.SaveService(model.ServiceSpec{
+		Name: "keel-worker", Description: "Go background task runner",
+		ExecStart: "/usr/local/bin/keel-worker --concurrency 2", WorkingDir: "/srv/worker",
+		User: "www-data", RestartPolicy: "on-failure", Enabled: true,
+	}, "seed", "cli")
+
+	// Seed a pending AI/MCP Change Plan with rich unified diff.
+	payload, _ := json.Marshal(model.Site{
+		Name: "api-gateway", Domains: []string{"api.example.com"}, Upstream: "http://127.0.0.1:8080",
+		AutoHTTPS: true, ForceHTTPS: true, WebSocket: true, MaxBodyMB: 50, Enabled: true,
+	})
+	_, _ = pm.Create(plans.CreateRequest{
+		Title: "Expose api-gateway with WebSocket and 50MB limit", Rationale: "Claude Code detected backend listening on :8080 and proposes a Caddy reverse proxy route.",
+		Source: "mcp", Author: "token:claude-code", ResourceType: "site", ResourceName: "api-gateway", Action: "create", Payload: payload,
+	})
+
+	// Seed a manual valid-JSON SSH drift item on docs site (remains parseable while triggering SHA-256 drift).
+	docsAbs, _ := st.SafePath("sites/docs.json")
+	if raw, err := os.ReadFile(docsAbs); err == nil {
+		var ds model.Site
+		if json.Unmarshal(raw, &ds) == nil {
+			ds.Notes = "edited via SSH during incident"
+			if b, err := json.MarshalIndent(ds, "", "  "); err == nil {
+				_ = os.WriteFile(docsAbs, append(b, '\n'), 0o640)
+			}
+		}
+	}
+	fmt.Printf("Seeded realistic Keel demo workspace in %s\n", st.DataDir())
 }
 
 func printJSON(v any) {

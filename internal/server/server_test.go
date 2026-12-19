@@ -178,9 +178,80 @@ func TestEndToEndLifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("expected 403 for shell injection in safe mode, got %d", resp.StatusCode)
 	}
 
-	// 8. SPA index served with CSP
+	// 8. SPA index served with CSP + gzip + ETag 304 on JS assets
 	resp, raw = doJSON(t, ts, "GET", "/", nil, nil, nil)
 	if resp.StatusCode != 200 || !strings.Contains(string(raw), "Keel") || resp.Header.Get("Content-Security-Policy") == "" {
 		t.Fatalf("bad SPA response: status=%d len=%d csp=%q", resp.StatusCode, len(raw), resp.Header.Get("Content-Security-Policy"))
+	}
+	resp, _ = doJSON(t, ts, "GET", "/js/app.js", nil, map[string]string{"Accept-Encoding": "gzip"}, nil)
+	etag := resp.Header.Get("ETag")
+	if resp.StatusCode != 200 || resp.Header.Get("Content-Encoding") != "gzip" || etag == "" {
+		t.Fatalf("expected gzip + ETag on /js/app.js: status=%d ce=%q etag=%q", resp.StatusCode, resp.Header.Get("Content-Encoding"), etag)
+	}
+	resp, _ = doJSON(t, ts, "GET", "/js/app.js", nil, map[string]string{"If-None-Match": etag}, nil)
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("expected 304 Not Modified for matching ETag, got %d", resp.StatusCode)
+	}
+
+	// 9. Topology, history, sessions, password rotation, and webhook secret-target guard
+	resp, raw = doJSON(t, ts, "GET", "/api/v1/topology", nil, nil, cookies)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "drift.example.com") {
+		t.Fatalf("topology failed: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, ts, "GET", "/api/v1/host/history", nil, nil, cookies)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), "cpu_percent") {
+		t.Fatalf("host history failed: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, ts, "GET", "/api/v1/auth/sessions", nil, nil, cookies)
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"current":true`) {
+		t.Fatalf("sessions list failed: %d %s", resp.StatusCode, raw)
+	}
+	resp, raw = doJSON(t, ts, "PUT", "/api/v1/settings", map[string]any{
+		"proxy_engine": "caddy", "bind_addr": "127.0.0.1:18090", "deadman_seconds": 60,
+		"git_sync": true, "language": "zh", "instance_name": "Keel",
+		"webhook_url": "https://hooks.a.example/notify", "webhook_secret": "s3cr3t",
+	}, csrf, cookies)
+	if resp.StatusCode != 200 || strings.Contains(string(raw), "s3cr3t") {
+		t.Fatalf("save webhook settings failed or leaked secret: %d %s", resp.StatusCode, raw)
+	}
+	resp, _ = doJSON(t, ts, "PUT", "/api/v1/settings", map[string]any{
+		"proxy_engine": "caddy", "bind_addr": "127.0.0.1:18090", "deadman_seconds": 60,
+		"git_sync": true, "language": "zh", "instance_name": "Keel",
+		"webhook_url": "https://evil.example/steal", "webhook_secret": "********",
+	}, csrf, cookies)
+	if resp.StatusCode != 400 {
+		t.Fatalf("expected 400 refusing masked secret reuse on changed webhook_url, got %d", resp.StatusCode)
+	}
+	resp, _ = doJSON(t, ts, "POST", "/api/v1/auth/password", map[string]string{
+		"current_password": "SuperStrong!Password", "new_password": "EvenStronger!Password2",
+	}, csrf, cookies)
+	if resp.StatusCode != 200 {
+		t.Fatalf("password change failed: %d", resp.StatusCode)
+	}
+}
+
+func BenchmarkOverviewCached(b *testing.B) {
+	srv, err := New(Config{DataDir: b.TempDir(), BindAddr: "127.0.0.1:18090", Version: "1.0.0"})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer srv.Close()
+	_, sess, _, err := srv.auth.SetupAdmin("admin", "StrongPass!2026")
+	if err != nil {
+		b.Fatal(err)
+	}
+	h := srv.Handler()
+	req := httptest.NewRequest("GET", "http://keel.local/api/v1/overview", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: sess})
+	// Warm caches once.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			b.Fatalf("unexpected code %d", rec.Code)
+		}
 	}
 }

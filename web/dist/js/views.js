@@ -2,6 +2,7 @@ import { api, openLogStream } from './api.js';
 import {
   esc,
   renderDiff,
+  renderSparkline,
   renderCommands,
   formatBytes,
   formatUptime,
@@ -28,14 +29,17 @@ export async function renderView(route, container, ctx) {
   bindCopyButtons(container);
 }
 
-// 1. Overview (Exception-first)
+// 1. Overview (Exception-first + SVG Sparklines + Live Topology)
 async function renderOverview(el, ctx) {
-  const data = await api('/api/v1/overview');
+  const [data, topo] = await Promise.all([api('/api/v1/overview'), api('/api/v1/topology')]);
   ctx.setOverviewCache(data);
   const h = data.host || {};
+  const hist = data.history || [];
   const att = data.attention || [];
   const counts = data.counts || {};
   const barCls = (p) => (p >= 92 ? 'danger' : p >= 80 ? 'warn' : '');
+  const cpuColor = (h.cpu_percent || 0) >= 90 ? 'var(--danger)' : (h.cpu_percent || 0) >= 75 ? 'var(--warn)' : 'var(--accent)';
+  const memColor = (h.mem_percent || 0) >= 90 ? 'var(--danger)' : (h.mem_percent || 0) >= 80 ? 'var(--warn)' : 'var(--accent)';
 
   el.innerHTML = `
     <div class="card">
@@ -76,25 +80,51 @@ async function renderOverview(el, ctx) {
       <div class="metric">
         <div class="metric-label"><span>CPU</span><span class="num">${esc(h.cpu_cores || 0)} cores</span></div>
         <div class="metric-val">${(h.cpu_percent || 0).toFixed(1)}%</div>
-        <div class="bar"><i class="${barCls(h.cpu_percent || 0)}" style="width:${Math.min(100, h.cpu_percent || 0)}%"></i></div>
+        ${renderSparkline(hist.map((p) => p.cpu_percent), { max: 100, color: cpuColor })}
         <div class="metric-foot num">Load ${(h.load1 || 0).toFixed(2)} / ${(h.load5 || 0).toFixed(2)} / ${(h.load15 || 0).toFixed(2)}</div>
       </div>
       <div class="metric">
         <div class="metric-label"><span>内存 / Memory</span><span class="num">${formatBytes(h.mem_used_bytes)}</span></div>
         <div class="metric-val">${(h.mem_percent || 0).toFixed(1)}%</div>
-        <div class="bar"><i class="${barCls(h.mem_percent || 0)}" style="width:${Math.min(100, h.mem_percent || 0)}%"></i></div>
+        ${renderSparkline(hist.map((p) => p.mem_percent), { max: 100, color: memColor })}
         <div class="metric-foot num">Total ${formatBytes(h.mem_total_bytes)}</div>
       </div>
       <div class="metric">
         <div class="metric-label"><span>根分区磁盘</span><span class="num">${formatBytes(h.disk_used_bytes)}</span></div>
         <div class="metric-val">${(h.disk_percent || 0).toFixed(1)}%</div>
-        <div class="bar"><i class="${barCls(h.disk_percent || 0)}" style="width:${Math.min(100, h.disk_percent || 0)}%"></i></div>
+        <progress class="meter-bar ${barCls(h.disk_percent || 0)}" max="100" value="${Math.min(100, h.disk_percent || 0)}"></progress>
         <div class="metric-foot num">Total ${formatBytes(h.disk_total_bytes)}</div>
       </div>
       <div class="metric">
         <div class="metric-label"><span>资源概览</span><span class="num">Up ${formatUptime(h.uptime_seconds)}</span></div>
         <div class="metric-val">${esc(counts.sites || 0)} / ${esc(counts.stacks || 0)}</div>
-        <div class="metric-foot">${esc(counts.services || 0)} services · ${esc(counts.pending_plans || 0)} pending plans · ${esc(counts.drift || 0)} drift</div>
+        <div class="metric-foot">${esc(counts.services || 0)} services · ${esc(counts.pending_plans || 0)} plans · ${esc(counts.drift || 0)} drift</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h3 class="card-title">${esc(ctx.t('topologyTitle'))}</h3>
+          <div class="card-sub">${esc(ctx.t('topologySub'))}</div>
+        </div>
+        <span class="badge ${topo.stats?.broken > 0 ? 'warn' : 'ok'}">${esc(topo.stats?.nodes || 0)} nodes · ${esc(topo.stats?.broken || 0)} unverified</span>
+      </div>
+      <div class="card-body">
+        ${
+          (topo.nodes || []).length === 0
+            ? `<div class="empty">暂无拓扑节点。新建站点、Stack 或原生服务后自动生成链路视图。</div>`
+            : `<div class="topo-row">${topo.nodes
+                .slice(0, 12)
+                .map(
+                  (n) => `<button type="button" class="topo-node" data-go="${esc(n.route || 'overview')}">
+                    <span class="topo-kind"><span>${esc(n.kind)}</span><span class="dot dot-inline ${esc(n.status)}"></span></span>
+                    <span class="topo-label">${esc(n.label)}</span>
+                    <span class="topo-sub">${esc(n.sub || '')}</span>
+                  </button>`
+                )
+                .join('')}</div>`
+        }
       </div>
     </div>
 
@@ -120,8 +150,8 @@ async function renderOverview(el, ctx) {
                   .map(
                     (ev) => `<tr>
                       <td>${badgeForStatus(ev.status)}</td>
-                      <td><div style="font-weight:500">${esc(ev.action)}</div><div style="font-size:12px;color:var(--text-subtle)">${esc(ev.summary)}</div></td>
-                      <td class="num" style="font-size:12px;color:var(--text-subtle);white-space:nowrap">${esc(ev.actor)}</td>
+                      <td><div class="fw-500">${esc(ev.action)}</div><div class="text-xs subtle">${esc(ev.summary)}</div></td>
+                      <td class="num text-xs subtle nowrap">${esc(ev.actor)}</td>
                     </tr>`
                   )
                   .join('')
@@ -154,14 +184,15 @@ async function renderSites(el, ctx) {
               : sites
                   .map(
                     (s) => `<tr>
-                      <td class="mono" style="font-weight:600">${esc(s.name)}</td>
+                      <td class="mono bold">${esc(s.name)}</td>
                       <td class="mono">${(s.domains || []).map((d) => esc(d)).join('<br>')}</td>
-                      <td class="mono" style="font-size:12px">${esc(s.upstream || s.static_root)}</td>
+                      <td class="mono text-xs">${esc(s.upstream || s.static_root)}</td>
                       <td><span class="badge info">${esc(s.proxy_engine || 'caddy')}</span></td>
                       <td>${s.auto_https ? '<span class="badge ok">Auto</span>' : '<span class="badge">HTTP</span>'}</td>
                       <td>${s.enabled ? '<span class="badge ok">enabled</span>' : '<span class="badge">disabled</span>'}</td>
-                      <td><div class="row">
-                        <button class="btn btn-sm" data-edit="${esc(s.name)}">编辑 / 预览</button>
+                      <td><div class="table-actions">
+                        ${s.upstream ? `<button class="btn btn-sm" data-probe="${esc(s.name)}">${esc(ctx.t('probe'))}</button>` : ''}
+                        <button class="btn btn-sm" data-edit="${esc(s.name)}">编辑 / Diff</button>
                         <button class="btn btn-sm btn-danger" data-del="${esc(s.name)}">删除</button>
                       </div></td>
                     </tr>`
@@ -185,6 +216,7 @@ async function renderSites(el, ctx) {
       proxy_engine: 'caddy',
       enabled: true,
     };
+    const headersText = Object.entries(s.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n');
     openModal({
       title: existing ? `编辑站点: ${s.name}` : '新建站点（先预览 Diff，再原子生效）',
       bodyHTML: `
@@ -197,7 +229,12 @@ async function renderSites(el, ctx) {
           <div class="field"><label>反代上游 Upstream</label><input class="input mono" id="f-upstream" value="${esc(s.upstream || '')}" placeholder="http://127.0.0.1:3000" /></div>
           <div class="field"><label>或静态根目录 Static Root</label><input class="input mono" id="f-static" value="${esc(s.static_root || '')}" placeholder="/srv/www/blog" /></div>
         </div>
-        <div class="row" style="margin-bottom:12px">
+        <div class="form-row">
+          <div class="field"><label>最大请求体 (MB, 0 不限)</label><input class="input num" type="number" min="0" id="f-maxbody" value="${esc(s.max_body_mb || 0)}" /></div>
+          <div class="field"><label>备注 Notes</label><input class="input" id="f-notes" value="${esc(s.notes || '')}" placeholder="可选说明" /></div>
+        </div>
+        <div class="field"><label>自定义响应头（每行 Key: Value）</label><textarea class="textarea ta-sm" id="f-headers" placeholder="X-Frame-Options: SAMEORIGIN">${esc(headersText)}</textarea></div>
+        <div class="row mb-md">
           <label class="checkbox"><input type="checkbox" id="f-autohttps" ${s.auto_https ? 'checked' : ''} /> Auto HTTPS</label>
           <label class="checkbox"><input type="checkbox" id="f-ws" ${s.websocket ? 'checked' : ''} /> WebSocket</label>
           <label class="checkbox"><input type="checkbox" id="f-enabled" ${s.enabled ? 'checked' : ''} /> 启用</label>
@@ -209,23 +246,39 @@ async function renderSites(el, ctx) {
         <button class="btn btn-primary" id="btn-site-save">原子应用</button>
       `,
       onMount: (root, close) => {
-        const readForm = () => ({
-          name: root.querySelector('#f-name').value.trim(),
-          proxy_engine: root.querySelector('#f-engine').value,
-          domains: root.querySelector('#f-domains').value.split(',').map((x) => x.trim()).filter(Boolean),
-          upstream: root.querySelector('#f-upstream').value.trim(),
-          static_root: root.querySelector('#f-static').value.trim(),
-          auto_https: root.querySelector('#f-autohttps').checked,
-          force_https: root.querySelector('#f-autohttps').checked,
-          websocket: root.querySelector('#f-ws').checked,
-          enabled: root.querySelector('#f-enabled').checked,
-        });
+        const readForm = () => {
+          const headers = {};
+          root.querySelector('#f-headers').value.split('\n').forEach((line) => {
+            const idx = line.indexOf(':');
+            if (idx > 0) {
+              const k = line.slice(0, idx).trim();
+              const v = line.slice(idx + 1).trim();
+              if (k) headers[k] = v;
+            }
+          });
+          const payload = {
+            name: root.querySelector('#f-name').value.trim(),
+            proxy_engine: root.querySelector('#f-engine').value,
+            domains: root.querySelector('#f-domains').value.split(',').map((x) => x.trim()).filter(Boolean),
+            upstream: root.querySelector('#f-upstream').value.trim(),
+            static_root: root.querySelector('#f-static').value.trim(),
+            max_body_mb: Number(root.querySelector('#f-maxbody').value) || 0,
+            notes: root.querySelector('#f-notes').value.trim(),
+            auto_https: root.querySelector('#f-autohttps').checked,
+            force_https: existing ? Boolean(s.force_https) : root.querySelector('#f-autohttps').checked,
+            websocket: root.querySelector('#f-ws').checked,
+            enabled: root.querySelector('#f-enabled').checked,
+          };
+          if (Object.keys(headers).length > 0) payload.headers = headers;
+          if (existing?.updated_at) payload.updated_at = existing.updated_at;
+          return payload;
+        };
         root.querySelector('#btn-site-preview').addEventListener('click', async () => {
           try {
             const p = await api('/api/v1/sites/preview', { method: 'POST', body: { site: readForm(), action: existing ? 'update' : 'create' } });
             const box = root.querySelector('#site-preview-area');
-            box.innerHTML = `<div class="stack-v" style="margin-top:10px">
-              <div class="row">${p.valid ? '<span class="badge ok">校验通过</span>' : '<span class="badge danger">校验失败</span>'} ${badgeForRisk(p.risk)} ${(p.messages || []).map((m) => `<span style="font-size:12px;color:var(--text-muted)">${esc(m)}</span>`).join('')}</div>
+            box.innerHTML = `<div class="stack-v mt-md">
+              <div class="row">${p.valid ? '<span class="badge ok">校验通过</span>' : '<span class="badge danger">校验失败</span>'} ${badgeForRisk(p.risk)} ${(p.messages || []).map((m) => `<span class="text-xs muted">${esc(m)}</span>`).join('')}</div>
               ${renderDiff(p.diff)}
               ${p.rendered_config ? `<pre class="code-block">${esc(p.rendered_config)}</pre>` : ''}
               ${renderCommands(p.equivalent_commands)}
@@ -252,6 +305,16 @@ async function renderSites(el, ctx) {
   el.querySelector('#btn-new-site').addEventListener('click', () => openEditor(null));
   el.querySelectorAll('[data-edit]').forEach((b) =>
     b.addEventListener('click', () => openEditor(sites.find((s) => s.name === b.dataset.edit)))
+  );
+  el.querySelectorAll('[data-probe]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      b.disabled = true;
+      try {
+        const res = await api(`/api/v1/sites/${encodeURIComponent(b.dataset.probe)}/probe`, { method: 'POST' });
+        toast(res.ok ? `${res.site}: HTTP ${res.status} · ${res.latency_ms}ms` : `${res.site}: ${res.error || 'HTTP ' + res.status}`, res.ok ? 'ok' : 'error');
+      } catch (e) { toast(e.message, 'error'); }
+      b.disabled = false;
+    })
   );
   el.querySelectorAll('[data-del]').forEach((b) =>
     b.addEventListener('click', async () => {
@@ -290,9 +353,10 @@ async function renderStacks(el, ctx) {
                       </div>
                     </div>
                     <div class="card-body stack-v">
-                      <div style="font-size:12px;color:var(--text-subtle)">.env Keys: ${(Object.keys(st.env || {})).map((k) => `<span class="badge mono">${esc(k)}=***</span>`).join(' ') || '无'}</div>
+                      <div class="text-xs subtle">.env Keys: ${(Object.keys(st.env || {})).map((k) => `<span class="badge mono">${esc(k)}=***</span>`).join(' ') || '无'}</div>
                       <div class="row">
                         <button class="btn btn-sm" data-edit-st="${esc(st.name)}">编辑 / Diff</button>
+                        <button class="btn btn-sm" data-env-st="${esc(st.name)}">${esc(ctx.t('revealEnv'))}</button>
                         <button class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="up">Up</button>
                         <button class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="restart">Restart</button>
                         <button class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="down">Down</button>
@@ -325,8 +389,8 @@ async function renderStacks(el, ctx) {
           <div class="field"><label>Stack 名称</label><input class="input mono" id="st-name" value="${esc(s.name)}" ${existing ? 'readonly' : ''} placeholder="myapp" /></div>
           <div class="field"><label>描述</label><input class="input" id="st-desc" value="${esc(s.description || '')}" placeholder="Web 应用" /></div>
         </div>
-        <div class="field"><label>compose.yaml</label><textarea class="textarea" id="st-yaml" style="min-height:180px">${esc(s.compose_yaml)}</textarea></div>
-        <div class="field"><label>.env（保留 ******** 表示不修改原密钥）</label><textarea class="textarea" id="st-env" style="min-height:90px" placeholder="APP_ENV=prod">${esc(envText)}</textarea></div>
+        <div class="field"><label>compose.yaml</label><textarea class="textarea ta-md" id="st-yaml">${esc(s.compose_yaml)}</textarea></div>
+        <div class="field"><label>.env（保留 ******** 表示不修改原密钥）</label><textarea class="textarea ta-sm" id="st-env" placeholder="APP_ENV=prod">${esc(envText)}</textarea></div>
         <div id="st-preview"></div>
       `,
       footerHTML: `<button class="btn" id="st-prev-btn">预览 Diff</button><button class="btn btn-primary" id="st-save-btn">保存</button>`,
@@ -350,7 +414,7 @@ async function renderStacks(el, ctx) {
           try {
             const p = await api('/api/v1/stacks/preview', { method: 'POST', body: { stack: readForm(), action: existing ? 'update' : 'create' } });
             const box = root.querySelector('#st-preview');
-            box.innerHTML = `<div class="stack-v" style="margin-top:8px">${renderDiff(p.diff)}${renderCommands(p.equivalent_commands)}</div>`;
+            box.innerHTML = `<div class="stack-v mt-sm">${renderDiff(p.diff)}${renderCommands(p.equivalent_commands)}</div>`;
             bindCopyButtons(box);
           } catch (e) { toast(e.message, 'error'); }
         });
@@ -372,6 +436,13 @@ async function renderStacks(el, ctx) {
 
   el.querySelector('#btn-new-stack').addEventListener('click', () => openEditor(null));
   el.querySelectorAll('[data-edit-st]').forEach((b) => b.addEventListener('click', () => openEditor(stacks.find((s) => s.name === b.dataset.editSt))));
+  el.querySelectorAll('[data-env-st]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const env = await api(`/api/v1/stacks/${encodeURIComponent(b.dataset.envSt)}/env`);
+      const text = Object.entries(env || {}).map(([k, v]) => `${k}=${v}`).join('\n') || '(空)';
+      openModal({ title: `敏感环境变量: ${b.dataset.envSt} (已记录审计日志)`, small: true, bodyHTML: `<pre class="code-block">${esc(text)}</pre>` });
+    } catch (e) { toast(e.message, 'error'); }
+  }));
   el.querySelectorAll('[data-adopt-st]').forEach((b) => b.addEventListener('click', async () => {
     try { await api(`/api/v1/stacks/${encodeURIComponent(b.dataset.adoptSt)}/adopt`, { method: 'POST' }); toast('已采纳磁盘修改为新快照', 'ok'); ctx.refresh(); }
     catch (e) { toast(e.message, 'error'); }
@@ -407,9 +478,9 @@ async function renderServices(el, ctx) {
             services.length === 0
               ? `<tr><td colspan="5" class="empty">暂无原生 systemd 服务。</td></tr>`
               : services.map((s) => `<tr>
-                  <td class="mono" style="font-weight:600">${esc(s.name)}</td>
-                  <td class="mono" style="font-size:12px">${esc(s.exec_start)}</td>
-                  <td class="mono" style="font-size:12px">${esc(s.working_dir || '-')}</td>
+                  <td class="mono bold">${esc(s.name)}</td>
+                  <td class="mono text-xs">${esc(s.exec_start)}</td>
+                  <td class="mono text-xs">${esc(s.working_dir || '-')}</td>
                   <td><span class="badge">${esc(s.restart_policy || 'on-failure')}</span></td>
                   <td><div class="row">
                     <button class="btn btn-sm" data-edit-svc="${esc(s.name)}">编辑 / Unit</button>
@@ -426,7 +497,7 @@ async function renderServices(el, ctx) {
     openModal({
       title: existing ? `编辑服务: ${s.name}` : '新建原生服务 (systemd)',
       bodyHTML: `
-        <div class="row" style="margin-bottom:12px">
+        <div class="row mb-md">
           <button class="btn btn-sm" id="tpl-go">Go 模板</button>
           <button class="btn btn-sm" id="tpl-node">Node 模板</button>
           <button class="btn btn-sm" id="tpl-py">Python 模板</button>
@@ -516,19 +587,19 @@ async function renderFirewall(el, ctx) {
             </tr>`).join('')}
           </tbody>
         </table></div>
-        <div class="row">
-          <input class="input mono" id="fw-new-port" style="max-width:130px" placeholder="端口 8443" />
-          <select class="select" id="fw-new-proto" style="max-width:100px"><option value="tcp">tcp</option><option value="udp">udp</option><option value="any">any</option></select>
-          <select class="select" id="fw-new-act" style="max-width:110px"><option value="allow">allow</option><option value="deny">deny</option></select>
-          <input class="input" id="fw-new-comment" style="max-width:220px" placeholder="备注说明" />
+        <div class="fw-add-bar">
+          <input class="input mono" id="fw-new-port" placeholder="端口 8443" />
+          <select class="select" id="fw-new-proto"><option value="tcp">tcp</option><option value="udp">udp</option><option value="any">any</option></select>
+          <select class="select" id="fw-new-act"><option value="allow">allow</option><option value="deny">deny</option></select>
+          <input class="input" id="fw-new-comment" placeholder="备注说明" />
           <button class="btn" id="fw-add-rule">+ 添加规则</button>
-          <span style="flex:1"></span>
+          <span class="spacer"></span>
           <button class="btn" id="fw-preview-btn">预览 Diff & nftables</button>
           <button class="btn btn-primary" id="fw-apply-btn">应用并启动 Deadman</button>
         </div>
         <div id="fw-preview-area"></div>
-        <details><summary style="cursor:pointer;font-size:12.5px;color:var(--text-subtle)">查看生成的 nftables / ufw 配置</summary>
-          <div class="stack-v" style="margin-top:8px"><pre class="code-block">${esc(data.nftables)}</pre>${renderCommands(data.ufw, '等效 UFW 命令')}</div>
+        <details><summary class="summary-btn">查看生成的 nftables / ufw 配置</summary>
+          <div class="stack-v mt-sm"><pre class="code-block">${esc(data.nftables)}</pre>${renderCommands(data.ufw, '等效 UFW 命令')}</div>
         </details>
       </div>
     </div>
@@ -641,7 +712,7 @@ async function renderPlans(el, ctx) {
                   }
                 </div>
                 <div class="card-body stack-v">
-                  ${p.rationale ? `<div style="font-size:13px;color:var(--text-muted)">${esc(p.rationale)}</div>` : ''}
+                  ${p.rationale ? `<div class="text-base-sm muted">${esc(p.rationale)}</div>` : ''}
                   ${renderDiff(p.diff)}
                   ${renderCommands(p.equivalent_commands)}
                 </div>
@@ -655,7 +726,7 @@ async function renderPlans(el, ctx) {
     openModal({
       title: '接入 AI Agent（MCP 协议 · 13 个精简安全工具）',
       bodyHTML: `<div class="stack-v">
-        <div style="font-size:13px;color:var(--text-muted)">推荐使用 <code>propose_only</code> 权限：AI 可诊断健康状态、日志与配置漂移，但所有变更仅写入待审队列，且默认无法读取 <code>.env</code> 密钥明文。</div>
+        <div class="text-base-sm muted">推荐使用 <code>propose_only</code> 权限：AI 可诊断健康状态、日志与配置漂移，但所有变更仅写入待审队列，且默认无法读取 <code>.env</code> 密钥明文。</div>
         <strong>方式 1：本地 stdio（Claude Code / Cursor / Codex / Antigravity）</strong>
         <pre class="code-block">${esc(mcpSnippet)}</pre>
         <button class="btn btn-sm" data-copy="${esc(mcpSnippet)}">复制 stdio 配置</button>
@@ -713,7 +784,7 @@ async function renderPlans(el, ctx) {
 }
 
 // 7. Ops Tools (SSE Logs, Files, Safe Console, Cron)
-async function renderOps(el) {
+async function renderOps(el, ctx) {
   el.innerHTML = `
     <div class="card">
       <div class="tabs" id="ops-tabs">
@@ -732,7 +803,7 @@ async function renderOps(el) {
     if (tab === 'logs') await renderLogsTab(body);
     if (tab === 'files') await renderFilesTab(body, '');
     if (tab === 'console') renderConsoleTab(body);
-    if (tab === 'cron') await renderCronTab(body);
+    if (tab === 'cron') await renderCronTab(body, ctx);
   };
   el.querySelectorAll('#ops-tabs .tab-btn').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
   await setTab('logs');
@@ -742,9 +813,9 @@ async function renderLogsTab(body) {
   body.innerHTML = `
     <div class="stack-v">
       <div class="row">
-        <select class="select" id="log-src" style="max-width:160px"><option value="audit">audit (审计)</option><option value="keel">keel (系统)</option></select>
-        <select class="select" id="log-lvl" style="max-width:120px"><option value="all">全部级别</option><option value="info">info</option><option value="warn">warn</option><option value="error">error</option></select>
-        <input class="input" id="log-q" style="max-width:220px" placeholder="关键词筛选..." />
+        <select class="select max-w-160" id="log-src"><option value="audit">audit (审计)</option><option value="keel">keel (系统)</option></select>
+        <select class="select max-w-120" id="log-lvl"><option value="all">全部级别</option><option value="info">info</option><option value="warn">warn</option><option value="error">error</option></select>
+        <input class="input max-w-220" id="log-q" placeholder="关键词筛选..." />
         <button class="btn btn-sm" id="log-connect">连接实时流</button>
         <span class="badge ok" id="log-state">LIVE</span>
       </div>
@@ -776,10 +847,10 @@ async function renderFilesTab(body, curDir) {
   const entries = await api(`/api/v1/files?path=${encodeURIComponent(curDir)}`);
   body.innerHTML = `
     <div class="split">
-      <div class="card" style="padding:10px">
-        <div class="row-between" style="margin-bottom:8px"><strong class="mono" style="font-size:12px">/${esc(curDir)}</strong>${curDir ? `<button class="btn btn-sm" id="f-up">..</button>` : ''}</div>
-        <div class="stack-v" style="gap:2px">
-          ${entries.map((e) => `<button class="file-item" data-fp="${esc(e.path)}" data-dir="${e.is_dir ? '1' : '0'}"><span>${e.is_dir ? '📁' : '📄'} ${esc(e.name)}</span><span class="num" style="color:var(--text-subtle)">${e.is_dir ? '' : formatBytes(e.size_bytes)}</span></button>`).join('') || '<div class="empty">空目录</div>'}
+      <div class="card p-sm">
+        <div class="row-between mb-md"><strong class="mono text-xs">/${esc(curDir)}</strong>${curDir ? `<button class="btn btn-sm" id="f-up">..</button>` : ''}</div>
+        <div class="stack-v gap-xs">
+          ${entries.map((e) => `<button class="file-item" data-fp="${esc(e.path)}" data-dir="${e.is_dir ? '1' : '0'}"><span>${e.is_dir ? '📁' : '📄'} ${esc(e.name)}</span><span class="num subtle">${e.is_dir ? '' : formatBytes(e.size_bytes)}</span></button>`).join('') || '<div class="empty">空目录</div>'}
         </div>
       </div>
       <div class="stack-v">
@@ -799,7 +870,7 @@ async function renderFilesTab(body, curDir) {
       const ed = body.querySelector('#file-editor');
       ed.innerHTML = `<div class="stack-v">
         <div class="row-between"><strong class="mono">${esc(f.path)}</strong><div class="row"><button class="btn btn-sm" id="fe-prev">预览 Diff</button><button class="btn btn-sm btn-primary" id="fe-save">保存（原子写入）</button></div></div>
-        <textarea class="textarea" id="fe-content" style="min-height:280px">${esc(f.content)}</textarea>
+        <textarea class="textarea ta-lg" id="fe-content">${esc(f.content)}</textarea>
         <div id="fe-diff"></div>
       </div>`;
       ed.querySelector('#fe-prev').addEventListener('click', async () => {
@@ -829,7 +900,7 @@ function renderConsoleTab(body) {
         <input class="input mono" id="con-cmd" placeholder="输入诊断命令（默认拒绝 ; | & $ > < 等元字符）" />
         <button class="btn btn-primary" id="con-run">执行</button>
       </div>
-      <pre class="log-view" id="con-out" style="min-height:220px">$ ready.</pre>
+      <pre class="log-view log-min" id="con-out">$ ready.</pre>
     </div>
   `;
   const run = async (cmd) => {
@@ -846,20 +917,20 @@ function renderConsoleTab(body) {
   body.querySelector('#con-cmd').addEventListener('keydown', (e) => { if (e.key === 'Enter') run(e.target.value); });
 }
 
-async function renderCronTab(body) {
+async function renderCronTab(body, ctx) {
   const list = await api('/api/v1/schedules');
   body.innerHTML = `
     <div class="stack-v">
       <div class="row">
-        <input class="input" id="cr-name" style="max-width:160px" placeholder="任务名" />
-        <input class="input mono" id="cr-expr" style="max-width:140px" value="0 3 * * *" />
+        <input class="input max-w-160" id="cr-name" placeholder="任务名" />
+        <input class="input mono max-w-135" id="cr-expr" value="0 3 * * *" />
         <input class="input mono" id="cr-cmd" placeholder="命令，如 keel backup" />
         <button class="btn btn-primary" id="cr-add">添加</button>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>名称</th><th>Cron</th><th>命令</th><th></th></tr></thead>
+        <thead><tr><th>名称</th><th>Cron</th><th>命令</th><th>上次执行</th><th>操作</th></tr></thead>
         <tbody>
-          ${list.length === 0 ? `<tr><td colspan="4" class="empty">暂无计划任务</td></tr>` : list.map((t) => `<tr><td>${esc(t.name)}</td><td class="mono">${esc(t.cron_expr)}</td><td class="mono">${esc(t.command)}</td><td><button class="btn btn-sm btn-danger" data-cr-del="${esc(t.id)}">删除</button></td></tr>`).join('')}
+          ${list.length === 0 ? `<tr><td colspan="5" class="empty">暂无计划任务</td></tr>` : list.map((t) => `<tr><td>${esc(t.name)}</td><td class="mono">${esc(t.cron_expr)}</td><td class="mono">${esc(t.command)}</td><td class="text-xs">${t.last_status ? badgeForStatus(t.last_status) : '-'} ${t.last_run_at ? formatTime(t.last_run_at) : ''}</td><td><div class="table-actions"><button class="btn btn-sm" data-cr-run="${esc(t.id)}">${esc(ctx.t('runNow'))}</button><button class="btn btn-sm btn-danger" data-cr-del="${esc(t.id)}">删除</button></div></td></tr>`).join('')}
         </tbody>
       </table></div>
     </div>
@@ -868,12 +939,19 @@ async function renderCronTab(body) {
     try {
       await api('/api/v1/schedules', { method: 'POST', body: { name: body.querySelector('#cr-name').value, cron_expr: body.querySelector('#cr-expr').value, command: body.querySelector('#cr-cmd').value, enabled: true } });
       toast('计划任务已保存', 'ok');
-      renderCronTab(body);
+      renderCronTab(body, ctx);
     } catch (e) { toast(e.message, 'error'); }
   });
+  body.querySelectorAll('[data-cr-run]').forEach((b) => b.addEventListener('click', async () => {
+    try {
+      const res = await api(`/api/v1/schedules/${encodeURIComponent(b.dataset.crRun)}/run`, { method: 'POST' });
+      toast(`执行成功: ${res.output || 'OK'}`, 'ok');
+      renderCronTab(body, ctx);
+    } catch (e) { toast(e.message, 'error'); }
+  }));
   body.querySelectorAll('[data-cr-del]').forEach((b) => b.addEventListener('click', async () => {
     await api(`/api/v1/schedules/${encodeURIComponent(b.dataset.crDel)}`, { method: 'DELETE' });
-    renderCronTab(body);
+    renderCronTab(body, ctx);
   }));
 }
 
@@ -885,13 +963,13 @@ async function renderBackups(el, ctx) {
     api('/api/v1/backups/archives'),
   ]);
   el.innerHTML = `
-    ${drifts.length > 0 ? `<div class="card"><div class="card-head"><h2 class="card-title">配置漂移检测 (${drifts.length})</h2></div><div class="card-body stack-v">${drifts.map((d) => `<div class="stack-v"><div class="row-between"><strong class="mono">${esc(d.path)}</strong><button class="btn btn-sm btn-primary" data-adopt="${esc(d.path)}">${esc(ctx.t('adoptDrift'))}</button></div>${renderDiff(d.diff)}</div>`).join('')}</div></div>` : ''}
+    ${drifts.length > 0 ? `<div class="card"><div class="card-head"><h2 class="card-title">${esc(ctx.t('driftTitle'))} (${drifts.length})</h2></div><div class="card-body stack-v">${drifts.map((d) => `<div class="stack-v"><div class="row-between"><strong class="mono">${esc(d.path)}</strong><button class="btn btn-sm btn-primary" data-adopt="${esc(d.path)}">${esc(ctx.t('adoptDrift'))}</button></div>${renderDiff(d.diff)}</div>`).join('')}</div></div>` : ''}
 
     <div class="card">
       <div class="card-head">
-        <div><h2 class="card-title">备份归档（支持 AES-256-GCM 加密）</h2><div class="card-sub">纯标准库 tar.gz / KEELENC1，可校验 SHA-256 与整机迁移</div></div>
+        <div><h2 class="card-title">${esc(ctx.t('backupArchives'))}</h2><div class="card-sub">${esc(ctx.t('backupSub'))}</div></div>
         <div class="row">
-          <input class="input" id="bk-pass" type="password" style="max-width:200px" placeholder="可选加密口令" />
+          <input class="input max-w-220" id="bk-pass" type="password" placeholder="可选加密口令" />
           <button class="btn btn-primary" id="bk-run">立即备份</button>
         </div>
       </div>
@@ -899,13 +977,14 @@ async function renderBackups(el, ctx) {
         <thead><tr><th>文件</th><th>大小</th><th>加密</th><th>SHA-256</th><th>时间</th><th>操作</th></tr></thead>
         <tbody>
           ${archives.length === 0 ? `<tr><td colspan="6" class="empty">尚无备份归档。点击「立即备份」生成可迁移归档包。</td></tr>` : archives.map((a) => `<tr>
-            <td class="mono" style="font-size:12px">${esc(a.filename)}</td>
+            <td class="mono text-xs">${esc(a.filename)}</td>
             <td class="num">${formatBytes(a.size_bytes)}</td>
             <td>${a.encrypted ? '<span class="badge ok">AES-256</span>' : '<span class="badge">tar.gz</span>'}</td>
-            <td class="mono" style="font-size:11.5px">${esc((a.sha256 || '').slice(0, 12))}</td>
-            <td class="num" style="font-size:12px">${formatTime(a.created_at)}</td>
-            <td><div class="row">
+            <td class="mono text-xs">${esc((a.sha256 || '').slice(0, 12))}</td>
+            <td class="num text-xs nowrap">${formatTime(a.created_at)}</td>
+            <td><div class="table-actions">
               <button class="btn btn-sm" data-verify="${esc(a.id)}">校验</button>
+              <button class="btn btn-sm" data-restore="${esc(a.id)}">${esc(ctx.t('restore'))}</button>
               <a class="btn btn-sm" href="/api/v1/backups/archives/${encodeURIComponent(a.id)}/download">下载</a>
               <button class="btn btn-sm btn-danger" data-del-bk="${esc(a.id)}">删除</button>
             </div></td>
@@ -915,16 +994,16 @@ async function renderBackups(el, ctx) {
     </div>
 
     <div class="card">
-      <div class="card-head"><h2 class="card-title">全局快照与一键回滚时间线</h2><span class="badge info">SHA-256 去重</span></div>
+      <div class="card-head"><h2 class="card-title">${esc(ctx.t('revisionTimeline'))}</h2><span class="badge info">SHA-256</span></div>
       <div class="table-wrap"><table>
         <thead><tr><th>时间</th><th>目标</th><th>摘要</th><th>来源 / 作者</th><th>操作</th></tr></thead>
         <tbody>
           ${revisions.length === 0 ? `<tr><td colspan="5" class="empty">暂无修订记录</td></tr>` : revisions.map((r) => `<tr>
-            <td class="num" style="font-size:12px;white-space:nowrap">${formatTime(r.created_at)}</td>
-            <td class="mono" style="font-size:12px">${esc(r.path)}</td>
+            <td class="num text-xs nowrap">${formatTime(r.created_at)}</td>
+            <td class="mono text-xs">${esc(r.path)}</td>
             <td>${esc(r.summary)}</td>
-            <td style="font-size:12px;color:var(--text-subtle)">${esc(r.source)} · ${esc(r.author)}</td>
-            <td><div class="row">
+            <td class="text-xs subtle nowrap">${esc(r.source)} · ${esc(r.author)}</td>
+            <td><div class="table-actions">
               <button class="btn btn-sm" data-rdiff="${esc(r.id)}">Diff</button>
               <button class="btn btn-sm" data-rback="${esc(r.id)}">回滚到此版本</button>
             </div></td>
@@ -950,6 +1029,31 @@ async function renderBackups(el, ctx) {
     const res = await api(`/api/v1/backups/archives/${encodeURIComponent(b.dataset.verify)}/verify`, { method: 'POST', body: { passphrase: pass } });
     toast(res.message, res.valid ? 'ok' : 'error');
   }));
+  el.querySelectorAll('[data-restore]').forEach((b) => b.addEventListener('click', async () => {
+    const pass = el.querySelector('#bk-pass').value;
+    try {
+      const prev = await api(`/api/v1/backups/archives/${encodeURIComponent(b.dataset.restore)}/restore-preview`, { method: 'POST', body: { passphrase: pass } });
+      openModal({
+        title: `恢复预检: ${prev.filename}`,
+        bodyHTML: `<div class="stack-v">
+          <div class="badge warn">${esc(prev.safety_note)}</div>
+          <div>将恢复 <strong>${esc(prev.file_count)}</strong> 个文件：</div>
+          <pre class="code-block">${esc((prev.files || []).join('\n') || '(空归档)')}</pre>
+        </div>`,
+        footerHTML: `<button class="btn btn-primary" id="do-restore">确认创建安全快照并恢复</button>`,
+        onMount: (root, close) => {
+          root.querySelector('#do-restore').addEventListener('click', async () => {
+            try {
+              const res = await api(`/api/v1/backups/archives/${encodeURIComponent(b.dataset.restore)}/restore`, { method: 'POST', body: { passphrase: pass } });
+              toast(`已恢复 ${res.restored_files} 个文件（前置快照: ${res.safety_backup.filename}）`, 'ok');
+              close();
+              ctx.refresh();
+            } catch (e) { toast(e.message, 'error'); }
+          });
+        },
+      });
+    } catch (e) { toast(e.message, 'error'); }
+  }));
   el.querySelectorAll('[data-del-bk]').forEach((b) => b.addEventListener('click', async () => {
     await api(`/api/v1/backups/archives/${encodeURIComponent(b.dataset.delBk)}`, { method: 'DELETE' });
     toast('归档已删除', 'ok');
@@ -967,10 +1071,11 @@ async function renderBackups(el, ctx) {
 
 // 9. Security & Settings
 async function renderSecurity(el, ctx) {
-  const [tokens, settings, audit] = await Promise.all([
+  const [tokens, settings, audit, sessions] = await Promise.all([
     api('/api/v1/tokens'),
     api('/api/v1/settings'),
     api('/api/v1/audit?limit=40'),
+    api('/api/v1/auth/sessions'),
   ]);
   el.innerHTML = `
     <div class="grid-2">
@@ -979,7 +1084,7 @@ async function renderSecurity(el, ctx) {
         <div class="card-body stack-v">
           <div class="row">
             <input class="input" id="tk-name" placeholder="如 claude-code" />
-            <select class="select" id="tk-scope" style="max-width:155px">
+            <select class="select max-w-160" id="tk-scope">
               <option value="propose_only">propose_only (推荐)</option>
               <option value="read_only">read_only</option>
               <option value="read_sensitive">read_sensitive</option>
@@ -1011,10 +1116,24 @@ async function renderSecurity(el, ctx) {
           <div class="row">
             <button class="btn btn-primary btn-sm" id="set-save">保存设置</button>
             <button class="btn btn-sm" id="totp-btn">${ctx.auth.totp_enabled ? '关闭 TOTP 2FA' : '开启 TOTP 2FA'}</button>
+            <button class="btn btn-sm" id="pwd-btn">${esc(ctx.t('changePassword'))}</button>
           </div>
-          <div style="font-size:12px;color:var(--text-subtle)">推荐通过 SSH 隧道访问：<code>ssh -L 8090:127.0.0.1:8090 user@server</code></div>
+          <div class="text-xs subtle">推荐通过 SSH 隧道访问：<code>ssh -L 8090:127.0.0.1:8090 user@server</code></div>
         </div>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div><h2 class="card-title">${esc(ctx.t('activeSessions'))} (${sessions.length})</h2><div class="card-sub">支持一键踢出其他浏览器会话</div></div>
+        <button class="btn btn-sm btn-danger" id="ses-revoke-others">${esc(ctx.t('revokeOthers'))}</button>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>会话 ID</th><th>用户</th><th>创建时间</th><th>过期时间</th><th>状态</th></tr></thead>
+        <tbody>
+          ${sessions.map((s) => `<tr><td class="mono text-xs">${esc(s.id)}</td><td>${esc(s.username)}</td><td class="num text-xs nowrap">${formatTime(s.created_at)}</td><td class="num text-xs nowrap">${formatTime(s.expires_at)}</td><td>${s.current ? '<span class="badge ok">当前</span>' : `<button class="btn btn-sm btn-danger" data-ses-del="${esc(s.id)}">撤销</button>`}</td></tr>`).join('')}
+        </tbody>
+      </table></div>
     </div>
 
     <div class="card">
@@ -1023,12 +1142,12 @@ async function renderSecurity(el, ctx) {
         <thead><tr><th>时间</th><th>状态</th><th>操作</th><th>目标</th><th>执行者</th><th>摘要</th></tr></thead>
         <tbody>
           ${audit.length === 0 ? `<tr><td colspan="6" class="empty">暂无审计记录</td></tr>` : audit.map((e) => `<tr>
-            <td class="num" style="font-size:12px;white-space:nowrap">${formatTime(e.timestamp)}</td>
+            <td class="num text-xs nowrap">${formatTime(e.timestamp)}</td>
             <td>${badgeForStatus(e.status)}</td>
-            <td class="mono" style="font-size:12px">${esc(e.action)}</td>
-            <td class="mono" style="font-size:12px">${esc(e.target)}</td>
-            <td style="font-size:12px">${esc(e.actor)} (${esc(e.source)})</td>
-            <td style="font-size:12px;color:var(--text-muted)">${esc(e.summary)}</td>
+            <td class="mono text-xs">${esc(e.action)}</td>
+            <td class="mono text-xs">${esc(e.target)}</td>
+            <td class="text-xs nowrap">${esc(e.actor)} (${esc(e.source)})</td>
+            <td class="text-xs muted">${esc(e.summary)}</td>
           </tr>`).join('')}
         </tbody>
       </table></div>
@@ -1069,6 +1188,35 @@ async function renderSecurity(el, ctx) {
       ctx.refresh();
     } catch (e) { toast(e.message, 'error'); }
   });
+  el.querySelector('#ses-revoke-others').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/v1/auth/sessions/revoke-others', { method: 'POST' });
+      toast(`已踢出 ${res.revoked_count} 个其他会话`, 'ok');
+      ctx.refresh();
+    } catch (e) { toast(e.message, 'error'); }
+  });
+  el.querySelectorAll('[data-ses-del]').forEach((b) => b.addEventListener('click', async () => {
+    await api(`/api/v1/auth/sessions/${encodeURIComponent(b.dataset.sesDel)}`, { method: 'DELETE' });
+    toast('会话已撤销', 'ok');
+    ctx.refresh();
+  }));
+  el.querySelector('#pwd-btn').addEventListener('click', () => {
+    openModal({
+      title: ctx.t('changePassword'),
+      small: true,
+      bodyHTML: `<div class="field"><label>当前密码</label><input class="input" type="password" id="pw-cur" /></div><div class="field"><label>新密码（至少 8 位）</label><input class="input" type="password" id="pw-new" /></div>`,
+      footerHTML: `<button class="btn btn-primary" id="pw-go">确认修改</button>`,
+      onMount: (root, close) => {
+        root.querySelector('#pw-go').addEventListener('click', async () => {
+          try {
+            await api('/api/v1/auth/password', { method: 'POST', body: { current_password: root.querySelector('#pw-cur').value, new_password: root.querySelector('#pw-new').value } });
+            toast('密码已更新', 'ok');
+            close();
+          } catch (e) { toast(e.message, 'error'); }
+        });
+      },
+    });
+  });
   el.querySelector('#totp-btn').addEventListener('click', async () => {
     if (ctx.auth.totp_enabled) {
       openModal({
@@ -1090,7 +1238,7 @@ async function renderSecurity(el, ctx) {
       title: '启用 TOTP 2FA',
       small: true,
       bodyHTML: `<div class="stack-v">
-        <div style="font-size:12.5px;color:var(--text-muted)">在身份验证器 App 中手动输入密钥：</div>
+        <div class="text-sm muted">在身份验证器 App 中手动输入密钥：</div>
         <pre class="code-block">${esc(setup.secret)}</pre>
         <div class="field"><label>输入验证器显示的 6 位验证码</label><input class="input mono" id="totp-code" placeholder="123456" /></div>
       </div>`,

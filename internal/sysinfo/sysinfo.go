@@ -11,10 +11,94 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/keel-panel/keel/internal/model"
 )
+
+const maxHistoryPoints = 60
+
+// Sampler caches host telemetry in memory and keeps a 60-point ring buffer
+// so /api/v1/overview returns in sub-millisecond time without spawning OS commands per request.
+type Sampler struct {
+	mu      sync.RWMutex
+	latest  model.HostMetrics
+	history []model.HistoryPoint
+	stopCh  chan struct{}
+	once    sync.Once
+}
+
+func NewSampler() *Sampler {
+	return &Sampler{
+		history: make([]model.HistoryPoint, 0, maxHistoryPoints),
+		stopCh:  make(chan struct{}),
+	}
+}
+
+func (s *Sampler) Start(interval time.Duration) {
+	if interval < time.Second {
+		interval = 3 * time.Second
+	}
+	s.sampleOnce()
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.stopCh:
+				return
+			case <-ticker.C:
+				s.sampleOnce()
+			}
+		}
+	}()
+}
+
+func (s *Sampler) Close() {
+	s.once.Do(func() { close(s.stopCh) })
+}
+
+func (s *Sampler) Latest() model.HostMetrics {
+	s.mu.RLock()
+	m := s.latest
+	s.mu.RUnlock()
+	if m.CollectedAt.IsZero() {
+		s.sampleOnce()
+		s.mu.RLock()
+		m = s.latest
+		s.mu.RUnlock()
+	}
+	return m
+}
+
+func (s *Sampler) History() []model.HistoryPoint {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]model.HistoryPoint, len(s.history))
+	copy(out, s.history)
+	return out
+}
+
+func (s *Sampler) sampleOnce() {
+	m := Collect()
+	pt := model.HistoryPoint{
+		Timestamp:   m.CollectedAt,
+		CPUPercent:  m.CPUPercent,
+		MemPercent:  m.MemPercent,
+		DiskPercent: m.DiskPercent,
+		Load1:       m.Load1,
+	}
+	s.mu.Lock()
+	s.latest = m
+	if len(s.history) >= maxHistoryPoints {
+		copy(s.history, s.history[1:])
+		s.history[maxHistoryPoints-1] = pt
+	} else {
+		s.history = append(s.history, pt)
+	}
+	s.mu.Unlock()
+}
 
 // Collect returns real host telemetry on both macOS and Linux using pure stdlib and short-timeout commands.
 func Collect() model.HostMetrics {
