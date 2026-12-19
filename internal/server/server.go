@@ -613,6 +613,13 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/files/upload", s.withAuth(model.ScopeOperator, false, s.handleFileUpload))
 	m.HandleFunc("GET /api/v1/files/download", s.withAuth(model.ScopeReadOnly, false, s.handleFileDownload))
 	m.HandleFunc("GET /api/v1/files/search", s.withAuth(model.ScopeReadOnly, false, s.handleFileSearch))
+	m.HandleFunc("POST /api/v1/files/batch", s.withAuth(model.ScopeOperator, true, s.handleFileBatch))
+	m.HandleFunc("GET /api/v1/files/trash", s.withAuth(model.ScopeReadOnly, false, s.handleFileTrashList))
+	m.HandleFunc("POST /api/v1/files/trash/restore", s.withAuth(model.ScopeOperator, false, s.handleFileTrashRestore))
+	m.HandleFunc("DELETE /api/v1/files/trash", s.withAuth(model.ScopeOperator, true, s.handleFileTrashEmpty))
+	m.HandleFunc("POST /api/v1/files/archive", s.withAuth(model.ScopeOperator, false, s.handleFileArchive))
+	m.HandleFunc("POST /api/v1/files/extract", s.withAuth(model.ScopeOperator, false, s.handleFileExtract))
+	m.HandleFunc("POST /api/v1/files/fetch", s.withAuth(model.ScopeOperator, false, s.handleFileFetch))
 
 	// Logs (Delta SSE) & Console & Terminal WS
 	m.HandleFunc("GET /api/v1/logs/sources", s.withAuth(model.ScopeReadOnly, false, s.handleLogSources))

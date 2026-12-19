@@ -199,11 +199,11 @@ export const keelAPI = {
   dockerPrune: (kind = 'all') => api('/api/v1/docker/prune', { method: 'POST', body: { kind } }),
   dockerConvert: (command) => api('/api/v1/docker/convert', { method: 'POST', body: { command } }),
 
-  // App Store
-  apps: (category = '', q = '', s) => api(`/api/v1/apps${buildQuery({ category, q })}`, { signal: s }),
-  appDetail: (id, s) => api(`/api/v1/apps/${encodeURIComponent(id)}`, { signal: s }),
-  appPreview: (id, values) => api(`/api/v1/apps/${encodeURIComponent(id)}/preview`, { method: 'POST', body: { values } }),
-  appDeploy: (id, values, mode = 'plan') => api(`/api/v1/apps/${encodeURIComponent(id)}/deploy`, { method: 'POST', body: { values, mode } }),
+  // App Store (bilingual ?lang=zh|en)
+  apps: (category = '', q = '', lang = 'zh', s) => api(`/api/v1/apps${buildQuery({ category, q, lang })}`, { signal: s }),
+  appDetail: (id, lang = 'zh', s) => api(`/api/v1/apps/${encodeURIComponent(id)}${buildQuery({ lang })}`, { signal: s }),
+  appPreview: (id, values, lang = 'zh') => api(`/api/v1/apps/${encodeURIComponent(id)}/preview${buildQuery({ lang })}`, { method: 'POST', body: { values } }),
+  appDeploy: (id, values, mode = 'plan', lang = 'zh') => api(`/api/v1/apps/${encodeURIComponent(id)}/deploy${buildQuery({ lang })}`, { method: 'POST', body: { values, mode } }),
 
   // Native Services
   services: (s) => api('/api/v1/services', { signal: s }),
@@ -226,6 +226,13 @@ export const keelAPI = {
   fileSearch: (root, q, path = '', s) => api(`/api/v1/files/search${buildQuery({ root, q, path })}`, { signal: s }),
   fileUpload: (formData) => apiUpload('/api/v1/files/upload', formData),
   fileDownloadURL: (root, path) => `/api/v1/files/download${buildQuery({ root, path })}`,
+  fileBatch: (body) => api('/api/v1/files/batch', { method: 'POST', body }),
+  fileTrash: (root, s) => api(`/api/v1/files/trash${buildQuery({ root })}`, { signal: s }),
+  fileTrashRestore: (root, id) => api('/api/v1/files/trash/restore', { method: 'POST', body: { root, id } }),
+  fileTrashEmpty: (root) => api(`/api/v1/files/trash${buildQuery({ root })}`, { method: 'DELETE' }),
+  fileArchive: (body) => api('/api/v1/files/archive', { method: 'POST', body }),
+  fileExtract: (body) => api('/api/v1/files/extract', { method: 'POST', body }),
+  fileFetch: (body) => api('/api/v1/files/fetch', { method: 'POST', body }),
 
   // Logs & Console
   logSources: (s) => api('/api/v1/logs/sources', { signal: s }),

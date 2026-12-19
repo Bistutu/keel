@@ -9,6 +9,8 @@ import { parseUnifiedDiff, diffStats, pairSideBySide } from '../dist/js/core/dif
 import { renderAreaChart } from '../dist/js/core/charts.js';
 import { attentionText, splitEnvText, splitHeadersText } from '../dist/js/core/widgets.js';
 import { createT } from '../dist/js/i18n.js';
+import { isArchiveFilename } from '../dist/js/views/files.js';
+import { keelAPI } from '../dist/js/api.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_JS = path.resolve(__dirname, '../dist/js');
@@ -115,5 +117,15 @@ test('zero hardcoded CJK prose in views/*.js and app.js (100% routed via i18n.js
     // Allow literal language toggle label '中文' only in app.js.
     const stripped = code.replace(/'中文'/g, "''");
     assert.ok(!cjkRe.test(stripped), `unexpected hardcoded CJK text in ${path.relative(DIST_JS, full)}`);
+  }
+});
+
+test('PR #5 archive helper and File Manager/App Store API methods exist', () => {
+  assert.equal(isArchiveFilename('backup.tar.gz'), true);
+  assert.equal(isArchiveFilename('site.TGZ'), true);
+  assert.equal(isArchiveFilename('assets.zip'), true);
+  assert.equal(isArchiveFilename('compose.yaml'), false);
+  for (const fn of ['fileBatch', 'fileTrash', 'fileTrashRestore', 'fileTrashEmpty', 'fileArchive', 'fileExtract', 'fileFetch', 'apps', 'appPreview', 'appDeploy']) {
+    assert.equal(typeof keelAPI[fn], 'function', `missing keelAPI.${fn}`);
   }
 });

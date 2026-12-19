@@ -10,7 +10,8 @@ export async function mount(el, ctx) {
   const t = ctx.t;
   let category = '';
   let query = '';
-  const appsResp = await keelAPI.apps('', '', ctx.scope.signal).catch(() => null);
+  const lang = ctx.lang ? ctx.lang() : 'zh';
+  const appsResp = await keelAPI.apps('', '', lang, ctx.scope.signal).catch(() => null);
   const allApps = Array.isArray(appsResp) ? appsResp : asArray(appsResp?.apps);
   const categories = asArray(appsResp?.categories).length
     ? asArray(appsResp.categories)
@@ -59,7 +60,7 @@ export async function mount(el, ctx) {
         root.querySelector('#aw-prev')?.addEventListener('click', (e) =>
           withBusy(e.currentTarget, async () => {
             try {
-              const p = await keelAPI.appPreview(app.id, readValues());
+              const p = await keelAPI.appPreview(app.id, readValues(), lang);
               const box = root.querySelector('#aw-preview');
               box.innerHTML = `<div class="stack-v">${asArray(p.warnings).map((w) => `<span class="badge warn">${esc(w)}</span>`).join('')}${p.diff ? renderDiff(p.diff) : ''}<pre class="code-block">${esc(p.compose_yaml || '')}</pre></div>`;
               bindDiffControls(box);
@@ -70,7 +71,7 @@ export async function mount(el, ctx) {
         const submit = (mode, btn) =>
           withBusy(btn, async () => {
             try {
-              await keelAPI.appDeploy(app.id, readValues(), mode);
+              await keelAPI.appDeploy(app.id, readValues(), mode, lang);
               toast(app.name || app.id, 'ok');
               close();
               ctx.navigate(mode === 'plan' ? 'plans' : 'containers');

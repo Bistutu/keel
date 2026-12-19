@@ -53,9 +53,17 @@ const CHORD_ROUTES = {
   b: 'automation',
 };
 
+function detectInitialLang() {
+  const saved = safeStorageGet('keel_lang');
+  if (saved === 'zh' || saved === 'en') return saved;
+  const navLang = typeof navigator !== 'undefined' ? String(navigator.language || '') : '';
+  if (!navLang) return 'zh';
+  return navLang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+}
+
 const store = createStore({
   theme: safeStorageGet('keel_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
-  lang: safeStorageGet('keel_lang') || 'zh',
+  lang: detectInitialLang(),
   sidebarCollapsed: safeStorageGet('keel_sidebar_collapsed') === '1',
   chartRange: safeStorageGet('keel_chart_range') || '1h',
   auth: { initialized: false, authenticated: false },

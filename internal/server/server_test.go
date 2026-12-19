@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -513,6 +514,138 @@ func TestStaticAssetETagFastPath(t *testing.T) {
 	}
 	if recHead.Body.Len() != 0 {
 		t.Fatalf("HEAD must have empty body, got %d bytes", recHead.Body.Len())
+	}
+}
+
+func TestPR5FilesParityAndBilingualCatalog(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+	sess, csrf := setupAdmin(t, h, "")
+
+	// Seed two files inside notes/
+	for _, fn := range []string{"a.txt", "b.txt"} {
+		rec, _ := doJSON(t, h, http.MethodPut, "/api/v1/files/content", map[string]string{
+			"path": "notes/" + fn, "content": "hello " + fn,
+		}, sess, csrf, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("seed %s failed: %d %s", fn, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Batch soft-delete -> hidden from listing -> appears in trash -> restore
+	rec, resp := doJSON(t, h, http.MethodPost, "/api/v1/files/batch", map[string]any{
+		"root": "data", "action": "delete", "paths": []string{"notes/a.txt"},
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("batch delete failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/files/trash?root=data", nil, sess, "", "")
+	if rec.Code != http.StatusOK || !strings.Contains(string(resp.Data), "notes/a.txt") {
+		t.Fatalf("trash list missing notes/a.txt: %d %s", rec.Code, rec.Body.String())
+	}
+	var trash []struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(resp.Data, &trash)
+	if len(trash) != 1 {
+		t.Fatalf("expected 1 trash item, got %d", len(trash))
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/files/trash/restore", map[string]string{
+		"root": "data", "id": trash[0].ID,
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("trash restore failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// .keel-trash hidden from root listing and cannot be read directly
+	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/files?root=data", nil, sess, "", "")
+	if rec.Code != http.StatusOK || strings.Contains(string(resp.Data), ".keel-trash") {
+		t.Fatalf(".keel-trash must be hidden from root listing: %s", rec.Body.String())
+	}
+	rec, _ = doJSON(t, h, http.MethodGet, "/api/v1/files/content?root=data&path=.keel-trash/x", nil, sess, "", "")
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("direct trash read must return 403, got %d", rec.Code)
+	}
+
+	// Soft-delete again then empty trash
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/files/batch", map[string]any{
+		"root": "data", "action": "delete", "paths": []string{"notes/a.txt"},
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("batch delete 2 failed: %d", rec.Code)
+	}
+	rec, _ = doJSON(t, h, http.MethodDelete, "/api/v1/files/trash?root=data", nil, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty trash failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Archive (.zip and .tar.gz) & extract round-trip
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/files/archive", map[string]any{
+		"root": "data", "paths": []string{"notes/b.txt"}, "output": "notes/bundle.tar.gz",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("archive tar.gz failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/files/extract", map[string]any{
+		"root": "data", "path": "notes/bundle.tar.gz", "dest": "notes/unpacked",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("extract tar.gz failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(srv.Store().DataDir(), "notes", "unpacked", "b.txt")); err != nil || string(got) != "hello b.txt" {
+		t.Fatalf("extracted content mismatch: got=%q err=%v", string(got), err)
+	}
+
+	// Zip-slip entry ("../evil.txt") MUST be rejected with 403
+	evilZipPath := filepath.Join(srv.Store().DataDir(), "notes", "evil.zip")
+	evilFile, err := os.Create(evilZipPath)
+	if err != nil {
+		t.Fatalf("create evil.zip: %v", err)
+	}
+	zw := zip.NewWriter(evilFile)
+	w, _ := zw.Create("../evil.txt")
+	_, _ = w.Write([]byte("pwned"))
+	_ = zw.Close()
+	_ = evilFile.Close()
+	rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/files/extract", map[string]any{
+		"root": "data", "path": "notes/evil.zip", "dest": "notes/unpacked2",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusForbidden || resp.Error.Code != "path_escape" {
+		t.Fatalf("zip-slip must return 403 path_escape, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// SSRF-blocked remote fetch (loopback + cloud metadata)
+	for _, badURL := range []string{"http://127.0.0.1:80/secret", "http://169.254.169.254/latest/meta-data/"} {
+		rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/files/fetch", map[string]string{
+			"root": "data", "url": badURL, "dest": "notes/fetched.bin",
+		}, sess, csrf, "")
+		if rec.Code != http.StatusForbidden || resp.Error.Code != "ssrf_blocked" {
+			t.Fatalf("fetch %s expected 403 ssrf_blocked, got %d %s", badURL, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Bilingual catalog ?lang=en must return zero CJK characters in summary/description
+	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/apps?lang=en", nil, sess, "", "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("GET /api/v1/apps?lang=en failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var catResp struct {
+		Apps []struct {
+			ID          string `json:"id"`
+			Summary     string `json:"summary"`
+			Description string `json:"description"`
+		} `json:"apps"`
+	}
+	_ = json.Unmarshal(resp.Data, &catResp)
+	if len(catResp.Apps) < 24 {
+		t.Fatalf("expected >= 24 apps in catalog, got %d", len(catResp.Apps))
+	}
+	for _, a := range catResp.Apps {
+		for _, r := range a.Summary + a.Description {
+			if r >= 0x4E00 && r <= 0x9FFF {
+				t.Fatalf("app %s leaked CJK char %q in lang=en mode", a.ID, r)
+			}
+		}
 	}
 }
 
