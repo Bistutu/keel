@@ -1,6 +1,6 @@
-# Keel MCP Server Guide (v1.1.0)
+# Keel MCP Server Guide (v1.1.2)
 
-Keel exposes **18 grouped MCP tools**, **6 static Resources**, **4 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`) on both local **stdio** (`keel mcp`) and **HTTP** (`POST /mcp`).
+Keel exposes **20 grouped MCP tools**, **6 static Resources**, **4 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`) on both local **stdio** (`keel mcp`) and **HTTP** (`POST /mcp`).
 
 All tool responses are compact JSON capped at **`32 KiB`** (setting `"truncated": true` when trimmed) so AI agent context windows remain clean. Max JSON-RPC request line size is `4 MiB`.
 
@@ -60,14 +60,14 @@ sequenceDiagram
 - Unauthorized tools are **hidden dynamically** from `tools/list`.
 - Direct `tools/call` attempts outside caller scope return `isError: true` with an explicit permission denial and an audit entry.
 
-## Scope Counts & Tool Matrix (18 Tools)
+## Scope Counts & Tool Matrix (20 Tools)
 
 | Caller Scope | Visible Tools | Included Capabilities |
 | :--- | :---: | :--- |
-| `read_only` | **15** | Inspection, probes, previews, `docker run` conversion, validation (zero mutations, secrets redacted) |
-| `read_sensitive` | **16** | Adds `keel_get_secret_env` (isolated from `propose_only`!) |
-| `propose_only` | **16** | Adds `keel_propose_change` (cannot read plaintext `.env`, cannot approve or mutate host!) |
-| `operator` | **18** | All tools including `keel_get_secret_env`, `keel_propose_change`, and `keel_decide_plan` |
+| `read_only` | **17** | Inspection, probes, previews, `docker run` conversion, read-only DB/security status, validation (zero mutations, secrets redacted) |
+| `read_sensitive` | **18** | Adds `keel_get_secret_env` (isolated from `propose_only`!) |
+| `propose_only` | **18** | Adds `keel_propose_change` (cannot read plaintext `.env`, cannot approve or mutate host!) |
+| `operator` | **20** | All tools including `keel_get_secret_env`, `keel_propose_change`, and `keel_decide_plan` |
 
 | Tool | Required Scope | Actions / Key Arguments | Notes |
 | :--- | :--- | :--- | :--- |
@@ -79,6 +79,8 @@ sequenceDiagram
 | `keel_service` | `read_only` | `action`: `list \| get \| preview`, `name`, `op`, `service` | Status & rendered `systemd` unit preview |
 | `keel_catalog` | `read_only` | `action`: `list \| get \| render`, `id`, `category`, `query`, `values` | 24 bilingual offline Compose templates (secrets replaced w/ placeholders) |
 | `keel_certs` | `read_only` | `action`: `list \| get \| check`, `id`, `host`, `port` | Timeout-bounded TLS check (`netguard` SSRF guard!) |
+| `keel_database` | `read_only` | `action`: `drivers \| connections \| ping \| databases \| tables \| query_readonly` | Strictly read-only DB inspection; zero password exposure |
+| `keel_security` | `read_only` | `action`: `ssh \| ssh_keys \| fail2ban \| sessions \| toolbox \| hosts` | Read-only SSH/Fail2ban/host toolbox status |
 | `keel_firewall` | `read_only` | `action`: `get \| preview`, `state` | Shows `DOCKER-USER` guard, `protected_ports`, Deadman status |
 | `keel_files` | `read_only` | `action`: `list \| read \| search \| diff`, `path`, `query`, `start_line`, `end_line`, `proposed` | Hard-blocks `auth/`, `secrets/`, `*.env`, `*.key`, archives |
 | `keel_cron` | `read_only` | `action`: `list \| runs \| output \| explain`, `id`, `run_id`, `cron_expr`, `limit` | Run history, stdout/stderr, next fire times |

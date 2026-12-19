@@ -18,36 +18,39 @@
 
 </div>
 
-Keel **v1.1.0** 是一款轻量、无侵入、开源（**Apache-2.0**）的服务器运维控制面，打包为**单个静态 Go 二进制**（`CGO_ENABLED=0`，**零第三方 Go 依赖**，**零运行时 npm 依赖**）。内置严格 CSP 前端总计仅 **`125.1 KiB` gzipped**（启动壳 `52.4 KiB` + **17** 个按需懒加载 ES2022 视图，100% 中英双语并自动匹配 `navigator.language`）。所有站点、Compose 应用、systemd 服务、防火墙规则与计划任务均以人类可读的标准文件落盘——**随时停用或卸载 Keel，线上服务照常运行**。
+Keel **v1.1.2** 是一款轻量、无侵入、开源（**Apache-2.0**）的服务器运维控制面，打包为**单个静态 Go 二进制**（`CGO_ENABLED=0`，**零第三方 Go 依赖**，**零运行时 npm 依赖**）。内置严格 CSP 前端总计仅 **`125.1 KiB` gzipped**（启动壳 `52.4 KiB` + **17** 个按需懒加载 ES2022 视图，100% 中英双语并自动匹配 `navigator.language`）。所有站点、Compose 应用、systemd 服务、防火墙规则与计划任务均以人类可读的标准文件落盘——**随时停用或卸载 Keel，线上服务照常运行**。
 
 <div align="center">
 <table>
   <tr>
-    <td><img src="./docs/assets/overview-light.png" alt="Keel 总览（浅色）" width="460" /></td>
-    <td><img src="./docs/assets/backups-drift-dark.png" alt="Keel 漂移检测与版本时间线（深色）" width="460" /></td>
+    <td><img src="./docs/assets/overview-light.png" alt="Keel 总览（浅色）" width="310" /></td>
+    <td><img src="./docs/assets/acme-card-ui.png" alt="Keel 卡片式 UI 与 ACME 证书（v1.1.2）" width="310" /></td>
+    <td><img src="./docs/assets/backups-drift-dark.png" alt="Keel 漂移检测与版本时间线（深色）" width="310" /></td>
   </tr>
   <tr>
-    <td align="center"><sub>异常优先总览、分层监控与服务路由拓扑（浅色主题）</sub></td>
-    <td align="center"><sub>SSH 漂移检测、统一 Diff 与快照回滚时间线（深色主题）</sub></td>
+    <td align="center"><sub>总览、分层监控与服务关系（浅色）</sub></td>
+    <td align="center"><sub>现代化卡片式 UI 与 ACME 证书（v1.1.2）</sub></td>
+    <td align="center"><sub>SSH 漂移检测与版本回滚（深色）</sub></td>
   </tr>
 </table>
 </div>
 
 ## 为什么做 Keel？
 
-| 维度 | 传统面板 / 重型 PaaS | **Keel v1.1.0** |
+| 维度 | 传统面板 / 重型 PaaS | **Keel v1.1.2** |
 | :--- | :--- | :--- |
 | **真相源** | SQLite / Postgres 黑盒，难迁移 | **Config-as-Source**：标准文件 + 可选本地 Git 提交 |
 | **SSH 手改兼容** | 下次保存静默覆盖 | **SHA-256 漂移检测**，一键采纳或回滚 |
 | **变更安全** | 直接覆盖线上配置 | **Stage → 校验 → Diff v2 → 快照 → 原子替换** |
 | **防火墙防失联** | 易误封 SSH 锁死机器 | **真实 `nft`/`ufw`/`iptables` 驱动 + 受保护端口 + `DOCKER-USER` 防护链 + 60s Deadman 自动回滚** |
-| **AI / MCP 协作** | 请求内 `confirm: true` 自确认或仅托管容器 | **18 个分组工具 + 6 资源 + 4 模板 + 6 Prompt + 多步 LIFO 回滚审批队列** |
+| **AI / MCP 协作** | 请求内 `confirm: true` 自确认或仅托管容器 | **20 个分组工具 + 6 资源 + 4 模板 + 6 Prompt + 多步 LIFO 回滚审批队列** |
 | **运行时负担** | 依赖 PG / Redis / Flask / 重型前端构建 | **单静态 Go 二进制、0 外部依赖、`125.1 KiB` gz UI（启动壳 `52.4 KiB`）** |
 | **开源协议** | 常见 GPL/AGPL 强传染、商业混源或非 OSI | **纯 Apache-2.0** |
 
-## v1.1.0 核心特性
+## v1.1.2 核心特性
 
-- **极简 4 组导航与 17 个懒加载视图**：按 **Monitor / Deploy / System / Control** 分组（新增 **数据库** `#/databases` 与 **SSH 与安全** `#/security`），支持浅/深 Zinc + Teal 双主题、100% 中英双语（自动检测 `navigator.language`）、持久化外壳、`⌘K` 全局检索、`g *` 快捷键（`g k` 安全中心）与 `<=768px` 移动端卡片表格。
+- **现代化卡片式 UI 与去黑话导航（17 个懒加载视图）**：通透立体卡片视觉与自然简洁侧栏（`服务关系`/`网站`/`容器`/`系统服务`/`文件`/`终端`/`SSH 与安全`/`任务与备份`/`变更审核`/`管理`），浅/深 Zinc + Teal 双主题、100% 中英双语（自动检测 `navigator.language`）、`⌘K` 检索、`g *` 快捷键与 `<=768px` 移动端卡片表格。
+- **6 类内置计划任务**：原生支持 `shell`、`backup_site`、`backup_db`、`url_curl`、`clean_logs` 与 `renew_ssl`，状态文件与声明配置解耦并记录逐次运行输出。
 - **站点高级特性与访问统计**：真实 `caddy`/`nginx` 驱动（校验+重载失败自动回滚，缺少二进制诚实回退 `dryrun`），支持多上游负载均衡、重定向、IP 黑白名单、`basic_auth`、gzip 压缩、限流、自定义片段，以及混合 Nginx combined + Caddy JSON 访问分析（`internal/proxy/accesslog.go`）。
 - **ACME / Let's Encrypt v2 自动化证书**：纯标准库 RFC 8555 ES256 JWS 客户端（`internal/acme`），原生支持 `/.well-known/acme-challenge/{token}` HTTP-01、手动 DNS-01 与 Cloudflare 保险库令牌、续签日志、实时 `crypto/tls` 探测、PEM 导入与 ECDSA 自签发。
 - **数据库管理（`#/databases`，`internal/dbmgr`）**：支持 MySQL / MariaDB / PostgreSQL / Redis / SQLite，密码隔离进 `secrets/`，SQL/Redis 工作台默认只读，支持库级账号创建与 `0600` gzip + SHA-256 导出备份（缺失客户端时诚实回退提示）。
@@ -55,7 +58,7 @@ Keel **v1.1.0** 是一款轻量、无侵入、开源（**Apache-2.0**）的服�
 - **SSH 加固、Fail2ban 与系统工具箱（`#/security`，`internal/syssec`）**：`sshd_config` Diff/备份/`sshd -t` 校验、`authorized_keys` 增删、Fail2ban 状态与解封、活跃会话、`/etc/hosts` Diff 编辑及 Hostname/DNS/Timezone/Swap/Kernel 工具箱。
 - **文件管理器完整对标**：多选批量复制/移动/压缩（`.tar.gz`/`.zip`）、`.keel-trash` 回收站恢复/清空、防 tar-slip/zip-slip 安全解压、防 SSRF 远程 URL 拉取、符号链接隔离、`409 revision_conflict` 冲突保护与 32 MiB 上传上限。
 - **纯 Go Linux PTY 与快捷命令片段**：零 CGO 原生 Linux PTY（`pty_linux.go`），非 Linux 主机优雅回退 `pipe` 模式（通过 `/api/v1/meta/capabilities` 诚实报告 `pty_available`），内置快捷命令片段栏、白名单诊断与增量 SSE 日志流。
-- **真实防火墙、告警、MCP 与流式备份**：`nft`/`ufw`/`iptables`/`dryrun` 驱动与 60s Deadman 回滚，`1m`–`24h` 联动 SVG 图表与 Webhook/Slack/Discord/Telegram 告警（IP 锁定 SSRF 防护），**18 工具 MCP**（6 资源/4 模板/6 Prompt/LIFO 回滚），流式 `KEELENC2` 加密备份（兼容 `KEELENC1`），纯 JS 离线 TOTP 二维码与多用户 RBAC。
+- **真实防火墙、告警、MCP 与流式备份**：`nft`/`ufw`/`iptables`/`dryrun` 驱动与 60s Deadman 回滚，`1m`–`24h` 联动 SVG 图表与 Webhook/Slack/Discord/Telegram 告警（IP 锁定 SSRF 防护），**20 工具 MCP**（`17`/`18`/`18`/`20`，新增只读 `keel_database` 与 `keel_security`；6 资源/4 模板/6 Prompt/LIFO 回滚），流式 `KEELENC2` 加密备份（兼容 `KEELENC1`），纯 JS 离线 TOTP 二维码与多用户 RBAC。
 
 ## 快速开始
 

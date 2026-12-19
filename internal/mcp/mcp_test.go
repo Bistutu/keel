@@ -35,8 +35,25 @@ func setupTestMCP(t *testing.T) (*Server, *store.Store, *proxy.Manager, *runtime
 func TestMCPToolCountsAndScopeIsolation(t *testing.T) {
 	srv, st, pr, rt := setupTestMCP(t)
 
-	if len(allTools()) != 18 {
-		t.Fatalf("expected exactly 18 grouped tools, got %d", len(allTools()))
+	if len(allTools()) != 20 {
+		t.Fatalf("expected exactly 20 grouped tools, got %d", len(allTools()))
+	}
+	countForScope := func(scope string) int {
+		r, _ := srv.Dispatch([]byte(`{"jsonrpc":"2.0","id":99,"method":"tools/list"}`), auth.Identity{Scope: scope})
+		res := r.Result.(map[string]any)
+		return len(res["tools"].([]toolDef))
+	}
+	if c := countForScope(model.ScopeReadOnly); c != 17 {
+		t.Fatalf("read_only tools count: got %d, want 17", c)
+	}
+	if c := countForScope(model.ScopeReadSensitive); c != 18 {
+		t.Fatalf("read_sensitive tools count: got %d, want 18", c)
+	}
+	if c := countForScope(model.ScopeProposeOnly); c != 18 {
+		t.Fatalf("propose_only tools count: got %d, want 18", c)
+	}
+	if c := countForScope(model.ScopeOperator); c != 20 {
+		t.Fatalf("operator tools count: got %d, want 20", c)
 	}
 	_, _, err := rt.SaveStack(model.Stack{
 		Name:        "api",
@@ -126,5 +143,91 @@ func TestMCPToolCountsAndScopeIsolation(t *testing.T) {
 	resMap, _ := fResp.Result.(map[string]any)
 	if isErr, _ := resMap["isError"].(bool); !isErr {
 		t.Fatalf("expected keel_files to block auth/admin.json: %+v", fResp)
+	}
+}
+
+type mockDBProvider struct{}
+
+func (mockDBProvider) DriverStatus() map[string]bool { return map[string]bool{"sqlite": true} }
+func (mockDBProvider) ListConnections() (any, error) {
+	return []map[string]any{{"id": "c1", "engine": "sqlite", "has_password": false}}, nil
+}
+func (mockDBProvider) Ping(_ context.Context, connID string) (any, error) {
+	return map[string]any{"conn_id": connID, "ok": true}, nil
+}
+func (mockDBProvider) ListDatabases(_ context.Context, connID string) (any, error) {
+	return []string{"main"}, nil
+}
+func (mockDBProvider) ListTables(_ context.Context, connID, db string) (any, error) {
+	return []string{"users"}, nil
+}
+func (mockDBProvider) QueryReadOnly(_ context.Context, connID, db, query string, maxRows int) (any, error) {
+	return map[string]any{"rows": 1, "max_rows": maxRows, "query": query}, nil
+}
+
+type mockSecProvider struct{}
+
+func (mockSecProvider) SSHStatus(_ context.Context) (any, error) {
+	return map[string]any{"port": 22}, nil
+}
+func (mockSecProvider) SSHKeys() (any, error) { return []string{"ed25519"}, nil }
+func (mockSecProvider) Fail2BanStatus(_ context.Context) (any, error) {
+	return map[string]any{"active": false}, nil
+}
+func (mockSecProvider) ListSessions() (any, error) { return []string{"pts/0"}, nil }
+func (mockSecProvider) ToolboxStatus(_ context.Context) (any, error) {
+	return map[string]any{"timezone": "UTC"}, nil
+}
+func (mockSecProvider) ListHosts() (any, error) { return []string{"127.0.0.1 localhost"}, nil }
+
+func TestMCPDatabaseAndSecurityTools(t *testing.T) {
+	srv, _, _, _ := setupTestMCP(t)
+	ro := auth.Identity{Kind: "token", TokenName: "reader", Scope: model.ScopeReadOnly}
+
+	// Unconfigured graceful fallback.
+	for _, msg := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"drivers"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"ssh"}}}`,
+	} {
+		resp, _ := srv.Dispatch([]byte(msg), ro)
+		rm := resp.Result.(map[string]any)
+		if isErr, _ := rm["isError"].(bool); !isErr {
+			t.Fatalf("expected not configured error for %s, got %+v", msg, resp)
+		}
+		txt := rm["content"].([]map[string]any)[0]["text"].(string)
+		if !strings.Contains(txt, "not configured") {
+			t.Fatalf("expected 'not configured', got %q", txt)
+		}
+	}
+
+	srv.SetDatabase(mockDBProvider{})
+	srv.SetSecurity(mockSecProvider{})
+
+	for _, tc := range []struct {
+		payload string
+		want    string
+	}{
+		{`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"drivers"}}}`, `"sqlite":true`},
+		{`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"connections"}}}`, `"id":"c1"`},
+		{`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"ping","conn_id":"c1"}}}`, `"ok":true`},
+		{`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"databases","conn_id":"c1"}}}`, `"main"`},
+		{`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"tables","conn_id":"c1","db":"main"}}}`, `"users"`},
+		{`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"query_readonly","conn_id":"c1","db":"main","query":"SELECT 1","max_rows":25}}}`, `"max_rows":25`},
+		{`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"ssh"}}}`, `"port":22`},
+		{`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"ssh_keys"}}}`, `"ed25519"`},
+		{`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"fail2ban"}}}`, `"active":false`},
+		{`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"sessions"}}}`, `"pts/0"`},
+		{`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"toolbox"}}}`, `"UTC"`},
+		{`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"hosts"}}}`, `"127.0.0.1 localhost"`},
+	} {
+		resp, _ := srv.Dispatch([]byte(tc.payload), ro)
+		rm := resp.Result.(map[string]any)
+		if isErr, _ := rm["isError"].(bool); isErr {
+			t.Fatalf("unexpected error for %s: %+v", tc.payload, rm)
+		}
+		txt := rm["content"].([]map[string]any)[0]["text"].(string)
+		if !strings.Contains(txt, tc.want) {
+			t.Fatalf("expected %q in %q", tc.want, txt)
+		}
 	}
 }

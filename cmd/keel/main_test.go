@@ -234,7 +234,7 @@ func TestCLIWorkflowAndMCPStdio(t *testing.T) {
 		t.Fatalf("rollback failed: %v (%s)", err, stderr)
 	}
 
-	// 11. MCP stdio scope counts (read_only=15, propose_only=16, operator=18), resources (6), prompts (6), catalog + propose_change
+	// 11. MCP stdio scope counts (read_only=17, propose_only=18, operator=20), resources (6), prompts (6), catalog + propose_change
 	countTools := func(scope string) int {
 		in := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"cli-test","version":"1.0"}}}`,
@@ -258,14 +258,14 @@ func TestCLIWorkflowAndMCPStdio(t *testing.T) {
 		}
 		return len(r.Result.Tools)
 	}
-	if c := countTools(model.ScopeReadOnly); c != 15 {
-		t.Fatalf("read_only tools count: got %d, want 15", c)
+	if c := countTools(model.ScopeReadOnly); c != 17 {
+		t.Fatalf("read_only tools count: got %d, want 17", c)
 	}
-	if c := countTools(model.ScopeProposeOnly); c != 16 {
-		t.Fatalf("propose_only tools count: got %d, want 16", c)
+	if c := countTools(model.ScopeProposeOnly); c != 18 {
+		t.Fatalf("propose_only tools count: got %d, want 18", c)
 	}
-	if c := countTools(model.ScopeOperator); c != 18 {
-		t.Fatalf("operator tools count: got %d, want 18", c)
+	if c := countTools(model.ScopeOperator); c != 20 {
+		t.Fatalf("operator tools count: got %d, want 20", c)
 	}
 
 	mcpInput := strings.Join([]string{

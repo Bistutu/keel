@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Keel — Transparent, Reversible, Agent-Ready Server Control Plane</title>
-  <meta name="description" content="A zero-dependency, Apache-2.0 server control plane shipped as a single static Go binary. 125.1 KiB gz UI (17 views), 24 offline apps, DB manager, ACME v2, SSH/Fail2ban, and 18-tool MCP." />
+  <meta name="description" content="A zero-dependency, Apache-2.0 server control plane shipped as a single static Go binary. 125.1 KiB gz UI (17 views), 24 offline apps, DB manager, ACME v2, SSH/Fail2ban, 6 cron types & 20-tool MCP." />
   <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
   <link rel="stylesheet" href="./style.css" />
 </head>
@@ -28,10 +28,10 @@
 
   <main id="top">
     <section class="hero container">
-      <div class="pill">v1.1.0 · Apache-2.0 · 0 External Dependencies · 125.1 KiB gz UI</div>
+      <div class="pill">v1.1.2 · Apache-2.0 · 0 External Dependencies · 125.1 KiB gz UI</div>
       <h1 data-i18n="heroTitle">Transparent. Reversible. Agent-ready.</h1>
       <p class="lead" data-i18n="heroSub">
-        A single static Go server control plane with 17 lazy-loaded views (52.4 KiB gz boot shell) where every site, Compose stack, database, systemd unit, and firewall rule stays transparent and reversible on disk.
+        A single static Go server control plane with 17 elevated-card lazy views (52.4 KiB gz boot shell) where every site, Compose stack, database, cron job, and firewall rule stays clear, reversible, and jargon-free on disk.
       </p>
       <div class="cta-row">
         <a class="btn primary" href="#quickstart" data-i18n="ctaStart">Quick Start</a>
@@ -40,8 +40,8 @@
 
       <div class="shot-grid">
         <figure class="shot">
-          <img src="./assets/overview-light.png" alt="Keel Overview in Light Theme" />
-          <figcaption data-i18n="capLight">Exception-first Overview, tiered charts &amp; topology (Light)</figcaption>
+          <img src="./assets/acme-card-ui.png" alt="Keel Elevated Card UI and ACME Certificates" />
+          <figcaption data-i18n="capLight">Elevated card UI &amp; ACME / Let's Encrypt v2 (v1.1.2)</figcaption>
         </figure>
         <figure class="shot">
           <img src="./assets/backups-drift-dark.png" alt="Keel Drift & Revisions in Dark Theme" />
@@ -62,8 +62,8 @@
           <p data-i18n="f2">MySQL/MariaDB/Postgres/Redis/SQLite manager with vaulted passwords, read-only default workbench, gzip SHA-256 dumps, docker run converter &amp; 24 bilingual templates.</p>
         </article>
         <article class="card">
-          <h3>AI Proposals (18-Tool MCP)</h3>
-          <p data-i18n="f3">18 grouped tools, 6 Resources, 4 URI templates &amp; 6 Prompts over stdio and HTTP. Multi-step plans support 24h TTL, confirm_high_risk, and LIFO rollback.</p>
+          <h3>AI Proposals (20-Tool MCP)</h3>
+          <p data-i18n="f3">20 grouped tools (incl. read-only database &amp; security), 6 Resources, 4 URI templates &amp; 6 Prompts over stdio/HTTP with 24h TTL and LIFO rollback.</p>
         </article>
         <article class="card">
           <h3>SSH, Fail2ban &amp; Firewall</h3>
@@ -88,7 +88,7 @@
             <tr>
               <th>Dimension</th>
               <th>Legacy / Heavy Panels</th>
-              <th class="hi">Keel v1.1.0</th>
+              <th class="hi">Keel v1.1.2</th>
             </tr>
           </thead>
           <tbody>
@@ -96,7 +96,7 @@
             <tr><td>Source of truth</td><td>Opaque DB; panel lock-in</td><td class="hi">Plain files + secrets vault + optional Git</td></tr>
             <tr><td>SSH manual edits</td><td>Silently overwritten</td><td class="hi">SHA-256 drift detection + one-click adopt</td></tr>
             <tr><td>Firewall safety</td><td>Easy to lock out SSH</td><td class="hi">Real nft/ufw/iptables + protected ports + 60s Deadman</td></tr>
-            <tr><td>AI / MCP security</td><td>Self-confirmed tool calls or container hosting</td><td class="hi">18 scoped tools + 6 resources + LIFO batch approval</td></tr>
+            <tr><td>AI / MCP security</td><td>Self-confirmed tool calls or container hosting</td><td class="hi">20 scoped tools + 6 resources + LIFO batch approval</td></tr>
             <tr><td>License</td><td>GPL, AGPL, proprietary split, or non-OSI</td><td class="hi">Pure Apache-2.0</td></tr>
           </tbody>
         </table>
@@ -139,7 +139,7 @@ make build
   </main>
 
   <footer class="footer container">
-    <span>Keel v1.1.0 · Apache License 2.0</span>
+    <span>Keel v1.1.2 · Apache License 2.0</span>
     <div class="links">
       <a href="https://github.com/Bistutu/keel/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noreferrer">Architecture</a>
       <a href="https://github.com/Bistutu/keel/blob/main/docs/API.md" target="_blank" rel="noreferrer">API</a>

@@ -18,36 +18,39 @@ A zero-lock-in, zero-dependency open-source server control plane for humans and 
 
 </div>
 
-Keel **v1.1.0** is a lightweight, non-intrusive server control panel shipped as a **single static Go binary** (`CGO_ENABLED=0`, **zero third-party Go dependencies**, **zero runtime npm dependencies**). Its strict-CSP embedded UI weighs **`125.1 KiB` gzipped total** (`52.4 KiB` boot shell + **17** lazy-loaded ES2022 views, 100% EN/ZH parity with `navigator.language` auto-detect). Every site, Compose stack, systemd unit, firewall rule, and scheduled task lives as plain human-readable files on disk — **uninstall Keel anytime and your services keep running**.
+Keel **v1.1.2** is a lightweight, non-intrusive server control panel shipped as a **single static Go binary** (`CGO_ENABLED=0`, **zero third-party Go dependencies**, **zero runtime npm dependencies**). Its strict-CSP embedded UI weighs **`125.1 KiB` gzipped total** (`52.4 KiB` boot shell + **17** lazy-loaded ES2022 views, 100% EN/ZH parity with `navigator.language` auto-detect). Every site, Compose stack, systemd unit, firewall rule, and scheduled task lives as plain human-readable files on disk — **uninstall Keel anytime and your services keep running**.
 
 <div align="center">
 <table>
   <tr>
-    <td><img src="./docs/assets/overview-light.png" alt="Keel Overview (Light)" width="460" /></td>
-    <td><img src="./docs/assets/backups-drift-dark.png" alt="Keel Drift & Revisions (Dark)" width="460" /></td>
+    <td><img src="./docs/assets/overview-light.png" alt="Keel Overview (Light)" width="310" /></td>
+    <td><img src="./docs/assets/acme-card-ui.png" alt="Keel Elevated Card UI & ACME (v1.1.2)" width="310" /></td>
+    <td><img src="./docs/assets/backups-drift-dark.png" alt="Keel Drift & Revisions (Dark)" width="310" /></td>
   </tr>
   <tr>
-    <td align="center"><sub>Exception-first Overview, Tiered Metrics &amp; Service Topology (Light)</sub></td>
-    <td align="center"><sub>SSH Drift Detection, Unified Diff &amp; Revision Timeline (Dark)</sub></td>
+    <td align="center"><sub>Overview, Tiered Metrics &amp; Topology (Light)</sub></td>
+    <td align="center"><sub>Elevated Card UI &amp; ACME / Certs (v1.1.2)</sub></td>
+    <td align="center"><sub>SSH Drift Detection &amp; Revisions (Dark)</sub></td>
   </tr>
 </table>
 </div>
 
 ## Why Keel?
 
-| Dimension | Legacy Panels / Heavy PaaS | **Keel v1.1.0** |
+| Dimension | Legacy Panels / Heavy PaaS | **Keel v1.1.2** |
 | :--- | :--- | :--- |
 | **Source of truth** | Opaque SQLite / Postgres DB; hard to migrate | **Config-as-Source**: plain files + optional local Git sync |
 | **Manual SSH edits** | Silently overwritten on next save | **SHA-256 drift detection** with one-click Adopt or Rollback |
 | **Change safety** | Direct overwrite in place | **Stage → Validate → Diff v2 → Snapshot → Atomic Rename** |
 | **Firewall lock-out** | Easy to cut off SSH permanently | **Real `nft`/`ufw`/`iptables` drivers + Protected ports + `DOCKER-USER` guard + 60s Deadman rollback** |
-| **AI / MCP workflow** | Request-level `confirm: true` or external hosting | **18 grouped tools + 6 Resources + 4 URI templates + 6 Prompts + LIFO batch rollback** |
+| **AI / MCP workflow** | Request-level `confirm: true` or external hosting | **20 grouped tools + 6 Resources + 4 URI templates + 6 Prompts + LIFO batch rollback** |
 | **Footprint** | PG / Redis / Flask / heavy SPA bundle | **Single static Go binary, `0` Go/npm deps, `125.1 KiB` gz UI (`52.4 KiB` boot shell)** |
 | **License** | Often GPL, AGPL, proprietary split, or non-OSI | **Pure Apache-2.0** |
 
-## What's in v1.1.0
+## What's in v1.1.2
 
-- **Minimalist 4-Group UI (17 Lazy Views)**: Reorganized into calm **Monitor / Deploy / System / Control** groups (adding **Databases** `#/databases` and **SSH & Security** `#/security`) with Light & Dark Zinc + Teal themes, 100% EN / 中文 parity (`navigator.language` auto-detect), persistent shell, `⌘K` live search palette, `g *` keyboard chords (`g k` Security), and responsive `<=768px` card tables.
+- **Elevated Card UI & Minimalist Copy (17 Lazy Views)**: Clean elevated card aesthetic with natural jargon-free sidebar labels (`服务关系`/`网站`/`容器`/`系统服务`/`文件`/`终端`/`SSH 与安全`/`任务与备份`/`变更审核`/`管理`), Light & Dark Zinc + Teal themes, 100% EN / 中文 parity (`navigator.language` auto-detect), `⌘K` search, `g *` chords, and `<=768px` card tables.
+- **6 Built-In Cron Task Types**: First-class `shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, and `renew_ssl` tasks with declarative state separation and per-run JSONL output history.
 - **Sites, Reverse Proxy Parity & Access Stats**: Real `caddy` / `nginx` drivers (`validate` + `reload` with auto-rollback on error and honest `dryrun` fallback), multi-upstream LB, redirects, IP allow/deny, `basic_auth`, gzip compression, rate-limiting, custom snippets, and mixed Nginx combined + Caddy JSON access analytics (`internal/proxy/accesslog.go`).
 - **ACME / Let's Encrypt v2 & SSL/TLS Certs**: Pure-stdlib RFC 8555 ES256 JWS client (`internal/acme`) with native `/.well-known/acme-challenge/{token}` HTTP-01, manual DNS-01 + Cloudflare vault token, renewal logs, live `crypto/tls` expiry inspection, PEM import, and ECDSA self-signed generation.
 - **Database Manager (`#/databases`, `internal/dbmgr`)**: MySQL / MariaDB / PostgreSQL / Redis / SQLite with vaulted passwords, read-only SQL/Redis workbench by default, DB-scoped user creation, `0600` gzip + SHA-256 dumps, and honest CLI fallback when client binaries are absent.
@@ -56,7 +59,7 @@ Keel **v1.1.0** is a lightweight, non-intrusive server control panel shipped as 
 - **File Manager Parity**: Multi-select batch copy/move/compress (`.tar.gz`/`.zip`), `.keel-trash` soft-delete/restore/empty, tar-slip/zip-slip safe extract, SSRF-guarded remote URL fetch, symlink jail, `409 revision_conflict` writes, and 32 MiB bounded uploads.
 - **Pure-Go Linux PTY & Quick Command Snippets**: Zero-CGO native Linux PTY (`pty_linux.go`) with graceful `pipe` fallback on non-Linux hosts (`pty_available` reported honestly via `/api/v1/meta/capabilities`), Quick Command Snippets bar, allow-list diagnostic console, and delta SSE log streaming.
 - **Real Firewall, Alerts & Tiered Telemetry**: Pluggable `nftables` / `ufw` / `iptables` / `dryrun` drivers with hooked `keel_docker_guard`, IPv6 `ip6 saddr`, 60s Deadman auto-rollback, interactive SVG charts (`1m`–`24h`), processes & OS updates (`apt`/`dnf`/`apk`), and **Webhook / Slack / Discord / Telegram** alerts with IP-pinned SSRF protection.
-- **AI-Native MCP & Streaming Backups**: Dual transport (`keel mcp` + `POST /mcp`, protocol negotiation `2024-11-05`/`2025-03-26`/`2025-06-18`), **18 scoped tools** (`15`/`16`/`16`/`18`), **6 Resources**, **4 URI templates**, **6 Prompts**, multi-step `steps[]` LIFO rollback, streaming `KEELENC2` AES-256-GCM backups (reads `KEELENC1`), drift-free cron history, `secrets/` vault, `KEEL_SETUP_TOKEN`, `sessionOnly` routes, pure-JS TOTP QR, and multi-user RBAC.
+- **AI-Native MCP & Streaming Backups**: Dual transport (`keel mcp` + `POST /mcp`, protocol negotiation `2024-11-05`/`2025-03-26`/`2025-06-18`), **20 scoped tools** (`17`/`18`/`18`/`20`, adding read-only `keel_database` & `keel_security`), **6 Resources**, **4 URI templates**, **6 Prompts**, multi-step `steps[]` LIFO rollback, streaming `KEELENC2` AES-256-GCM backups (reads `KEELENC1`), drift-free cron history, `secrets/` vault, `KEEL_SETUP_TOKEN`, `sessionOnly` routes, pure-JS TOTP QR, and multi-user RBAC.
 
 ## Quick Start
 
@@ -99,7 +102,7 @@ Open `http://127.0.0.1:8090` to create your administrator account (no weak defau
 }
 ```
 
-See [docs/MCP.md](./docs/MCP.md) for HTTP Bearer token setup, all **18 tools**, **6 Resources**, **4 URI templates**, and **6 Prompts**.
+See [docs/MCP.md](./docs/MCP.md) for HTTP Bearer token setup, all **20 tools**, **6 Resources**, **4 URI templates**, and **6 Prompts**.
 
 ### Docker
 
@@ -158,7 +161,7 @@ keel version        [--verbose|--json]
 
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Config-as-Source layout, `secrets/` vault, drivers & atomic batch pipeline
 - [docs/API.md](./docs/API.md) — Complete REST, SSE & WebSocket API reference
-- [docs/MCP.md](./docs/MCP.md) — Dual-transport MCP guide (18 tools, 6 resources, 4 templates, 6 prompts)
+- [docs/MCP.md](./docs/MCP.md) — Dual-transport MCP guide (20 tools, 6 resources, 4 templates, 6 prompts)
 - [docs/SECURITY.md](./docs/SECURITY.md) — Threat model, `sessionOnly` boundaries, SSRF guard & honest limitations
 
 ## Contributing & License
