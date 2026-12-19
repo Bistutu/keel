@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Keel — Transparent, Reversible, Agent-Ready Server Control Plane</title>
-  <meta name="description" content="A zero-dependency, Apache-2.0 server control plane shipped as a single ~7 MB Go binary. Config-as-Source, atomic Diff & Deadman rollback, and human-approved MCP." />
+  <meta name="description" content="A zero-dependency, Apache-2.0 server control plane shipped as a single static Go binary. 100.8 KiB gz UI, Config-as-Source, real OS drivers with Deadman rollback, and 18-tool human-approved MCP." />
   <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
   <link rel="stylesheet" href="./style.css" />
 </head>
@@ -28,10 +28,10 @@
 
   <main id="top">
     <section class="hero container">
-      <div class="pill">v1.0.0 · Apache-2.0 · 0 External Dependencies</div>
+      <div class="pill">v1.0.1 · Apache-2.0 · 0 External Dependencies · 100.8 KiB gz UI</div>
       <h1 data-i18n="heroTitle">Transparent. Reversible. Agent-ready.</h1>
       <p class="lead" data-i18n="heroSub">
-        A single ~7 MB static Go server control plane where every site, Compose stack, systemd unit, and firewall rule stays as plain files on disk. Uninstall Keel anytime — your services keep running.
+        A single static Go server control plane with 15 lazy-loaded views (45.7 KiB gz boot shell) where every site, Compose stack, systemd unit, and firewall rule stays as plain files on disk. Uninstall Keel anytime — your services keep running.
       </p>
       <div class="cta-row">
         <a class="btn primary" href="#quickstart" data-i18n="ctaStart">Quick Start</a>
@@ -41,7 +41,7 @@
       <div class="shot-grid">
         <figure class="shot">
           <img src="./assets/overview-light.png" alt="Keel Overview in Light Theme" />
-          <figcaption data-i18n="capLight">Overview, sparklines &amp; service topology (Light)</figcaption>
+          <figcaption data-i18n="capLight">Exception-first Overview, tiered charts &amp; topology (Light)</figcaption>
         </figure>
         <figure class="shot">
           <img src="./assets/backups-drift-dark.png" alt="Keel Drift & Revisions in Dark Theme" />
@@ -54,28 +54,28 @@
       <h2 data-i18n="featHeading">Built to eliminate the pain of legacy panels</h2>
       <div class="cards">
         <article class="card">
-          <h3>Config-as-Source</h3>
-          <p data-i18n="f1">Every rule renders cleanly to Caddyfile, Nginx, compose.yaml, systemd, and nftables. Optional local Git sync tracks every change.</p>
+          <h3>Config-as-Source &amp; Real Drivers</h3>
+          <p data-i18n="f1">Renders clean Caddyfile, Nginx, compose.yaml, systemd, and nftables with real validate/reload drivers (honest dryrun fallback when absent) and optional Git sync.</p>
         </article>
         <article class="card">
-          <h3>Diff Before Apply</h3>
-          <p data-i18n="f2">Dry-run validation, Unified &amp; Side-by-Side Diff with line numbers, and an equivalent native commands drawer before mutating disk.</p>
+          <h3>Diff v2 &amp; Deadman Firewall</h3>
+          <p data-i18n="f2">Dry-run checks, Unified &amp; Side-by-Side Diff, equivalent native commands, nft/ufw/iptables drivers, DOCKER-USER guard, and 60s OS-level Deadman auto-rollback.</p>
         </article>
         <article class="card">
-          <h3>Deadman Firewall</h3>
-          <p data-i18n="f3">Protected SSH ports, optimistic concurrency, DOCKER-USER guard rules, and a persisted 60s auto-rollback timer if you lose connectivity.</p>
+          <h3>AI Proposals (18-Tool MCP)</h3>
+          <p data-i18n="f3">18 grouped tools, 6 Resources, 4 URI templates &amp; 6 Prompts over stdio and HTTP. Multi-step plans support 24h TTL, confirm_high_risk, and LIFO rollback.</p>
         </article>
         <article class="card">
-          <h3>AI Proposals (MCP)</h3>
-          <p data-i18n="f4">13 concise tools over stdio &amp; HTTP. AI agents use propose_only tokens to submit reviewable Change Plans — never silent prod mutations.</p>
+          <h3>Docker Explorer &amp; App Store</h3>
+          <p data-i18n="f4">Containers, images, volumes, networks, pure-Go docker run → Compose converter, and 16 offline embedded self-hosted templates with masked .env secrets.</p>
         </article>
         <article class="card">
-          <h3>SSH Drift Reconciliation</h3>
-          <p data-i18n="f5">Edited a file directly over SSH? Keel detects the SHA-256 mismatch and lets you adopt it into history or roll back cleanly.</p>
+          <h3>Monitoring, Certs &amp; Alerts</h3>
+          <p data-i18n="f5">Synced 1m–24h SVG charts, processes &amp; OS updates, SSL/TLS expiry inspection, PEM/self-signed certs, and Webhook/Slack/Discord/Telegram alerts with SSRF guard.</p>
         </article>
         <article class="card">
-          <h3>Encrypted Backups &amp; Restore</h3>
-          <p data-i18n="f6">Pure-stdlib tar.gz and AES-256-GCM archives, dry-run restore preview, automatic pre-restore safety snapshot, and 5-field cron pruning.</p>
+          <h3>Files, Terminal &amp; KEELENC2</h3>
+          <p data-i18n="f6">Symlink-jailed File Manager, delta SSE logs, allow-list console + gated pipe-mode WS shell (pty_available: false), streaming AES-256-GCM backups &amp; cron run history.</p>
         </article>
       </div>
     </section>
@@ -88,16 +88,16 @@
             <tr>
               <th>Dimension</th>
               <th>Legacy / Heavy Panels</th>
-              <th class="hi">Keel v1.0</th>
+              <th class="hi">Keel v1.0.1</th>
             </tr>
           </thead>
           <tbody>
-            <tr><td>Runtime footprint</td><td>Postgres + Redis / Flask / 8 GB UI build</td><td class="hi">Single ~7 MB Go binary, 0 external deps</td></tr>
-            <tr><td>Source of truth</td><td>Opaque DB; panel lock-in</td><td class="hi">Plain files + optional Git (uninstall safely)</td></tr>
+            <tr><td>Runtime footprint</td><td>Postgres + Redis / Flask / heavy SPA bundle</td><td class="hi">Single static Go binary, 0 deps, 100.8 KiB gz UI</td></tr>
+            <tr><td>Source of truth</td><td>Opaque DB; panel lock-in</td><td class="hi">Plain files + secrets vault + optional Git</td></tr>
             <tr><td>SSH manual edits</td><td>Silently overwritten</td><td class="hi">SHA-256 drift detection + one-click adopt</td></tr>
-            <tr><td>Firewall safety</td><td>Easy to lock out SSH</td><td class="hi">Whitelist + optimistic lock + 60s Deadman rollback</td></tr>
-            <tr><td>AI / MCP security</td><td>Self-confirmed tool calls or container hosting</td><td class="hi">13 scoped tools + human Diff approval queue</td></tr>
-            <tr><td>License</td><td>GPL, source-available split, or non-OSI</td><td class="hi">Pure Apache-2.0</td></tr>
+            <tr><td>Firewall safety</td><td>Easy to lock out SSH</td><td class="hi">Real nft/ufw/iptables + protected ports + 60s Deadman</td></tr>
+            <tr><td>AI / MCP security</td><td>Self-confirmed tool calls or container hosting</td><td class="hi">18 scoped tools + 6 resources + LIFO batch approval</td></tr>
+            <tr><td>License</td><td>GPL, AGPL, proprietary split, or non-OSI</td><td class="hi">Pure Apache-2.0</td></tr>
           </tbody>
         </table>
       </div>
@@ -108,18 +108,19 @@
       <div class="code-card">
         <div class="code-head">
           <span>Shell</span>
-          <button class="btn-sm" type="button" data-copy="git clone https://github.com/Bistutu/keel.git && cd keel && make build && ./dist/keel serve --data ./data">Copy</button>
+          <button class="btn-sm" type="button" data-copy="git clone https://github.com/Bistutu/keel.git && cd keel && make build && ./dist/keel doctor --data ./data && ./dist/keel serve --data ./data">Copy</button>
         </div>
         <pre><code>git clone https://github.com/Bistutu/keel.git
 cd keel
 make build
 ./dist/keel seed --data ./data      # optional demo data
+./dist/keel doctor --data ./data    # inspect drivers &amp; permissions
 ./dist/keel serve --data ./data     # binds 127.0.0.1:8090 by default</code></pre>
       </div>
     </section>
 
     <section id="mcp" class="section container">
-      <h2 data-i18n="mcpHeading">Connect Claude Code, Cursor, or Codex</h2>
+      <h2 data-i18n="mcpHeading">Connect Claude Code, Cursor, Codex, or Antigravity</h2>
       <div class="code-card">
         <div class="code-head">
           <span>mcp.json (propose_only)</span>
@@ -138,9 +139,10 @@ make build
   </main>
 
   <footer class="footer container">
-    <span>Keel · Apache License 2.0</span>
+    <span>Keel v1.0.1 · Apache License 2.0</span>
     <div class="links">
       <a href="https://github.com/Bistutu/keel/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noreferrer">Architecture</a>
+      <a href="https://github.com/Bistutu/keel/blob/main/docs/API.md" target="_blank" rel="noreferrer">API</a>
       <a href="https://github.com/Bistutu/keel/blob/main/docs/MCP.md" target="_blank" rel="noreferrer">MCP</a>
       <a href="https://github.com/Bistutu/keel/blob/main/docs/SECURITY.md" target="_blank" rel="noreferrer">Security</a>
       <a href="https://github.com/Bistutu/keel/releases" target="_blank" rel="noreferrer">Releases</a>

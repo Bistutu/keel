@@ -1,24 +1,214 @@
-# Keel REST API Reference
+# Keel REST, SSE & WebSocket API Reference (v1.0.1)
 
 Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protected `POST /mcp`).
 
-Envelope:
-- Success: `{"ok": true, "data": ...}` (always proper HTTP 2xx)
-- Error: `{"ok": false, "error": {"code": "...", "message": "..."}}` (always proper HTTP 4xx/5xx)
+## Envelope & Status Codes
 
-Mutations using cookie auth require header `X-Keel-CSRF: <csrf_token>`. Bearer tokens (`Authorization: Bearer keel_...`) bypass CSRF and enforce scopes: `read_only`, `read_sensitive`, `propose_only`, `operator`.
+- **Success**: `{"ok": true, "data": ...}` (HTTP `2xx`)
+- **Error**: `{"ok": false, "error": {"code": "...", "message": "..."}}` (HTTP `4xx` / `5xx`)
+- Common conflict/guard codes: `401 unauthorized`, `403 forbidden`, `403 setup_token_invalid`, `403 high_risk_confirmation_required`, `409 rule_stale`, `409 plan_conflict`, `409 revision_conflict`, `410 plan_expired`, `429 rate_limited` (with `Retry-After`).
 
-## Key Route Groups
-- **Auth**: `GET /auth/status`, `POST /auth/setup`, `POST /auth/login`, `POST /auth/logout`, `POST /auth/totp/{setup,verify,disable}`, `POST /auth/password`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others`
-- **Tokens**: `GET/POST /tokens`, `DELETE /tokens/{id}`
-- **Overview, Host & Topology**: `GET /overview`, `GET /host/metrics`, `GET /host/history`, `GET /topology`
-- **Sites**: `GET/POST /sites`, `POST /sites/preview`, `GET/PUT/DELETE /sites/{name}`, `POST /sites/{name}/probe`, `GET /sites/{name}/revisions`
-- **Stacks**: `GET/POST /stacks`, `POST /stacks/preview`, `GET/PUT/DELETE /stacks/{name}`, `POST /stacks/{name}/{action,adopt}`, `GET /stacks/{name}/env` (`read_sensitive`)
-- **Services**: `GET/POST /services`, `POST /services/preview`, `GET/PUT/DELETE /services/{name}`, `POST /services/{name}/action`
-- **Firewall**: `GET/PUT /firewall`, `POST /firewall/{preview,confirm,rollback}`
-- **Plans**: `GET/POST /plans` (`POST` requires `propose_only`), `GET /plans/{id}`, `POST /plans/{id}/{approve,reject}` (`operator`)
-- **Revisions & Drift & Audit**: `GET /revisions`, `GET /revisions/{id}`, `GET /revisions/{id}/diff`, `POST /revisions/{id}/rollback`, `GET /drift`, `POST /drift/adopt`, `GET /audit`
-- **Backups & Schedules**: `GET/PUT /backups/policies`, `GET /backups/archives`, `POST /backups/run`, `GET /backups/archives/{id}/download`, `POST /backups/archives/{id}/{verify,restore-preview,restore}`, `DELETE /backups/archives/{id}`, `GET/POST /schedules`, `PUT/DELETE /schedules/{id}`, `POST /schedules/{id}/run`
-- **Files (jailed)**: `GET /files`, `GET/PUT /files/content`, `POST /files/preview`
-- **Logs & Console**: `GET /logs/tail`, `GET /logs/stream` (SSE), `POST /console/exec` (session-only; read-only allow-list unless `--allow-shell`)
-- **Settings**: `GET/PUT /settings`
+## Auth, CSRF & `sessionOnly` Boundaries
+
+- **Cookie auth**: Mutations (including `POST /api/v1/auth/logout`) require header `X-Keel-CSRF: <csrf_token>`.
+- **Bearer API tokens** (`Authorization: Bearer keel_...`): Bypass CSRF and enforce scopes (`read_only` < `read_sensitive` / `propose_only` < `operator`).
+- **`sessionOnly` routes** reject Bearer tokens (even `operator` scope) and require an interactive browser session. Marked **`[session]`** below.
+- Body size limits: `4 MiB` JSON default (`1 MiB` optional JSON), `32 MiB` for `POST /files/upload`, `2 MiB` text edit/read cap on `/files/content`.
+- Compression: Conditional gzip skips `/healthz`, SSE streams, WebSockets, `HEAD`, `204`/`304`, binary downloads, uploads, and exports.
+
+## Unauthenticated & Protocol Endpoints
+
+| Method | Path | Auth | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/healthz` | None | `{"ok":true,"status":"ok","version":"..."}` (un-gzipped, `no-store`) |
+| `POST` | `/mcp` | Bearer `keel_` token | MCP JSON-RPC 2.0 (see [MCP.md](./MCP.md)) |
+
+## Auth, Users & Tokens
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/auth/status` | Public | `{initialized, authenticated, user, role, totp_enabled, csrf_token, scope, bind_warning}` |
+| `POST` | `/auth/setup` | Public (if uninitialized) | Non-loopback bind requires `KEEL_SETUP_TOKEN` |
+| `POST` | `/auth/login` | Public | Bounded `LoginGuard(2048)` backoff; optional `totp_code` |
+| `POST` | `/auth/logout` | Cookie + CSRF | Invalidates current session |
+| `POST` | `/auth/totp/{setup,verify,disable}` | `operator` `[session]` | RFC 6238 TOTP with replay prevention |
+| `POST` | `/auth/password` | `operator` `[session]` | Rotates password & revokes active sessions |
+| `GET` | `/auth/sessions` | `operator` `[session]` | List active sessions |
+| `DELETE` | `/auth/sessions/{id}` | `operator` `[session]` | Revoke one session |
+| `POST` | `/auth/sessions/revoke-others` | `operator` `[session]` | Revoke all other sessions |
+| `GET` / `POST` | `/users` | `operator` `[session]` | Admin-only multi-user RBAC (`admin\|operator\|viewer`) |
+| `DELETE` | `/users/{username}` | `operator` `[session]` | Delete user |
+| `GET` / `POST` | `/tokens` | `operator` `[session]` | List or create scoped `keel_` API token (plaintext shown once) |
+| `DELETE` | `/tokens/{id}` | `operator` `[session]` | Revoke API token |
+
+## Overview, Metrics, Search & Topology
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/meta/capabilities` | `read_only` | Active OS drivers (`proxy`, `firewall`, `docker`, `systemctl`), `allow_shell`, `pty_available` (`false` in non-CGO pipe mode) |
+| `GET` | `/dashboard/snapshot` | `read_only` | Batched overview + topology + pending counts for instant load |
+| `GET` | `/metrics/history` | `read_only` | Tiered history (`1m`, `10m`, `1h`, `6h`, `24h`) |
+| `GET` | `/host/history` | `read_only` | Alias of `/metrics/history` |
+| `GET` | `/host/metrics` | `read_only` | Latest sampled `HostMetrics` |
+| `GET` | `/overview` | `read_only` | Cached host overview, attention queue, counts, recent audit |
+| `GET` | `/topology` | `read_only` | `Domain → Proxy → Upstream → Stack/Container/Service` graph enriched with TLS & probe status |
+| `GET` | `/search` | `read_only` | Unified global search across views, sites, stacks, services, plans, certs |
+
+## Sites & Reverse Proxy
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` / `POST` | `/sites` | `read_only` / `operator` | List or create site (writes JSON + rendered `Caddyfile`/`nginx/*.conf` in single batch) |
+| `POST` | `/sites/preview` | `read_only` | Validate, domain-conflict check, unified diff, dry-run & equivalent commands |
+| `GET` / `PUT` / `DELETE` | `/sites/{name}` | `read_only` / `operator` | Read, update, or delete site |
+| `POST` | `/sites/{name}/probe` | `read_only` | `netguard`-guarded upstream HTTP probe (metadata/link-local blocked) |
+| `GET` | `/sites/{name}/revisions` | `read_only` | Site revision history |
+
+## Compose Stacks & App Store
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` / `POST` | `/stacks` | `read_only` / `operator` | `.env` values always masked (`env_masked: true`) |
+| `POST` | `/stacks/preview` | `read_only` | Compose validation & unified diff |
+| `GET` / `PUT` / `DELETE` | `/stacks/{name}` | `read_only` / `operator` | Read, update, or delete stack |
+| `POST` | `/stacks/{name}/action` | `operator` | Lifecycle action (`up`, `down`, `restart`, `pull`) |
+| `POST` | `/stacks/{name}/adopt` | `operator` | Adopt manual SSH edit into revision history |
+| `GET` | `/stacks/{name}/env` | `read_sensitive` | Plaintext `.env` values; **audit-logged (`secret.read`) without values** |
+| `GET` | `/apps` | `read_only` | List 16 offline embedded Compose templates (`?category=...&q=...`) |
+| `GET` | `/apps/{id}` | `read_only` | Template metadata & typed `form_fields` |
+| `POST` | `/apps/{id}/preview` | `read_only` | Render `compose.yaml` + `.env` preview |
+| `POST` | `/apps/{id}/deploy` | `propose_only` | Submit deployment as a reviewable Change Plan (or apply if operator) |
+
+## Docker Explorer & `docker run` Converter
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/docker/info` | `read_only` | Daemon status, Compose v2/v1 engine |
+| `GET` | `/docker/containers` | `read_only` | List containers (`?all=true`) |
+| `GET` | `/docker/containers/{id}/inspect` | `read_only` | Inspect container (`Config.Env` redacted!) |
+| `POST` | `/docker/containers/{id}/{action}` | `operator` | Start/stop/restart container |
+| `GET` | `/docker/stats` | `read_only` | Live container resource stats |
+| `GET` | `/docker/images` | `read_only` | List local images |
+| `POST` | `/docker/images/pull` | `operator` | Pull image reference |
+| `DELETE` | `/docker/images/{id}` | `operator` | Remove image |
+| `GET` | `/docker/volumes` | `read_only` | List volumes |
+| `DELETE` | `/docker/volumes/{name}` | `operator` | Remove volume |
+| `GET` | `/docker/networks` | `read_only` | List networks |
+| `GET` | `/docker/df` | `read_only` | `docker system df` summary |
+| `POST` | `/docker/prune` | `operator` `[session]` | Prune unused resources |
+| `POST` | `/docker/convert` | `read_only` | Pure-Go `docker run` → `compose.yaml` + `.env` draft |
+
+## Native `systemd` Services & SSL/TLS Certificates
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` / `POST` | `/services` | `read_only` / `operator` | List or create declarative service specs |
+| `POST` | `/services/preview` | `read_only` | Validate & preview rendered unit diff |
+| `GET` / `PUT` / `DELETE` | `/services/{name}` | `read_only` / `operator` | Read, update, or delete service |
+| `POST` | `/services/{name}/action` | `operator` | `start`/`stop`/`restart`/`install`/`reload`/`enable`/`disable` (audited; honest `dryrun`) |
+| `GET` | `/certs` | `read_only` | Managed + bounded local certificate inventory |
+| `POST` | `/certs/inspect` | `read_only` | Timeout-bounded `netguard` TLS handshake inspection |
+| `POST` | `/certs/import` | `operator` `[session]` | Validate & import PEM cert + private key |
+| `POST` | `/certs/self-signed` | `operator` | Generate ECDSA P-256 self-signed cert |
+| `DELETE` | `/certs/{id}` | `operator` | Remove managed certificate |
+
+## Firewall & Deadman Rollback
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/firewall` | `read_only` | Rules, driver name, `protected_ports`, `revision`, `deadman` status |
+| `POST` | `/firewall/preview` | `read_only` | Diff + `nftables`/`ufw` output + risk checks |
+| `PUT` | `/firewall` | `operator` | Optimistic `expected_revision` (`409 rule_stale`), arms Deadman timer |
+| `POST` | `/firewall/confirm` | `operator` | Disarms Deadman timer and keeps rules |
+| `POST` | `/firewall/rollback` | `operator` | Disarms timer and immediately restores prior revision + OS driver |
+
+## Change Plans, Revisions, Drift & Audit
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` / `POST` | `/plans` | `read_only` / `propose_only` | List summaries or create single / batched `steps[]` Change Plan (24h TTL) |
+| `GET` | `/plans/{id}` | `read_only` | Full plan details, diff, validation, risk reasons |
+| `POST` | `/plans/{id}/approve` | `operator` | Requires `confirm_high_risk: true` for high-risk plans |
+| `POST` | `/plans/{id}/reject` | `operator` | Reject with optional `reason` |
+| `POST` | `/plans/{id}/rollback` | `operator` | LIFO compensating rollback via `plans/<id>.rollback.json` |
+| `GET` | `/revisions` | `read_only` | Filter by `?target=...&limit=...` |
+| `GET` | `/revisions/{id}` | `read_only` | Revision metadata & content |
+| `GET` | `/revisions/{id}/diff` | `read_only` | Unified diff for snapshot |
+| `POST` | `/revisions/{id}/rollback` | `operator` | Restore snapshot to disk |
+| `GET` | `/drift` | `read_only` | SHA-256 disk drift vs manifest |
+| `POST` | `/drift/adopt` | `operator` | Adopt manual edit into revision history (`{path}`) |
+| `GET` | `/audit` | `read_only` | Filterable audit log (`?limit=...&action=...`) |
+| `GET` | `/audit/export` | `operator` `[session]` | JSON/CSV export (spreadsheet formula neutralization!) |
+
+## Alerts, Processes & OS Updates
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` / `POST` | `/alerts/rules` | `read_only` / `operator` | 8 rule types, sustain window, cooldown, quiet hours |
+| `PUT` / `DELETE` | `/alerts/rules/{id}` | `operator` | Update or delete rule |
+| `GET` | `/alerts/channels` | `read_only` | Redacted `webhook`/`slack`/`discord`/`telegram` channels |
+| `POST` | `/alerts/channels` | `operator` `[session]` | Save channel (secret stored in `secrets/`) |
+| `DELETE` | `/alerts/channels/{id}` | `operator` `[session]` | Delete channel |
+| `POST` | `/alerts/channels/{id}/test` | `operator` `[session]` | Send test notification via IP-pinned SSRF guard |
+| `GET` | `/alerts/history` | `read_only` | Firing & resolved alert events |
+| `GET` | `/alerts/state` | `read_only` | Live alert rule evaluation state |
+| `GET` | `/processes` | `read_only` | Top host processes (`?sort=cpu\|mem&limit=...`) |
+| `POST` | `/processes/{pid}/signal` | `operator` `[session]` | Send allowed OS signal to process |
+| `GET` | `/system/updates` | `read_only` | Read-only pending package counts (`apt`/`dnf`/`apk`) |
+
+## Backups & Schedules
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` / `PUT` | `/backups/policies` | `read_only` / `operator` | Declarative backup policies & retention |
+| `GET` | `/backups/archives` | `read_only` | Archive index (`tar.gz`, `KEELENC2`, legacy `KEELENC1`) |
+| `POST` | `/backups/run` | `operator` | Run backup (optional encryption passphrase) |
+| `GET` | `/backups/archives/{id}/download` | `operator` | Stream archive file |
+| `POST` | `/backups/archives/{id}/verify` | `read_only` | Verify SHA-256 / decrypt integrity |
+| `POST` | `/backups/archives/{id}/restore-preview` | `operator` | Streaming tar-slip-safe restore preview |
+| `POST` | `/backups/archives/{id}/restore` | `operator` `[session]` | Two-pass restore with pre-restore safety backup |
+| `DELETE` | `/backups/archives/{id}` | `operator` | Delete archive |
+| `GET` | `/schedules` | `read_only` | Declarative cron tasks + runtime state |
+| `GET` | `/schedules/preview` | `read_only` | Cron validation, human text & next fire times |
+| `POST` / `PUT` / `DELETE` | `/schedules` / `/schedules/{id}` | `operator` | CRUD cron task definitions |
+| `GET` | `/schedules/{id}/runs` | `read_only` | Per-run exit code, duration & captured stdout/stderr |
+| `POST` | `/schedules/{id}/run` | `operator` `[session]` | Trigger cron task immediately |
+
+## Jailed File Manager
+
+All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`, `backups/archives/`, `schedules/runs/`, `schedules/state.json`, `certs/private/`, `firewall/deadman.json`, `*.env`, `*.key`, `*.kenc`, and symlink escapes outside `data` or `Settings.FileRoots`).
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/files/roots` | `read_only` | Allowed root directories |
+| `GET` | `/files` | `read_only` | List directory (`?root=...&path=...`) |
+| `GET` | `/files/stat` | `read_only` | Metadata, SHA-256 & editable flag |
+| `GET` | `/files/content` | `read_only` | Read UTF-8 text (2 MiB cap) |
+| `POST` | `/files/preview` | `read_only` | Unified diff preview before save |
+| `PUT` | `/files/content` | `operator` | Atomic write; checks `expected_sha256` (`409 revision_conflict`) |
+| `POST` | `/files/mkdir` | `operator` | Create directory |
+| `POST` | `/files/rename` | `operator` | Rename / move within allowed root |
+| `POST` | `/files/chmod` | `operator` `[session]` | Update perms (capped `0777`) |
+| `DELETE` | `/files` | `operator` | Delete file/dir (preserves rollback blob for tracked files) |
+| `POST` | `/files/upload` | `operator` | Bounded atomic upload (`32 MiB` cap) |
+| `GET` | `/files/download` | `read_only` | Stream file download |
+| `GET` | `/files/search` | `read_only` | Bounded filename/content search (max 100 hits / 4000 files / depth 8) |
+
+## Logs, Diagnostic Console & Terminal WS
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/logs/sources` | `read_only` | Available log sources (`audit`, `keel`, `stack:*`, `site:*`, `service:*`, `cron:*`) |
+| `GET` | `/logs/tail` | `read_only` | Tail/filter (`?source=...&lines=...&q=...&level=...&since=...`) |
+| `GET` | `/logs/stream` | `read_only` | Delta SSE (`text/event-stream`, pre-header source check, 15s `: keepalive`) |
+| `GET` | `/logs/download` | `operator` | Download filtered log snapshot |
+| `POST` | `/console/exec` | `operator` `[session]` | Allow-listed diagnostics unless `--allow-shell` is enabled; audited & redacted |
+| `GET` | `/terminal/ws` | `operator` `[session]` | RFC 6455 WebSocket shell (`--allow-shell` + Origin check; non-CGO **`mode: "pipe"`**, **`pty_available: false`**) |
+| `GET` | `/terminal/sessions` | `operator` `[session]` | List active interactive sessions |
+
+## Settings
+
+| Method | Path | Scope | Notes |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/settings` | `read_only` | Instance settings |
+| `PUT` | `/settings` | `operator` `[session]` | Update settings (never alters CLI `--allow-shell` safety floor) |

@@ -1,12 +1,54 @@
-# Keel Security Model
+# Keel Security Model (v1.0.1)
 
-1. **Loopback-by-default**: binds to `127.0.0.1:8090`. Non-loopback bindings trigger a persistent startup warning and dashboard alert. Access remotely via SSH tunnel (`ssh -L 8090:127.0.0.1:8090 user@host`), Tailscale, or WireGuard.
-2. **No weak default password**: first-run setup requires creating an admin account (8–128 chars). Passwords hashed with pure-stdlib PBKDF2-HMAC-SHA256 (210,000 iterations, random 16-byte salt, constant-time compare). Optional RFC 6238 TOTP 2FA.
-3. **Strict API hygiene**: proper HTTP status codes, `DisallowUnknownFields()`, 4 MiB body limit, `Cache-Control: no-store`, CSP (`script-src 'self'`), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, per-IP login backoff.
-4. **CSRF & scoped tokens**: cookie mutations require `X-Keel-CSRF`; API tokens (`keel_...`) store only SHA-256 hashes at rest and isolate `read_sensitive` from `propose_only`.
-5. **Injection resistance (no "trusted admin" shortcut)**:
-   - Site domains/upstreams/headers reject CRLF, quotes, and block delimiters (`;`, `{`, `}`).
-   - File browser & editor strictly jailed inside `KEEL_DATA_DIR` with symlink-escape protection and `auth/` directory blocked.
-   - Safe diagnostic console defaults to a strict read-only binary allow-list rejecting shell metacharacters; full shell requires BOTH `--allow-shell` CLI flag AND interactive admin session.
-6. **Firewall safety**: protected SSH port warnings, optimistic concurrency (`expected_revision` / `409 rule_stale`), `DOCKER-USER` guard rendering, and persisted 60s Deadman auto-rollback.
-7. **Backup encryption**: optional AES-256-GCM (`KEELENC1`) with PBKDF2-HMAC-SHA256 key derivation.
+Keel treats **every caller** — browser, API token, AI agent, and local file input — as untrusted until verified.
+
+## 1. Network Binding & First-Run Bootstrap
+
+- **Loopback by default**: `keel serve` binds `127.0.0.1:8090`. Non-loopback bindings trigger a persistent startup warning and dashboard alert banner.
+- **Recommended remote access**: SSH port forward (`ssh -L 8090:127.0.0.1:8090 user@host`), Tailscale, or WireGuard — avoid exposing the panel directly to the public internet.
+- **Non-loopback setup guard (`KEEL_SETUP_TOKEN`)**: Initializing admin credentials over a non-loopback bind requires a valid `KEEL_SETUP_TOKEN` (if unset, Keel generates a random one-time token and prints it to `stderr`).
+- **Trusted proxies**: `X-Forwarded-For` / `X-Forwarded-Proto` are honored only when the peer IP matches configured trusted proxy CIDRs.
+
+## 2. Authentication, RBAC & Session Hygiene
+
+- **No weak default password**: First-run setup enforces an 8–128 character password hashed with pure-stdlib **PBKDF2-HMAC-SHA256** (210,000 iterations, random 16-byte salt, constant-time compare).
+- **Brute-force protection**: Bounded in-memory `LoginGuard(2048)` enforces per-IP backoff with `Retry-After` (capped against memory exhaustion DoS).
+- **TOTP 2FA**: Pure-stdlib RFC 6238 TOTP with replay prevention and offline pure-JS QR SVG rendering.
+- **Password rotation**: Changing password revokes active sessions cleanly.
+- **Multi-user RBAC**: Admin-only user management (`admin`, `operator`, `viewer`) via `auth/users.json` (`0600`).
+- **CSRF**: All cookie-authenticated mutations — including `POST /api/v1/auth/logout` — require `X-Keel-CSRF` matching the session token. Bearer token calls bypass CSRF and enforce token scope strictly.
+- **`sessionOnly` Isolation**: Even an `operator` API token cannot call sensitive administrative routes (`POST/GET/DELETE /tokens*`, `PUT /settings`, `/users*`, `/auth/password`, `/auth/totp/*`, `/console/exec`, `/terminal/{ws,sessions}`, `/backups/archives/{id}/restore`, `/schedules/{id}/run`, `/certs/import`, alert channel mutations/tests, `/processes/{pid}/signal`, `/files/chmod`, `/audit/export`, `/docker/prune`).
+
+## 3. Secrets Vault & Data Isolation
+
+- **`secrets/` Vault (`0700` dir, `0600` files)**: Holds `backup_passphrase`, notification channel secrets, and vaulted stack/catalog `.env` values from pending Change Plans (`plan_env_*`). Secrets are **never** written into `revisions/`, `plans/*.json`, Git commits, backups, or the File Manager API.
+- **Masked `.env` Everywhere**: `ListStacks` and `GetStack` always mask `.env` values (`EnvMasked: true`). Plaintext values require isolated `read_sensitive` scope via `GET /api/v1/stacks/{name}/env` or MCP `keel_get_secret_env`, and **every read appends a `secret.read` audit event without logging secret values**.
+- **Redaction**: Container inspect (`Config.Env`), alert channel lists (Telegram bot token/URLs), and `console/exec` audit entries automatically redact sensitive values.
+
+## 4. Scoped MCP Control Plane
+
+- API tokens (`keel_...`) store only SHA-256 hashes at rest in `auth/tokens.json`.
+- Scopes: `read_only` (15 tools) < `read_sensitive` (+`keel_get_secret_env`, 16 tools) / `propose_only` (+`keel_propose_change`, 16 tools) < `operator` (18 tools). Unauthorized tools are hidden from `tools/list` and blocked with `isError: true` + audit entry.
+- `propose_only` agents **cannot** mutate live sites, stacks, services, firewall, or files directly; they can only submit validated Change Plans (24h TTL).
+- High-risk plan approvals and rollbacks require explicit `confirm_high_risk: true`.
+
+## 5. Injection, Traversal & SSRF Defense
+
+- **Strict HTTP headers & CSP**: `Content-Security-Policy` forbids inline scripts, inline styles, and external CDNs (`script-src 'self'`), paired with `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, strict JSON decoding (`DisallowUnknownFields`), and 4 MiB body limits (32 MiB bounded upload for `/files/upload`).
+- **Reverse-proxy configs**: Reject CRLF, quotes, and block delimiters (`;`, `{`, `}`) in domains, upstreams, and headers.
+- **File Manager jail (`store.FilePolicy`)**: Canonicalizes paths and blocks symlinks escaping `data` or `Settings.FileRoots`, hard-blocks `auth/`, `secrets/`, `revisions/`, `backups/archives/`, `schedules/runs/`, `schedules/state.json`, `certs/private/`, `firewall/deadman.json`, and `*.env`/`*.key`/`*.kenc`. Optimistic writes reject stale `expected_sha256` with `409 revision_conflict`.
+- **Outbound SSRF Guard (`internal/netguard`)**: Alert webhooks and remote TLS checks use an IP-pinned `net.Dialer.Control` dialer with `Proxy: nil`, blocking metadata (`169.254.169.254`), link-local, unspecified, multicast, and internal/loopback targets (loopback allowed only for explicit local upstream `ProbeSite`).
+- **Console & Terminal**:
+  - `POST /api/v1/console/exec` defaults to a strict read-only binary allow-list with per-command argument validation (blocks `date -s`, `ps eww`/`-E`/`auxe`, `ls /etc`/`..`, `hostname <arg>`, and all shell metacharacters) and bounded 256 KiB output.
+  - Full shell execution and WebSocket `GET /api/v1/terminal/ws` require **both** `--allow-shell` CLI flag and an interactive admin session. **Honest transport note**: pure-stdlib non-CGO builds use pipe mode (`mode: "pipe"`, `pty_available: false`); full interactive PTY programs (`vim`, `top`, window resize ioctls) are not yet available without platform PTY bindings.
+- **Cron Execution**: Blocks shell interpreters (`sh`, `bash`, `zsh`, etc.), inline evaluators (`python* -c`, `perl -e`, `node -e`, `php -r`, `lua -e`), and shell metacharacters unless both daemon `--allow-shell` and `settings.AllowShell` are enabled.
+- **CSV Audit Export**: Neutralizes spreadsheet formula prefixes (`=`, `+`, `-`, `@`, tab, CR).
+
+## 6. Firewall & Backup Integrity
+
+- **Firewall**: Mutex-serialized mutations, optimistic locking (`409 rule_stale`), hooked `keel_docker_guard`, CIDR validation, `ProtectedPorts` enforcement (default `[22, 8090]`), real `nft`/`ufw`/`iptables` drivers (honest `dryrun` fallback when absent/unprivileged), and persisted OS-level Deadman auto-rollback.
+- **Backups**: Streaming chunked AES-256-GCM **`KEELENC2`** (64 KiB chunks + EOF marker detecting truncation; reads legacy `KEELENC1`). Scheduled encrypted backups fail loudly if passphrase is missing (never silently downgrade to plaintext). Restore runs two-pass tar-slip & symlink guards (64 MiB/file, 512 MiB total, 10,000 entries cap) plus an automatic pre-restore safety snapshot.
+
+## 7. Vulnerability Disclosure
+
+Please **do not** open a public GitHub issue for security vulnerabilities. Report privately via **GitHub Security Advisories** (`https://github.com/Bistutu/keel` → Security → Report a vulnerability) with reproduction steps, version, and impact. We aim to acknowledge reports within 72 hours.
