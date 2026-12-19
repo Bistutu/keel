@@ -342,8 +342,8 @@ code, pre, .mono { font-family: var(--mono); }
 .attention-item:last-child { border-bottom: 0; }
 .attention-left { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
 .dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 7px; flex-shrink: 0; background: var(--accent); }
-.dot.critical { background: var(--danger); }
-.dot.warning { background: var(--warn); }
+.dot.critical, .dot.danger { background: var(--danger); }
+.dot.warning, .dot.warn { background: var(--warn); }
 .dot.info { background: var(--info); }
 .dot.ok { background: var(--ok); }
 .attention-title { font-weight: 600; font-size: 13px; }
@@ -446,7 +446,7 @@ tbody tr:hover td { background: var(--surface-2); }
 .diff-split-cell .diff-txt { flex: 1; min-width: 0; }
 .diff-split-cell.add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
 .diff-split-cell.del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
-.diff-split-cell.empty { background: var(--surface-2); opacity: 0.5; }
+.diff-split-cell.is-empty { background: var(--surface-2); opacity: 0.55; padding: 0; }
 .diff-empty { padding: 14px; color: var(--text-subtle); font-size: 12.5px; }
 
 .code-block { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 11px 13px; font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; overflow: auto; max-height: 360px; margin: 0; }

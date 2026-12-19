@@ -104,8 +104,8 @@ export function renderDiff(diffText, emptyLabel) {
   const splitRows = pairSideBySide(raw);
   const splitHTML = splitRows
     .map(({ left, right }) => {
-      const lCls = !left ? 'empty' : left.type === 'del' ? 'del' : '';
-      const rCls = !right ? 'empty' : right.type === 'add' ? 'add' : '';
+      const lCls = !left ? 'is-empty' : left.type === 'del' ? 'del' : '';
+      const rCls = !right ? 'is-empty' : right.type === 'add' ? 'add' : '';
       return `<div class="diff-split-cell ${lCls}"><span class="diff-ln">${esc(left?.oldLine || '')}</span><span class="diff-txt">${esc(left ? left.text : '')}</span></div><div class="diff-split-cell ${rCls}"><span class="diff-ln">${esc(right?.newLine || '')}</span><span class="diff-txt">${esc(right ? right.text : '')}</span></div>`;
     })
     .join('');
