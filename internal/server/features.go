@@ -226,8 +226,19 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 
 // ---- App Store (Offline Embedded Catalog) ----
 
+func requestLang(r *http.Request) string {
+	lang := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("lang")))
+	if lang == "" {
+		lang = strings.ToLower(strings.TrimSpace(r.Header.Get("Accept-Language")))
+	}
+	if strings.HasPrefix(lang, "en") {
+		return "en"
+	}
+	return "zh"
+}
+
 func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	items := catalog.List(r.URL.Query().Get("category"), r.URL.Query().Get("q"))
+	items := catalog.ListLang(r.URL.Query().Get("category"), r.URL.Query().Get("q"), requestLang(r))
 	writeOK(w, http.StatusOK, map[string]any{
 		"categories": catalog.Categories(),
 		"apps":       items,
@@ -235,7 +246,7 @@ func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request, id auth.
 }
 
 func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	tpl, ok := catalog.Get(r.PathValue("id"))
+	tpl, ok := catalog.GetLang(r.PathValue("id"), requestLang(r))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "not_found", "app template not found")
 		return
@@ -250,7 +261,7 @@ func (s *Server) handlePreviewApp(w http.ResponseWriter, r *http.Request, id aut
 	if !decodeOptionalJSON(w, r, &req) {
 		return
 	}
-	rendered, err := catalog.Render(r.PathValue("id"), req.Values)
+	rendered, err := catalog.RenderLang(r.PathValue("id"), req.Values, requestLang(r))
 	if err != nil {
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "app template not found")
@@ -306,7 +317,7 @@ func (s *Server) handleDeployApp(w http.ResponseWriter, r *http.Request, id auth
 		writeErr(w, http.StatusForbidden, "scope_denied", "requires propose_only scope")
 		return
 	}
-	rendered, err := catalog.Render(r.PathValue("id"), req.Values)
+	rendered, err := catalog.RenderLang(r.PathValue("id"), req.Values, requestLang(r))
 	if err != nil {
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "not_found", "app template not found")

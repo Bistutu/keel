@@ -1,16 +1,31 @@
 package catalog
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"unicode"
 )
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
 
 func TestCatalogCompletenessAndFilters(t *testing.T) {
 	all := List("", "")
 	wantIDs := []string{
-		"nginx", "caddy", "postgresql", "redis", "mariadb", "mysql",
-		"uptime-kuma", "gitea", "minio", "vaultwarden", "prometheus",
-		"grafana", "n8n", "memos", "wordpress", "portainer",
+		"nginx", "caddy", "traefik",
+		"postgresql", "redis", "mariadb", "mysql", "mongodb", "phpmyadmin", "adminer",
+		"rabbitmq",
+		"uptime-kuma", "prometheus", "grafana",
+		"gitea",
+		"minio", "nextcloud", "alist", "syncthing",
+		"vaultwarden", "n8n", "memos", "wordpress", "portainer",
 	}
 	if len(all) != len(wantIDs) {
 		t.Fatalf("expected %d templates, got %d", len(wantIDs), len(all))
@@ -29,15 +44,19 @@ func TestCatalogCompletenessAndFilters(t *testing.T) {
 	}
 
 	dbs := List("database", "")
-	if len(dbs) != 4 {
-		t.Fatalf("expected 4 database templates, got %d", len(dbs))
+	if len(dbs) != 7 {
+		t.Fatalf("expected 7 database templates, got %d", len(dbs))
 	}
 	hits := List("", "vault")
 	if len(hits) != 1 || hits[0].ID != "vaultwarden" {
 		t.Fatalf("expected vaultwarden search hit, got %+v", hits)
 	}
-	if len(Categories()) < 6 {
-		t.Fatalf("expected >=6 categories, got %v", Categories())
+	enHits := ListLang("", "NoSQL", "en")
+	if len(enHits) != 1 || enHits[0].ID != "mongodb" {
+		t.Fatalf("expected mongodb English search hit, got %+v", enHits)
+	}
+	if len(Categories()) < 8 {
+		t.Fatalf("expected >=8 categories, got %v", Categories())
 	}
 
 	// Verify callers cannot mutate internal catalog slices.
@@ -49,6 +68,56 @@ func TestCatalogCompletenessAndFilters(t *testing.T) {
 	tpl2, _ := Get("nginx")
 	if tpl2.Name != "Nginx" {
 		t.Fatalf("catalog was mutated: %q", tpl2.Name)
+	}
+}
+
+func TestBilingualCompletenessAndNoCJKLeakInEN(t *testing.T) {
+	if len(specs) != 24 {
+		t.Fatalf("expected 24 specs, got %d", len(specs))
+	}
+	for _, sp := range specs {
+		if strings.TrimSpace(sp.tpl.Summary) == "" || strings.TrimSpace(sp.tpl.SummaryEN) == "" {
+			t.Fatalf("template %q missing ZH/EN summary", sp.tpl.ID)
+		}
+		if strings.TrimSpace(sp.tpl.Description) == "" || strings.TrimSpace(sp.tpl.DescriptionEN) == "" {
+			t.Fatalf("template %q missing ZH/EN description", sp.tpl.ID)
+		}
+		for _, f := range sp.tpl.Fields {
+			if strings.TrimSpace(f.Label) == "" || strings.TrimSpace(f.LabelEN) == "" {
+				t.Fatalf("template %q field %q missing ZH/EN label", sp.tpl.ID, f.Key)
+			}
+			if (f.Help != "" || f.HelpEN != "") && (f.Help == "" || f.HelpEN == "") {
+				t.Fatalf("template %q field %q must provide both ZH and EN help text", sp.tpl.ID, f.Key)
+			}
+		}
+	}
+
+	enList := ListLang("", "", "en")
+	b, err := json.Marshal(enList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsCJK(string(b)) {
+		t.Fatalf("English catalog JSON leaked CJK characters: %s", string(b))
+	}
+
+	for _, tpl := range enList {
+		got, ok := GetLang(tpl.ID, "en-US")
+		if !ok {
+			t.Fatalf("GetLang(%q, en-US) missing", tpl.ID)
+		}
+		gb, _ := json.Marshal(got)
+		if containsCJK(string(gb)) {
+			t.Fatalf("GetLang(%q, en-US) leaked CJK: %s", tpl.ID, string(gb))
+		}
+		ren, err := RenderLang(tpl.ID, nil, "en")
+		if err != nil {
+			t.Fatalf("RenderLang(%q, en) failed: %v", tpl.ID, err)
+		}
+		rb, _ := json.Marshal(ren)
+		if containsCJK(string(rb)) {
+			t.Fatalf("RenderLang(%q, en) leaked CJK: %s", tpl.ID, string(rb))
+		}
 	}
 }
 
@@ -87,6 +156,20 @@ func TestRenderAllTemplatesAndSecretGeneration(t *testing.T) {
 	}
 	if !strings.Contains(pg1.ComposeYAML, "127.0.0.1:15432:5432") {
 		t.Fatalf("expected custom loopback port binding in compose:\n%s", pg1.ComposeYAML)
+	}
+
+	// Spot-check newly added templates.
+	mg, err := Render("mongodb", map[string]string{"db_port": "27018"})
+	if err != nil || !strings.Contains(mg.ComposeYAML, "127.0.0.1:27018:27017") || len(mg.Env["MONGO_INITDB_ROOT_PASSWORD"]) < 24 {
+		t.Fatalf("unexpected mongodb render: err=%v env=%v", err, mg.Env)
+	}
+	rmq, err := Render("rabbitmq", nil)
+	if err != nil || len(rmq.Env["RABBITMQ_DEFAULT_PASS"]) < 24 || rmq.ProxyPort != 15672 {
+		t.Fatalf("unexpected rabbitmq render: err=%v proxyPort=%d", err, rmq.ProxyPort)
+	}
+	tr, err := Render("traefik", nil)
+	if err != nil || len(tr.Warnings) == 0 {
+		t.Fatalf("expected traefik docker.sock warning, err=%v warnings=%v", err, tr.Warnings)
 	}
 }
 

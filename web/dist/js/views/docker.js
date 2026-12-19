@@ -211,30 +211,41 @@ async function renderStacks(body, ctx, reload) {
       ${
         stacks.length === 0
           ? emptyState({ iconName: 'stacks', title: t('stacksEmpty'), ctaLabel: t('quickNewStack'), ctaAttr: 'id="empty-new-stack"' })
-          : `<div class="grid-2">${stacks
-              .map(
-                (st) => `<div class="card">
-                  <div class="card-head">
-                    <div>
-                      <div class="row"><strong class="mono">${esc(st.name)}</strong> ${badgeForStatus(st.status)} ${st.drifted ? '<span class="badge warn">DRIFT</span>' : ''}</div>
-                      <div class="card-sub">${esc(st.description || st.compose_engine || 'compose')}</div>
+          : `<div class="stack-list">${stacks
+              .map((st) => {
+                const envKeys = Object.keys(st.env || {});
+                const envChips =
+                  envKeys.length === 0
+                    ? `<span>${esc(t('stacksNoEnv'))}</span>`
+                    : `${envKeys.slice(0, 4).map((k) => `<span class="badge mono">${esc(k)}=***</span>`).join('')}${envKeys.length > 4 ? `<span class="badge">${esc(t('stacksEnvKeys', { n: envKeys.length }))}</span>` : ''}`;
+                return `<div class="stack-row">
+                  <div class="stack-row-main">
+                    <div class="stack-icon">${icon('stacks', 16)}</div>
+                    <div class="stack-meta">
+                      <div class="stack-title-row">
+                        <strong class="mono">${esc(st.name)}</strong>
+                        ${badgeForStatus(st.status)}
+                        ${st.drifted ? '<span class="badge warn">DRIFT</span>' : ''}
+                        <span class="badge mono">${esc(st.compose_engine || 'compose')}</span>
+                      </div>
+                      ${st.description ? `<div class="stack-desc">${esc(st.description)}</div>` : ''}
+                      <div class="stack-env-strip">${envChips}</div>
                     </div>
                   </div>
-                  <div class="card-body stack-v">
-                    <div class="text-xs subtle">.env: ${Object.keys(st.env || {}).map((k) => `<span class="badge mono">${esc(k)}=***</span>`).join(' ') || '-'}</div>
-                    <div class="row">
-                      <button type="button" class="btn btn-sm" data-edit-st="${esc(st.name)}">${esc(t('edit'))}</button>
-                      <button type="button" class="btn btn-sm" data-env-st="${esc(st.name)}">${esc(t('revealEnv'))}</button>
+                  <div class="stack-row-actions">
+                    <div class="seg-group" role="group" aria-label="${esc(st.name)}">
                       <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="up">Up</button>
                       <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="restart">Restart</button>
                       <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="down">Down</button>
-                      <button type="button" class="btn btn-sm" data-log-st="${esc(st.name)}">${esc(t('nav_logs'))}</button>
-                      ${st.drifted ? `<button type="button" class="btn btn-sm btn-primary" data-adopt-st="${esc(st.name)}">${esc(t('adoptDrift'))}</button>` : ''}
-                      <button type="button" class="btn btn-sm btn-danger" data-del-st="${esc(st.name)}">${esc(t('delete'))}</button>
                     </div>
+                    <button type="button" class="btn btn-sm" data-edit-st="${esc(st.name)}">${esc(t('edit'))}</button>
+                    <button type="button" class="btn btn-sm" data-env-st="${esc(st.name)}">.env</button>
+                    <button type="button" class="btn btn-sm" data-log-st="${esc(st.name)}">${esc(t('nav_logs'))}</button>
+                    ${st.drifted ? `<button type="button" class="btn btn-sm btn-primary" data-adopt-st="${esc(st.name)}">${esc(t('adoptDrift'))}</button>` : ''}
+                    <button type="button" class="btn btn-sm btn-danger" data-del-st="${esc(st.name)}">${esc(t('delete'))}</button>
                   </div>
-                </div>`
-              )
+                </div>`;
+              })
               .join('')}</div>`
       }
     </div>

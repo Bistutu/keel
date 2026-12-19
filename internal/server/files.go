@@ -1,16 +1,21 @@
 package server
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,15 +27,22 @@ import (
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/diff"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/netguard"
 	"github.com/Bistutu/keel/internal/store"
 )
 
 const (
-	maxFileEditBytes   = 2 << 20  // 2 MiB text edit/read cap
-	maxFileUploadBytes = 32 << 20 // 32 MiB upload cap
-	maxFileSearchHits  = 100
-	maxFileSearchFiles = 4000
-	maxFileSearchDepth = 8
+	maxFileEditBytes    = 2 << 20   // 2 MiB text edit/read cap
+	maxFileUploadBytes  = 32 << 20  // 32 MiB upload cap
+	maxArchiveBytes     = 256 << 20 // 256 MiB archive/extract cap
+	maxExtractFileBytes = 64 << 20  // 64 MiB single extracted file cap
+	maxExtractEntries   = 10000
+	maxRemoteFetchBytes = 64 << 20 // 64 MiB remote URL fetch cap
+	maxBatchItems       = 200
+	maxFileSearchHits   = 100
+	maxFileSearchFiles  = 4000
+	maxFileSearchDepth  = 8
+	fileTrashDir        = ".keel-trash"
 )
 
 type fileRoot struct {
@@ -192,6 +204,9 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request, id auth
 	out := make([]model.FileEntry, 0, len(entries))
 	for _, e := range entries {
 		name := e.Name()
+		if norm == "" && name == fileTrashDir {
+			continue
+		}
 		if root.IsData && norm == "" && (name == ".git" || name == "auth" || name == "secrets" || name == "revisions") {
 			continue
 		}
@@ -295,7 +310,7 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request, id auth.
 		writeErr(w, http.StatusBadRequest, "invalid_path", "file path is required")
 		return
 	}
-	if root.IsData && store.IsProtectedRel(norm) {
+	if root.IsData && store.IsProtectedRel(norm) || isTrashRel(norm) {
 		writeErr(w, http.StatusForbidden, "path_protected", "protected internal file cannot be read via file manager")
 		return
 	}
@@ -438,7 +453,7 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request, id auth
 		writeStoreErr(w, err)
 		return
 	}
-	if norm == "" || (root.IsData && !store.IsEditableRel(norm)) {
+	if norm == "" || isTrashRel(norm) || (root.IsData && !store.IsEditableRel(norm)) {
 		writeErr(w, http.StatusForbidden, "path_protected", "protected or secret file cannot be modified via generic file manager")
 		return
 	}
@@ -657,7 +672,7 @@ func (s *Server) handleFileDelete(w http.ResponseWriter, r *http.Request, id aut
 		writeErr(w, http.StatusForbidden, "path_protected", "cannot delete root directory")
 		return
 	}
-	if root.IsData && (store.IsProtectedRel(norm) || isTopLevelSystemDir(norm)) {
+	if isTrashRel(norm) || (root.IsData && (store.IsProtectedRel(norm) || isTopLevelSystemDir(norm))) {
 		writeErr(w, http.StatusForbidden, "path_protected", "cannot delete protected or top-level system path")
 		return
 	}
@@ -902,6 +917,12 @@ func (s *Server) handleFileSearch(w http.ResponseWriter, r *http.Request, id aut
 			return nil
 		}
 		norm := filepath.ToSlash(relFromRoot)
+		if isTrashRel(norm) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
 		if root.IsData && (store.IsProtectedRel(norm) || strings.HasPrefix(norm, ".git")) {
 			if d.IsDir() {
 				return fs.SkipDir
@@ -952,6 +973,870 @@ func (s *Server) handleFileSearch(w http.ResponseWriter, r *http.Request, id aut
 		return nil
 	})
 	writeOK(w, http.StatusOK, hits)
+}
+
+// ---- PR #5: Batch Ops, Trash, Archive/Extract & Remote Fetch ----
+
+type trashItem struct {
+	ID           string    `json:"id"`
+	OriginalPath string    `json:"original_path"`
+	Name         string    `json:"name"`
+	IsDir        bool      `json:"is_dir"`
+	SizeBytes    int64     `json:"size_bytes"`
+	DeletedAt    time.Time `json:"deleted_at"`
+	DeletedBy    string    `json:"deleted_by"`
+}
+
+func isTrashRel(norm string) bool {
+	return norm == fileTrashDir || strings.HasPrefix(norm, fileTrashDir+"/")
+}
+
+func trashRootDir(root fileRoot) string {
+	return filepath.Join(root.Path, fileTrashDir)
+}
+
+func (s *Server) handleFileBatch(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Root      string   `json:"root"`
+		Action    string   `json:"action"` // "delete" | "copy" | "move"
+		Paths     []string `json:"paths"`
+		Dest      string   `json:"dest"`
+		Permanent bool     `json:"permanent"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action != "delete" && action != "copy" && action != "move" {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "action must be delete, copy, or move")
+		return
+	}
+	if len(req.Paths) == 0 || len(req.Paths) > maxBatchItems {
+		writeErr(w, http.StatusBadRequest, "validation_failed", fmt.Sprintf("paths must contain 1..%d entries", maxBatchItems))
+		return
+	}
+	root, err := s.resolveRoot(req.Root)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+
+	var destNorm, destAbs string
+	if action == "copy" || action == "move" {
+		destNorm, destAbs, err = resolveJailedPath(root, req.Dest)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		if isTrashRel(destNorm) || (root.IsData && destNorm != "" && store.IsProtectedRel(destNorm)) {
+			writeErr(w, http.StatusForbidden, "path_protected", "destination directory is protected")
+			return
+		}
+		if err := os.MkdirAll(destAbs, 0o750); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
+
+	processed := make([]string, 0, len(req.Paths))
+	var errs []map[string]string
+	var totalCopied int64
+
+	for _, rawPath := range req.Paths {
+		norm, abs, pErr := resolveJailedPath(root, rawPath)
+		if pErr != nil {
+			errs = append(errs, map[string]string{"path": rawPath, "error": pErr.Error()})
+			continue
+		}
+		if norm == "" || isTrashRel(norm) || (root.IsData && (store.IsProtectedRel(norm) || store.IsSecretRel(norm) || isTopLevelSystemDir(norm))) {
+			errs = append(errs, map[string]string{"path": rawPath, "error": "path is protected"})
+			continue
+		}
+		info, sErr := os.Lstat(abs)
+		if sErr != nil {
+			errs = append(errs, map[string]string{"path": rawPath, "error": "not found"})
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, map[string]string{"path": rawPath, "error": "symlinks are skipped in batch ops"})
+			continue
+		}
+
+		switch action {
+		case "delete":
+			if req.Permanent {
+				if info.IsDir() {
+					pErr = os.RemoveAll(abs)
+				} else if root.IsData && !store.IsSecretRel(norm) {
+					_, pErr = s.store.DeleteFile(norm, store.WriteMeta{
+						Target: "file:" + norm, Summary: "batch delete " + norm, Author: actorOf(id), Source: id.Kind,
+					})
+				} else {
+					pErr = os.Remove(abs)
+				}
+			} else {
+				pErr = moveToTrash(root, norm, abs, info, actorOf(id))
+			}
+		case "copy":
+			base := filepath.Base(abs)
+			targetNorm := base
+			if destNorm != "" {
+				targetNorm = destNorm + "/" + base
+			}
+			if root.IsData && !store.IsEditableRel(targetNorm) {
+				errs = append(errs, map[string]string{"path": rawPath, "error": "destination is protected"})
+				continue
+			}
+			targetAbs := filepath.Join(destAbs, base)
+			if _, stErr := os.Lstat(targetAbs); stErr == nil {
+				errs = append(errs, map[string]string{"path": rawPath, "error": "destination already exists"})
+				continue
+			}
+			if info.IsDir() && (targetAbs == abs || strings.HasPrefix(targetAbs, abs+string(filepath.Separator))) {
+				errs = append(errs, map[string]string{"path": rawPath, "error": "cannot copy directory into itself"})
+				continue
+			}
+			var n int64
+			n, pErr = copyPathBounded(abs, targetAbs, maxArchiveBytes-totalCopied)
+			totalCopied += n
+		case "move":
+			base := filepath.Base(abs)
+			targetNorm := base
+			if destNorm != "" {
+				targetNorm = destNorm + "/" + base
+			}
+			if root.IsData && !store.IsEditableRel(targetNorm) {
+				errs = append(errs, map[string]string{"path": rawPath, "error": "destination is protected"})
+				continue
+			}
+			targetAbs := filepath.Join(destAbs, base)
+			if _, stErr := os.Lstat(targetAbs); stErr == nil {
+				errs = append(errs, map[string]string{"path": rawPath, "error": "destination already exists"})
+				continue
+			}
+			if info.IsDir() && (targetAbs == abs || strings.HasPrefix(targetAbs, abs+string(filepath.Separator))) {
+				errs = append(errs, map[string]string{"path": rawPath, "error": "cannot move directory into itself"})
+				continue
+			}
+			pErr = os.Rename(abs, targetAbs)
+		}
+		if pErr != nil {
+			errs = append(errs, map[string]string{"path": rawPath, "error": pErr.Error()})
+			continue
+		}
+		processed = append(processed, norm)
+	}
+
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "file.batch." + action,
+		Target:  root.ID,
+		Status:  "ok",
+		Summary: fmt.Sprintf("batch %s: %d ok, %d failed (permanent=%v)", action, len(processed), len(errs), req.Permanent),
+	})
+	writeOK(w, http.StatusOK, map[string]any{
+		"action":    action,
+		"processed": processed,
+		"errors":    errs,
+	})
+}
+
+func moveToTrash(root fileRoot, norm, abs string, info fs.FileInfo, actor string) error {
+	tid := store.NewID("tr")
+	tDir := filepath.Join(trashRootDir(root), tid)
+	if err := os.MkdirAll(tDir, 0o700); err != nil {
+		return err
+	}
+	payloadPath := filepath.Join(tDir, "payload")
+	if err := os.Rename(abs, payloadPath); err != nil {
+		_ = os.RemoveAll(tDir)
+		return err
+	}
+	meta := trashItem{
+		ID:           tid,
+		OriginalPath: norm,
+		Name:         filepath.Base(abs),
+		IsDir:        info.IsDir(),
+		SizeBytes:    info.Size(),
+		DeletedAt:    time.Now().UTC(),
+		DeletedBy:    actor,
+	}
+	raw, _ := json.MarshalIndent(meta, "", "  ")
+	if err := writeAtomicDisk(filepath.Join(tDir, "meta.json"), append(raw, '\n'), 0o600); err != nil {
+		// Roll back rename on metadata failure.
+		_ = os.Rename(payloadPath, abs)
+		_ = os.RemoveAll(tDir)
+		return err
+	}
+	return nil
+}
+
+func copyPathBounded(src, dst string, limit int64) (int64, error) {
+	info, err := os.Lstat(src)
+	if err != nil {
+		return 0, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return 0, errors.New("symlinks are not allowed")
+	}
+	if info.IsDir() {
+		if err := os.MkdirAll(dst, 0o750); err != nil {
+			return 0, err
+		}
+		entries, err := os.ReadDir(src)
+		if err != nil {
+			return 0, err
+		}
+		var total int64
+		for _, e := range entries {
+			if e.Name() == fileTrashDir {
+				continue
+			}
+			n, cErr := copyPathBounded(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name()), limit-total)
+			total += n
+			if cErr != nil {
+				return total, cErr
+			}
+		}
+		return total, nil
+	}
+	if info.Size() > limit {
+		return 0, errors.New("batch copy exceeds 256 MiB limit")
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, info.Mode().Perm())
+	if err != nil {
+		return 0, err
+	}
+	n, cErr := io.Copy(out, io.LimitReader(in, limit+1))
+	clErr := out.Close()
+	if cErr != nil {
+		_ = os.Remove(dst)
+		return n, cErr
+	}
+	if n > limit {
+		_ = os.Remove(dst)
+		return n, errors.New("batch copy exceeds 256 MiB limit")
+	}
+	return n, clErr
+}
+
+func (s *Server) handleFileTrashList(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	root, err := s.resolveRoot(r.URL.Query().Get("root"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	entries, err := os.ReadDir(trashRootDir(root))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeOK(w, http.StatusOK, []trashItem{})
+			return
+		}
+		writeStoreErr(w, err)
+		return
+	}
+	items := make([]trashItem, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		raw, rErr := os.ReadFile(filepath.Join(trashRootDir(root), e.Name(), "meta.json"))
+		if rErr != nil {
+			continue
+		}
+		var item trashItem
+		if json.Unmarshal(raw, &item) == nil {
+			items = append(items, item)
+		}
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].DeletedAt.After(items[j].DeletedAt) })
+	writeOK(w, http.StatusOK, items)
+}
+
+func (s *Server) handleFileTrashRestore(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Root string `json:"root"`
+		ID   string `json:"id"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	tid := strings.TrimSpace(req.ID)
+	if tid == "" || strings.ContainsAny(tid, "/\\.") {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "invalid trash item id")
+		return
+	}
+	root, err := s.resolveRoot(req.Root)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	tDir := filepath.Join(trashRootDir(root), tid)
+	raw, err := os.ReadFile(filepath.Join(tDir, "meta.json"))
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "not_found", "trash item not found")
+		return
+	}
+	var item trashItem
+	if err := json.Unmarshal(raw, &item); err != nil {
+		writeErr(w, http.StatusInternalServerError, "trash_error", "corrupt trash metadata")
+		return
+	}
+	norm, dstAbs, err := resolveJailedPath(root, item.OriginalPath)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if norm == "" || isTrashRel(norm) || (root.IsData && store.IsProtectedRel(norm)) {
+		writeErr(w, http.StatusForbidden, "path_protected", "cannot restore to protected path")
+		return
+	}
+	if _, statErr := os.Lstat(dstAbs); statErr == nil {
+		writeErr(w, http.StatusConflict, "already_exists", "original path already exists")
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(dstAbs), 0o750); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if err := os.Rename(filepath.Join(tDir, "payload"), dstAbs); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	_ = os.RemoveAll(tDir)
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor: actorOf(id), Source: id.Kind, Action: "file.trash.restore", Target: root.ID + ":" + norm, Status: "ok", Summary: "restored " + norm + " from trash",
+	})
+	writeOK(w, http.StatusOK, map[string]any{"restored": norm, "root": root.ID, "id": tid})
+}
+
+func (s *Server) handleFileTrashEmpty(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	root, err := s.resolveRoot(r.URL.Query().Get("root"))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	tRoot := trashRootDir(root)
+	entries, err := os.ReadDir(tRoot)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		writeStoreErr(w, err)
+		return
+	}
+	removed := 0
+	for _, e := range entries {
+		if os.RemoveAll(filepath.Join(tRoot, e.Name())) == nil {
+			removed++
+		}
+	}
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor: actorOf(id), Source: id.Kind, Action: "file.trash.empty", Target: root.ID, Status: "ok", Summary: fmt.Sprintf("emptied %d trash entries", removed),
+	})
+	writeOK(w, http.StatusOK, map[string]any{"root": root.ID, "removed": removed})
+}
+
+func (s *Server) handleFileArchive(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Root   string   `json:"root"`
+		Paths  []string `json:"paths"`
+		Output string   `json:"output"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	if len(req.Paths) == 0 || len(req.Paths) > maxBatchItems {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "paths must contain 1..200 entries")
+		return
+	}
+	root, err := s.resolveRoot(req.Root)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	outNorm, outAbs, err := resolveJailedPath(root, req.Output)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if outNorm == "" || isTrashRel(outNorm) || (root.IsData && !store.IsEditableRel(outNorm)) {
+		writeErr(w, http.StatusForbidden, "path_protected", "cannot write archive to protected path")
+		return
+	}
+	lowerOut := strings.ToLower(outNorm)
+	isTarGz := strings.HasSuffix(lowerOut, ".tar.gz") || strings.HasSuffix(lowerOut, ".tgz")
+	isZip := strings.HasSuffix(lowerOut, ".zip")
+	if !isTarGz && !isZip {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "output filename must end with .tar.gz, .tgz, or .zip")
+		return
+	}
+	// Resolve and validate all input paths before creating archive.
+	type archSrc struct {
+		norm string
+		abs  string
+	}
+	srcs := make([]archSrc, 0, len(req.Paths))
+	for _, rp := range req.Paths {
+		norm, abs, pErr := resolveJailedPath(root, rp)
+		if pErr != nil {
+			writeStoreErr(w, pErr)
+			return
+		}
+		if norm == "" || isTrashRel(norm) || (root.IsData && (store.IsProtectedRel(norm) || store.IsSecretRel(norm))) {
+			writeErr(w, http.StatusForbidden, "path_protected", "archive source path is protected: "+rp)
+			return
+		}
+		srcs = append(srcs, archSrc{norm: norm, abs: abs})
+	}
+	if err := os.MkdirAll(filepath.Dir(outAbs), 0o750); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(outAbs), ".keel-arch-*")
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	var totalBytes int64
+	var entryCount int
+	walkSrcs := func(emit func(relName string, absPath string, info fs.FileInfo) error) error {
+		for _, src := range srcs {
+			baseParent := filepath.Dir(src.abs)
+			wErr := filepath.WalkDir(src.abs, func(p string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if d.Type()&os.ModeSymlink != 0 || d.IsDir() {
+					return nil
+				}
+				relToRoot, rErr := filepath.Rel(root.Path, p)
+				if rErr != nil {
+					return nil
+				}
+				normP := filepath.ToSlash(relToRoot)
+				if isTrashRel(normP) || (root.IsData && (store.IsProtectedRel(normP) || store.IsSecretRel(normP))) {
+					return nil
+				}
+				info, iErr := d.Info()
+				if iErr != nil || !info.Mode().IsRegular() {
+					return nil
+				}
+				totalBytes += info.Size()
+				entryCount++
+				if totalBytes > maxArchiveBytes || entryCount > maxExtractEntries {
+					return errors.New("archive exceeds 256 MiB or 10000 file limit")
+				}
+				arcRel, _ := filepath.Rel(baseParent, p)
+				return emit(filepath.ToSlash(arcRel), p, info)
+			})
+			if wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	}
+
+	if isTarGz {
+		gw := gzip.NewWriter(tmp)
+		tw := tar.NewWriter(gw)
+		err = walkSrcs(func(relName, absPath string, info fs.FileInfo) error {
+			hdr, hErr := tar.FileInfoHeader(info, "")
+			if hErr != nil {
+				return hErr
+			}
+			hdr.Name = relName
+			if err := tw.WriteHeader(hdr); err != nil {
+				return err
+			}
+			f, fErr := os.Open(absPath)
+			if fErr != nil {
+				return fErr
+			}
+			defer f.Close()
+			_, cErr := io.Copy(tw, io.LimitReader(f, info.Size()))
+			return cErr
+		})
+		if err == nil {
+			err = tw.Close()
+		}
+		if err == nil {
+			err = gw.Close()
+		}
+	} else {
+		zw := zip.NewWriter(tmp)
+		err = walkSrcs(func(relName, absPath string, info fs.FileInfo) error {
+			hdr, hErr := zip.FileInfoHeader(info)
+			if hErr != nil {
+				return hErr
+			}
+			hdr.Name = relName
+			hdr.Method = zip.Deflate
+			zf, zErr := zw.CreateHeader(hdr)
+			if zErr != nil {
+				return zErr
+			}
+			f, fErr := os.Open(absPath)
+			if fErr != nil {
+				return fErr
+			}
+			defer f.Close()
+			_, cErr := io.Copy(zf, io.LimitReader(f, info.Size()))
+			return cErr
+		})
+		if err == nil {
+			err = zw.Close()
+		}
+	}
+	if err != nil {
+		_ = tmp.Close()
+		writeErr(w, http.StatusBadRequest, "archive_error", err.Error())
+		return
+	}
+	_ = tmp.Chmod(0o640)
+	_ = tmp.Sync()
+	if err := tmp.Close(); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	stInfo, _ := os.Stat(tmpName)
+	var outSize int64
+	if stInfo != nil {
+		outSize = stInfo.Size()
+	}
+	if err := os.Rename(tmpName, outAbs); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	cleanup = false
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor: actorOf(id), Source: id.Kind, Action: "file.archive", Target: root.ID + ":" + outNorm, Status: "ok", Summary: fmt.Sprintf("archived %d files -> %s (%d bytes)", entryCount, outNorm, outSize),
+	})
+	writeOK(w, http.StatusCreated, map[string]any{
+		"root":        root.ID,
+		"path":        outNorm,
+		"entry_count": entryCount,
+		"size_bytes":  outSize,
+	})
+}
+
+func validateArchiveEntryPath(root fileRoot, destNorm, rawName string) (string, error) {
+	if rawName == "" || strings.ContainsRune(rawName, 0) || strings.HasPrefix(rawName, "/") || strings.HasPrefix(rawName, "\\") {
+		return "", fmt.Errorf("unsafe archive entry %q", rawName)
+	}
+	cleanRel, err := store.CanonicalRel(rawName)
+	if err != nil || cleanRel == "" {
+		return "", fmt.Errorf("unsafe archive entry %q", rawName)
+	}
+	fullRel := cleanRel
+	if destNorm != "" {
+		fullRel = destNorm + "/" + cleanRel
+	}
+	if isTrashRel(fullRel) || (root.IsData && (store.IsProtectedRel(fullRel) || store.IsSecretRel(fullRel))) {
+		return "", fmt.Errorf("archive entry targets protected path %q", rawName)
+	}
+	return cleanRel, nil
+}
+
+func (s *Server) handleFileExtract(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Root string `json:"root"`
+		Path string `json:"path"`
+		Dest string `json:"dest"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	root, err := s.resolveRoot(req.Root)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	srcNorm, srcAbs, err := resolveJailedPath(root, req.Path)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if srcNorm == "" || isTrashRel(srcNorm) || (root.IsData && (store.IsProtectedRel(srcNorm) || store.IsSecretRel(srcNorm))) {
+		writeErr(w, http.StatusForbidden, "path_protected", "archive path is protected")
+		return
+	}
+	destNorm, destAbs, err := resolveJailedPath(root, req.Dest)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if isTrashRel(destNorm) || (root.IsData && destNorm != "" && store.IsProtectedRel(destNorm)) {
+		writeErr(w, http.StatusForbidden, "path_protected", "extract destination is protected")
+		return
+	}
+	if err := os.MkdirAll(destAbs, 0o750); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+
+	lower := strings.ToLower(srcNorm)
+	isTarGz := strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz")
+	isZip := strings.HasSuffix(lower, ".zip")
+	if !isTarGz && !isZip {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "only .tar.gz, .tgz, and .zip archives are supported")
+		return
+	}
+
+	extracted := 0
+	var totalBytes int64
+	writeEntry := func(cleanRel string, rd io.Reader, mode fs.FileMode) error {
+		dstFull := filepath.Join(destAbs, filepath.FromSlash(cleanRel))
+		rr, rErr := filepath.Rel(destAbs, dstFull)
+		if rErr != nil || rr == ".." || strings.HasPrefix(rr, ".."+string(filepath.Separator)) {
+			return errors.New("archive entry escapes destination")
+		}
+		if _, _, jErr := resolveJailedPath(root, joinRel(destNorm, cleanRel)); jErr != nil {
+			return errors.New("archive entry escapes jail via symlink")
+		}
+		if err := os.MkdirAll(filepath.Dir(dstFull), 0o750); err != nil {
+			return err
+		}
+		perm := mode & 0o664
+		if perm == 0 {
+			perm = 0o640
+		}
+		out, oErr := os.OpenFile(dstFull, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+		if oErr != nil {
+			return oErr
+		}
+		n, cErr := io.Copy(out, io.LimitReader(rd, maxExtractFileBytes+1))
+		clErr := out.Close()
+		if cErr != nil || clErr != nil {
+			_ = os.Remove(dstFull)
+			if cErr != nil {
+				return cErr
+			}
+			return clErr
+		}
+		if n > maxExtractFileBytes {
+			_ = os.Remove(dstFull)
+			return errors.New("extracted file exceeds 64 MiB limit")
+		}
+		totalBytes += n
+		if totalBytes > maxArchiveBytes {
+			return errors.New("extracted archive exceeds 256 MiB limit")
+		}
+		extracted++
+		return nil
+	}
+
+	if isTarGz {
+		f, fErr := os.Open(srcAbs)
+		if fErr != nil {
+			writeStoreErr(w, fErr)
+			return
+		}
+		defer f.Close()
+		gr, gErr := gzip.NewReader(f)
+		if gErr != nil {
+			writeErr(w, http.StatusBadRequest, "archive_error", "invalid gzip stream")
+			return
+		}
+		defer gr.Close()
+		tr := tar.NewReader(gr)
+		for {
+			hdr, nErr := tr.Next()
+			if errors.Is(nErr, io.EOF) {
+				break
+			}
+			if nErr != nil {
+				writeErr(w, http.StatusBadRequest, "archive_error", nErr.Error())
+				return
+			}
+			if extracted >= maxExtractEntries {
+				writeErr(w, http.StatusBadRequest, "archive_error", "archive exceeds 10000 entries limit")
+				return
+			}
+			if hdr.Typeflag == tar.TypeDir {
+				continue
+			}
+			if hdr.Typeflag != tar.TypeReg {
+				// Reject symlinks, hardlinks, device nodes, FIFOs.
+				writeErr(w, http.StatusForbidden, "path_escape", fmt.Sprintf("unsafe tar entry type for %q", hdr.Name))
+				return
+			}
+			cleanRel, vErr := validateArchiveEntryPath(root, destNorm, hdr.Name)
+			if vErr != nil {
+				writeErr(w, http.StatusForbidden, "path_escape", vErr.Error())
+				return
+			}
+			if wErr := writeEntry(cleanRel, tr, fs.FileMode(hdr.Mode)); wErr != nil {
+				writeErr(w, http.StatusBadRequest, "archive_error", wErr.Error())
+				return
+			}
+		}
+	} else {
+		zr, zErr := zip.OpenReader(srcAbs)
+		if zErr != nil {
+			writeErr(w, http.StatusBadRequest, "archive_error", "invalid zip archive")
+			return
+		}
+		defer zr.Close()
+		if len(zr.File) > maxExtractEntries {
+			writeErr(w, http.StatusBadRequest, "archive_error", "archive exceeds 10000 entries limit")
+			return
+		}
+		for _, zf := range zr.File {
+			if zf.FileInfo().IsDir() {
+				continue
+			}
+			if zf.Mode()&os.ModeSymlink != 0 {
+				writeErr(w, http.StatusForbidden, "path_escape", fmt.Sprintf("unsafe zip symlink entry %q", zf.Name))
+				return
+			}
+			cleanRel, vErr := validateArchiveEntryPath(root, destNorm, zf.Name)
+			if vErr != nil {
+				writeErr(w, http.StatusForbidden, "path_escape", vErr.Error())
+				return
+			}
+			rc, oErr := zf.Open()
+			if oErr != nil {
+				writeErr(w, http.StatusBadRequest, "archive_error", oErr.Error())
+				return
+			}
+			wErr := writeEntry(cleanRel, rc, zf.Mode())
+			_ = rc.Close()
+			if wErr != nil {
+				writeErr(w, http.StatusBadRequest, "archive_error", wErr.Error())
+				return
+			}
+		}
+	}
+
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor: actorOf(id), Source: id.Kind, Action: "file.extract", Target: root.ID + ":" + srcNorm, Status: "ok", Summary: fmt.Sprintf("extracted %d files into %s", extracted, destNorm),
+	})
+	writeOK(w, http.StatusOK, map[string]any{
+		"root":            root.ID,
+		"source":          srcNorm,
+		"dest":            destNorm,
+		"extracted_count": extracted,
+		"total_bytes":     totalBytes,
+	})
+}
+
+func joinRel(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "/" + b
+}
+
+func (s *Server) handleFileFetch(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Root string `json:"root"`
+		URL  string `json:"url"`
+		Dest string `json:"dest"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	rawURL := strings.TrimSpace(req.URL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "valid http:// or https:// URL is required")
+		return
+	}
+	root, err := s.resolveRoot(req.Root)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	destNorm, destAbs, err := resolveJailedPath(root, req.Dest)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if destNorm == "" || isTrashRel(destNorm) || (root.IsData && !store.IsEditableRel(destNorm)) {
+		writeErr(w, http.StatusForbidden, "path_protected", "cannot download into protected or secret path")
+		return
+	}
+	// SSRF-safe client: always blocks loopback, private RFC1918, link-local, metadata (169.254.169.254), and redirects.
+	client := netguard.NewSafeClient(30*time.Second, false)
+	fetchReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, rawURL, nil)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	resp, err := client.Do(fetchReq)
+	if err != nil {
+		if errors.Is(err, netguard.ErrBlockedAddress) {
+			writeErr(w, http.StatusForbidden, "ssrf_blocked", err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "fetch_failed", err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		writeErr(w, http.StatusBadGateway, "fetch_failed", fmt.Sprintf("remote server returned HTTP %d", resp.StatusCode))
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(destAbs), 0o750); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(destAbs), ".keel-fetch-*")
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	h := sha256.New()
+	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxRemoteFetchBytes+1))
+	if err != nil {
+		_ = tmp.Close()
+		writeErr(w, http.StatusBadGateway, "fetch_failed", err.Error())
+		return
+	}
+	if n > maxRemoteFetchBytes {
+		_ = tmp.Close()
+		writeErr(w, http.StatusRequestEntityTooLarge, "payload_too_large", "remote file exceeds 64 MiB limit")
+		return
+	}
+	_ = tmp.Chmod(0o640)
+	_ = tmp.Sync()
+	if err := tmp.Close(); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	if err := os.Rename(tmpName, destAbs); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	cleanup = false
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor: actorOf(id), Source: id.Kind, Action: "file.fetch", Target: root.ID + ":" + destNorm, Status: "ok", Summary: fmt.Sprintf("fetched %s (%d bytes)", parsed.Host+parsed.Path, n),
+	})
+	writeOK(w, http.StatusCreated, map[string]any{
+		"root":       root.ID,
+		"path":       destNorm,
+		"size_bytes": n,
+		"sha256":     hex.EncodeToString(h.Sum(nil)),
+	})
 }
 
 func writeAtomicDisk(dest string, data []byte, mode fs.FileMode) error {
