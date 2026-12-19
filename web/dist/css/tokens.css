@@ -1,0 +1,186 @@
+/* Keel v1.0.1 Design Tokens — Minimalist Zinc + Crisp Teal (WCAG AA) */
+/* Strict CSP: zero external fonts/CDNs, zero inline styles required. */
+
+:root {
+  color-scheme: light;
+
+  /* Neutral Zinc Surfaces */
+  --bg: #fafafa;
+  --surface: #ffffff;
+  --surface-2: #f4f4f5;
+  --surface-3: #e4e4e7;
+  --surface-elevated: #ffffff;
+  --scrim: rgba(9, 9, 11, 0.48);
+
+  /* Hairline Borders */
+  --border: rgba(24, 24, 27, 0.08);
+  --border-strong: rgba(24, 24, 27, 0.15);
+  --border-focus: #0d9488;
+
+  /* Typography Contrast (>= 4.5:1 on --surface and --surface-2) */
+  --text: #09090b;
+  --text-muted: #52525b;
+  --text-subtle: #63636e;
+
+  /* Brand Accent (Crisp Teal) */
+  --accent: #0d9488;
+  --accent-text: #0f766e;
+  --accent-hover: #0f766e;
+  --accent-soft: rgba(13, 148, 136, 0.10);
+  --accent-fg: #ffffff;
+
+  /* Semantic Status Colors (WCAG AA foreground contrast) */
+  --ok: #047857;
+  --ok-soft: rgba(4, 120, 87, 0.10);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.11);
+  --danger: #b91c1c;
+  --danger-soft: rgba(185, 28, 28, 0.10);
+  --danger-border: rgba(185, 28, 28, 0.35);
+  --info: #1d4ed8;
+  --info-soft: rgba(29, 78, 216, 0.10);
+
+  /* Diff Viewer */
+  --diff-add-bg: rgba(16, 185, 129, 0.11);
+  --diff-add-fg: #065f46;
+  --diff-del-bg: rgba(239, 68, 68, 0.10);
+  --diff-del-fg: #991b1b;
+  --diff-hunk-bg: rgba(29, 78, 216, 0.08);
+  --diff-hunk-fg: #1d4ed8;
+  --diff-fold-bg: #f4f4f5;
+
+  /* Terminal Surface (intentionally dark across both themes) */
+  --term-bg: #0c0c0f;
+  --term-fg: #e4e4e7;
+  --term-muted: #8a8a93;
+  --term-border: rgba(255, 255, 255, 0.10);
+  --ansi-black: #52525b;
+  --ansi-red: #f87171;
+  --ansi-green: #34d399;
+  --ansi-yellow: #fbbf24;
+  --ansi-blue: #60a5fa;
+  --ansi-magenta: #c084fc;
+  --ansi-cyan: #2dd4bf;
+  --ansi-white: #f4f4f5;
+
+  /* Chart Series */
+  --chart-1: #0d9488;
+  --chart-2: #2563eb;
+  --chart-3: #d97706;
+  --chart-4: #dc2626;
+  --chart-grid: rgba(24, 24, 27, 0.07);
+  --chart-crosshair: rgba(24, 24, 27, 0.28);
+
+  /* Elevation */
+  --shadow-xs: 0 1px 1px rgba(9, 9, 11, 0.03);
+  --shadow-sm: 0 1px 2px rgba(9, 9, 11, 0.04);
+  --shadow-md: 0 8px 24px rgba(9, 9, 11, 0.08);
+  --shadow-lg: 0 20px 50px rgba(9, 9, 11, 0.14);
+
+  /* Spacing & Layout */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --topbar-h: 52px;
+  --sidebar-w: 244px;
+  --sidebar-rail-w: 58px;
+  --content-max: 1280px;
+
+  /* Radii */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius: 12px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+
+  /* Z-index Scale */
+  --z-topbar: 20;
+  --z-sidebar: 30;
+  --z-scrim: 70;
+  --z-drawer-nav: 80;
+  --z-overlay: 90;
+  --z-toast: 110;
+  --z-skip: 120;
+
+  /* Typography */
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --fs-xs: 11.5px;
+  --fs-sm: 12.5px;
+  --fs-base: 13.5px;
+  --fs-md: 14px;
+  --fs-lg: 16px;
+  --fs-xl: 20px;
+  --fs-kpi: 25px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Neutral Zinc Surfaces */
+  --bg: #09090b;
+  --surface: #111113;
+  --surface-2: #18181b;
+  --surface-3: #242429;
+  --surface-elevated: #141417;
+  --scrim: rgba(0, 0, 0, 0.62);
+
+  /* Hairline Borders */
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --border-focus: #14b8a6;
+
+  /* Typography Contrast (>= 4.5:1 on --surface and --surface-2) */
+  --text: #f4f4f5;
+  --text-muted: #a1a1aa;
+  --text-subtle: #8b8b95;
+
+  /* Brand Accent (Crisp Teal — dark tuned) */
+  --accent: #14b8a6;
+  --accent-text: #2dd4bf;
+  --accent-hover: #2dd4bf;
+  --accent-soft: rgba(20, 184, 166, 0.14);
+  --accent-fg: #04201c;
+
+  /* Semantic Status Colors */
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.13);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.14);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.13);
+  --danger-border: rgba(248, 113, 113, 0.42);
+  --info: #60a5fa;
+  --info-soft: rgba(96, 165, 250, 0.13);
+
+  /* Diff Viewer */
+  --diff-add-bg: rgba(52, 211, 153, 0.12);
+  --diff-add-fg: #6ee7b7;
+  --diff-del-bg: rgba(248, 113, 113, 0.12);
+  --diff-del-fg: #fca5a5;
+  --diff-hunk-bg: rgba(96, 165, 250, 0.11);
+  --diff-hunk-fg: #93c5fd;
+  --diff-fold-bg: #18181b;
+
+  /* Chart Series */
+  --chart-1: #2dd4bf;
+  --chart-2: #60a5fa;
+  --chart-3: #fbbf24;
+  --chart-4: #f87171;
+  --chart-grid: rgba(255, 255, 255, 0.06);
+  --chart-crosshair: rgba(255, 255, 255, 0.30);
+
+  /* Elevation */
+  --shadow-xs: 0 1px 1px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.52);
+  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.68);
+}

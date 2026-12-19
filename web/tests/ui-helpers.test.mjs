@@ -1,15 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  esc,
-  parseUnifiedDiff,
-  diffStats,
-  pairSideBySide,
-  renderSparkline,
-  formatBytes,
-  formatUptime,
-  filterCommandItems,
-} from '../dist/js/ui.js';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { esc, formatBytes, formatUptime } from '../dist/js/core/dom.js';
+import { parseUnifiedDiff, diffStats, pairSideBySide } from '../dist/js/core/diff.js';
+import { renderAreaChart } from '../dist/js/core/charts.js';
+import { attentionText, splitEnvText, splitHeadersText } from '../dist/js/core/widgets.js';
+import { createT } from '../dist/js/i18n.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DIST_JS = path.resolve(__dirname, '../dist/js');
+
+const ALL_VIEW_MODULES = [
+  'overview.js',
+  'processes.js',
+  'topology.js',
+  'logs.js',
+  'sites.js',
+  'docker.js',
+  'apps.js',
+  'services.js',
+  'files.js',
+  'terminal.js',
+  'firewall.js',
+  'cron-backups.js',
+  'plans.js',
+  'audit-alerts.js',
+  'settings.js',
+];
 
 test('esc neutralizes HTML and quotes', () => {
   assert.equal(esc('<script>"a"&\'b\'</script>'), '&lt;script&gt;&quot;a&quot;&amp;&#39;b&#39;&lt;/script&gt;');
@@ -31,18 +51,18 @@ test('parseUnifiedDiff tracks line numbers and classifies lines', () => {
 
 test('pairSideBySide aligns deleted and inserted hunks cleanly', () => {
   const raw = '--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n same\n-before\n+after';
-  const rows = pairSideBySide(raw);
+  const rows = pairSideBySide(raw).filter((r) => r.kind === 'pair');
   assert.equal(rows.length, 2);
   assert.equal(rows[0].left.text, ' same');
   assert.equal(rows[1].left.text, '-before');
   assert.equal(rows[1].right.text, '+after');
 });
 
-test('renderSparkline builds safe SVG path for numeric histories', () => {
-  const empty = renderSparkline([10]);
-  assert.match(empty, /stroke-dasharray/);
-  const full = renderSparkline([10, 45, 30, 80]);
-  assert.match(full, /<path d="M0,/);
+test('renderAreaChart handles sparse and populated series safely', () => {
+  const single = renderAreaChart({ id: 'c1', title: 'CPU', series: [{ label: 'CPU', values: [42] }], max: 100 });
+  assert.match(single, /<circle /);
+  const full = renderAreaChart({ id: 'c2', title: 'CPU', series: [{ label: 'CPU', values: [10, 45, 30, 80] }], max: 100 });
+  assert.match(full, /<path d="M\d+(?:\.\d+)?,/);
 });
 
 test('formatBytes and formatUptime format human-readable units', () => {
@@ -53,12 +73,47 @@ test('formatBytes and formatUptime format human-readable units', () => {
   assert.equal(formatUptime(3660), '1h 1m');
 });
 
-test('filterCommandItems filters case-insensitively by label or keywords', () => {
-  const items = [
-    { label: 'AI 提案审批', keywords: 'plans mcp approve' },
-    { label: '防火墙', keywords: 'firewall nftables deadman' },
+test('widgets helpers parse env/headers and localize attention items cleanly', () => {
+  assert.deepEqual(splitEnvText('# comment\nFOO=bar=baz\nPORT=8080\n'), { FOO: 'bar=baz', PORT: '8080' });
+  assert.deepEqual(splitHeadersText('X-Frame-Options: DENY\nX-Foo: a:b\n'), { 'X-Frame-Options': 'DENY', 'X-Foo': 'a:b' });
+  const tEn = createT('en');
+  assert.deepEqual(attentionText({ title: 'Fallback', detail: 'Details' }, tEn), { title: 'Fallback', detail: 'Details', actionLabel: '' });
+  const tZh = createT('zh');
+  const codes = [
+    'firewall.deadman',
+    'plans.pending',
+    'drift.detected',
+    'security.non_loopback_bind',
+    'host.disk_high',
+    'host.inode_high',
+    'host.mem_high',
+    'stack.unhealthy',
+    'site.probe_failed',
   ];
-  assert.equal(filterCommandItems(items, 'mcp').length, 1);
-  assert.equal(filterCommandItems(items, 'DEADMAN')[0].label, '防火墙');
-  assert.equal(filterCommandItems(items, '').length, 2);
+  for (const code of codes) {
+    const res = attentionText({ code, params: { count: '2', seconds: '30', percent: '91', addr: '0.0.0.0:8090', name: 'app', status: 'error', error: 'timeout', summary: 'fw' } }, tZh);
+    assert.ok(!res.title.startsWith('att_') && /[\u4e00-\u9fff]/.test(res.title), `missing zh title for ${code}: ${res.title}`);
+    assert.ok(!res.actionLabel.startsWith('att_'), `missing zh action for ${code}: ${res.actionLabel}`);
+  }
+});
+
+test('all 15 modular view files import cleanly and export mount()', async () => {
+  for (const file of ALL_VIEW_MODULES) {
+    const mod = await import(`../dist/js/views/${file}`);
+    assert.equal(typeof mod.mount, 'function', `views/${file} must export mount(el, ctx)`);
+  }
+});
+
+test('zero hardcoded CJK prose in views/*.js and app.js (100% routed via i18n.js)', () => {
+  const cjkRe = /[\u4e00-\u9fff]/;
+  const targets = [
+    path.join(DIST_JS, 'app.js'),
+    ...ALL_VIEW_MODULES.map((f) => path.join(DIST_JS, 'views', f)),
+  ];
+  for (const full of targets) {
+    const code = fs.readFileSync(full, 'utf8');
+    // Allow literal language toggle label '中文' only in app.js.
+    const stripped = code.replace(/'中文'/g, "''");
+    assert.ok(!cjkRe.test(stripped), `unexpected hardcoded CJK text in ${path.relative(DIST_JS, full)}`);
+  }
 });
