@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,7 +30,18 @@ import (
 
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/netguard"
 	"github.com/Bistutu/keel/internal/store"
+)
+
+// Supported scheduled task types (BT & 1Panel parity).
+const (
+	TaskTypeShell      = "shell"
+	TaskTypeBackupSite = "backup_site"
+	TaskTypeBackupDB   = "backup_db"
+	TaskTypeURLCurl    = "url_curl"
+	TaskTypeCleanLogs  = "clean_logs"
+	TaskTypeRenewSSL   = "renew_ssl"
 )
 
 const (
@@ -73,6 +85,16 @@ type scheduleRuntimeState struct {
 // EventCallback receives backup/schedule failure notifications (e.g., for alerts.Engine).
 type EventCallback func(kind, target, detail string)
 
+// TaskHooks injects optional domain callbacks for structured cron task types
+// without introducing circular package imports.
+type TaskHooks struct {
+	HTTPClient    *http.Client
+	SiteBackupper func(ctx context.Context, siteName string) (string, error)
+	DBDumper      func(ctx context.Context, connID, dbName string) (string, error)
+	LogCleaner    func(ctx context.Context, maxAgeDays int) (string, error)
+	SSLRenewer    func(ctx context.Context, withinDays int) (string, error)
+}
+
 // Manager handles streaming encrypted backups, two-pass safe restores, and
 // drift-free declarative cron scheduling.
 type Manager struct {
@@ -80,6 +102,7 @@ type Manager struct {
 	mu             sync.Mutex
 	allowShellFlag bool
 	onEvent        EventCallback
+	hooks          TaskHooks
 	stopCh         chan struct{}
 	once           sync.Once
 	wg             sync.WaitGroup
@@ -87,6 +110,21 @@ type Manager struct {
 
 func New(st *store.Store) *Manager {
 	return &Manager{store: st, stopCh: make(chan struct{})}
+}
+
+// SetTaskHooks configures optional callbacks for backup_site, backup_db,
+// url_curl (HTTPClient), clean_logs, and renew_ssl scheduled task types.
+func (m *Manager) SetTaskHooks(h TaskHooks) {
+	m.mu.Lock()
+	m.hooks = h
+	m.mu.Unlock()
+}
+
+func (m *Manager) getTaskHooks() TaskHooks {
+	m.mu.Lock()
+	h := m.hooks
+	m.mu.Unlock()
+	return h
 }
 
 // SetAllowShell sets whether the server startup flag permits shell cron tasks.
@@ -1345,43 +1383,79 @@ func (m *Manager) RunScheduleNow(ctx context.Context, id, actor, source string) 
 	var runErr error
 	exitCode := 0
 
-	fields := strings.Fields(task.Command)
-	if len(fields) == 2 && fields[0] == "keel" && fields[1] == "backup" {
-		pass := m.resolveScheduledPassphrase()
-		arch, err := m.RunBackup(pass, "schedule:"+task.ID, actor, source)
-		runErr = err
-		if err == nil {
-			outStr = "created backup " + arch.Filename
-		} else {
+	taskType := strings.TrimSpace(task.TaskType)
+	if taskType == "" {
+		taskType = TaskTypeShell
+	}
+
+	switch taskType {
+	case TaskTypeBackupSite:
+		outStr, runErr = m.execBackupSiteTask(ctx, task, actor, source)
+		if runErr != nil {
 			exitCode = 1
 		}
-	} else if err := validateScheduleCommand(task.Command, allowShell); err != nil {
-		runErr = err
-		exitCode = 126
-	} else {
-		runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		var cmd *exec.Cmd
-		if allowShell && strings.ContainsAny(task.Command, ";|&`$><()") {
-			cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", task.Command)
-		} else {
-			cmd = exec.CommandContext(runCtx, fields[0], fields[1:]...)
+	case TaskTypeBackupDB:
+		outStr, runErr = m.execBackupDBTask(ctx, task)
+		if runErr != nil {
+			exitCode = 1
 		}
-		cmd.Dir = m.store.DataDir()
-		out, err := cmd.CombinedOutput()
-		runErr = err
-		if err != nil {
-			var ee *exec.ExitError
-			if errors.As(err, &ee) {
-				exitCode = ee.ExitCode()
+	case TaskTypeURLCurl:
+		outStr, runErr = m.execURLCurlTask(ctx, task)
+		if runErr != nil {
+			exitCode = 1
+		}
+	case TaskTypeCleanLogs:
+		outStr, runErr = m.execCleanLogsTask(ctx, task)
+		if runErr != nil {
+			exitCode = 1
+		}
+	case TaskTypeRenewSSL:
+		outStr, runErr = m.execRenewSSLTask(ctx, task)
+		if runErr != nil {
+			exitCode = 1
+		}
+	case TaskTypeShell:
+		fields := strings.Fields(task.Command)
+		if len(fields) == 2 && fields[0] == "keel" && fields[1] == "backup" {
+			pass := m.resolveScheduledPassphrase()
+			arch, err := m.RunBackup(pass, "schedule:"+task.ID, actor, source)
+			runErr = err
+			if err == nil {
+				outStr = "created backup " + arch.Filename
 			} else {
 				exitCode = 1
 			}
+		} else if err := validateScheduleCommand(task.Command, allowShell); err != nil {
+			runErr = err
+			exitCode = 126
+		} else {
+			runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			var cmd *exec.Cmd
+			if allowShell && strings.ContainsAny(task.Command, ";|&`$><()") {
+				cmd = exec.CommandContext(runCtx, "/bin/sh", "-c", task.Command)
+			} else {
+				cmd = exec.CommandContext(runCtx, fields[0], fields[1:]...)
+			}
+			cmd.Dir = m.store.DataDir()
+			out, err := cmd.CombinedOutput()
+			runErr = err
+			if err != nil {
+				var ee *exec.ExitError
+				if errors.As(err, &ee) {
+					exitCode = ee.ExitCode()
+				} else {
+					exitCode = 1
+				}
+			}
+			outStr = strings.TrimSpace(string(out))
+			if len(outStr) > 4096 {
+				outStr = outStr[:4096] + "..."
+			}
 		}
-		outStr = strings.TrimSpace(string(out))
-		if len(outStr) > 4096 {
-			outStr = outStr[:4096] + "..."
-		}
+	default:
+		runErr = fmt.Errorf("unsupported task_type %q", taskType)
+		exitCode = 2
 	}
 
 	durMs := time.Since(start).Milliseconds()
@@ -1547,27 +1621,323 @@ func (m *Manager) appendScheduleRun(run model.ScheduleRun) {
 	_, _ = f.Write(append(b, '\n'))
 }
 
-func (m *Manager) SaveSchedule(t model.ScheduleTask, author, source string) (model.ScheduleTask, model.Revision, error) {
-	if strings.TrimSpace(t.Name) == "" {
-		return t, model.Revision{}, errors.New("schedule name is required")
+// ValidateScheduleTask validates task_type, required task_params, cron syntax, and
+// auto-populates a readable Command summary for non-shell task types.
+func ValidateScheduleTask(t *model.ScheduleTask) error {
+	t.Name = strings.TrimSpace(t.Name)
+	if t.Name == "" {
+		return errors.New("schedule name is required")
 	}
 	if err := ValidateCron(t.CronExpr); err != nil {
-		return t, model.Revision{}, err
+		return err
 	}
-	if strings.TrimSpace(t.Command) == "" || strings.ContainsAny(t.Command, "\r\n") {
-		return t, model.Revision{}, errors.New("single-line command is required")
+	tt := strings.TrimSpace(t.TaskType)
+	if tt == "" {
+		tt = TaskTypeShell
+	}
+	t.TaskType = tt
+
+	switch tt {
+	case TaskTypeShell:
+		if strings.TrimSpace(t.Command) == "" || strings.ContainsAny(t.Command, "\r\n") {
+			return errors.New("single-line command is required for shell tasks")
+		}
+	case TaskTypeBackupSite:
+		site := strings.TrimSpace(t.TaskParams["site"])
+		if err := model.ValidateName(site); err != nil {
+			return fmt.Errorf("backup_site requires valid task_params.site: %w", err)
+		}
+		if strings.TrimSpace(t.Command) == "" {
+			t.Command = "keel cron:backup_site:" + site
+		}
+	case TaskTypeBackupDB:
+		connID := strings.TrimSpace(t.TaskParams["conn_id"])
+		dbName := strings.TrimSpace(t.TaskParams["db"])
+		if connID == "" || strings.ContainsAny(connID, "\r\n") {
+			return errors.New("backup_db requires task_params.conn_id")
+		}
+		if dbName == "" || strings.ContainsAny(dbName, "\r\n") {
+			return errors.New("backup_db requires task_params.db")
+		}
+		if strings.TrimSpace(t.Command) == "" {
+			t.Command = "keel cron:backup_db:" + connID + "/" + dbName
+		}
+	case TaskTypeURLCurl:
+		u := strings.TrimSpace(t.TaskParams["url"])
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			return errors.New("url_curl requires http:// or https:// task_params.url")
+		}
+		if strings.ContainsAny(u, "\r\n") {
+			return errors.New("url_curl url cannot contain newlines")
+		}
+		method := strings.ToUpper(strings.TrimSpace(t.TaskParams["method"]))
+		if method != "" && method != http.MethodGet && method != http.MethodPost {
+			return fmt.Errorf("url_curl method must be GET or POST (got %q)", method)
+		}
+		if len(t.TaskParams["body"]) > 64*1024 {
+			return errors.New("url_curl body exceeds 64 KiB limit")
+		}
+		if strings.TrimSpace(t.Command) == "" {
+			if method == "" {
+				method = http.MethodGet
+			}
+			t.Command = method + " " + u
+		}
+	case TaskTypeCleanLogs:
+		if raw := strings.TrimSpace(t.TaskParams["max_age_days"]); raw != "" {
+			days, err := strconv.Atoi(raw)
+			if err != nil || days < 1 || days > 3650 {
+				return errors.New("clean_logs max_age_days must be between 1 and 3650")
+			}
+		}
+		if strings.TrimSpace(t.Command) == "" {
+			t.Command = "keel cron:clean_logs"
+		}
+	case TaskTypeRenewSSL:
+		if raw := strings.TrimSpace(t.TaskParams["within_days"]); raw != "" {
+			days, err := strconv.Atoi(raw)
+			if err != nil || days < 1 || days > 90 {
+				return errors.New("renew_ssl within_days must be between 1 and 90")
+			}
+		}
+		if strings.TrimSpace(t.Command) == "" {
+			t.Command = "keel cron:renew_ssl"
+		}
+	default:
+		return fmt.Errorf("unsupported task_type %q", tt)
+	}
+	return nil
+}
+
+func (m *Manager) execBackupSiteTask(ctx context.Context, task *model.ScheduleTask, actor, source string) (string, error) {
+	siteName := strings.TrimSpace(task.TaskParams["site"])
+	if err := model.ValidateName(siteName); err != nil {
+		return "", err
+	}
+	hooks := m.getTaskHooks()
+	if hooks.SiteBackupper != nil {
+		return hooks.SiteBackupper(ctx, siteName)
+	}
+	include := []string{"sites/" + siteName + ".json"}
+	nginxRel := "reverse-proxy/nginx/" + siteName + ".conf"
+	if abs, err := m.store.SafePath(nginxRel); err == nil {
+		if _, sErr := os.Stat(abs); sErr == nil {
+			include = append(include, nginxRel)
+		}
+	}
+	siteAbs, err := m.store.SafePath("sites/" + siteName + ".json")
+	if err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(siteAbs); err != nil {
+		return "", fmt.Errorf("site %q not found", siteName)
+	}
+	pass := m.resolveScheduledPassphrase()
+	encrypted := pass != ""
+	ext := ".tar.gz"
+	if encrypted {
+		ext = ".tar.gz.kenc"
+	}
+	id := store.NewID("bkp")
+	filename := fmt.Sprintf("keel-site-%s-%s-%s%s", siteName, time.Now().UTC().Format("20060102-150405"), id[len(id)-6:], ext)
+	abs, err := m.store.SafePath("backups/archives/" + filename)
+	if err != nil {
+		return "", err
+	}
+	tmpAbs := abs + ".tmp"
+	f, err := os.OpenFile(tmpAbs, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return "", err
+	}
+	hasher := sha256.New()
+	cw := &countingWriter{w: io.MultiWriter(f, hasher)}
+	var encW io.WriteCloser
+	dest := io.Writer(cw)
+	if encrypted {
+		encW, err = newChunkedEncryptWriter(cw, pass)
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(tmpAbs)
+			return "", err
+		}
+		dest = encW
+	}
+	tarErr := m.streamTarGz(dest, include)
+	var encCloseErr error
+	if encW != nil {
+		encCloseErr = encW.Close()
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if err := firstNonNil(tarErr, encCloseErr, syncErr, closeErr); err != nil {
+		_ = os.Remove(tmpAbs)
+		return "", err
+	}
+	if err := os.Rename(tmpAbs, abs); err != nil {
+		_ = os.Remove(tmpAbs)
+		return "", err
+	}
+	arch := model.BackupArchive{
+		ID:        id,
+		PolicyID:  "site:" + siteName,
+		Filename:  filename,
+		SizeBytes: cw.n,
+		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
+		Encrypted: encrypted,
+		CreatedAt: time.Now().UTC(),
+		Verified:  true,
+	}
+	m.mu.Lock()
+	list, _ := m.listArchivesLocked()
+	list = append([]model.BackupArchive{arch}, list...)
+	_ = m.saveArchiveIndexLocked(list)
+	m.mu.Unlock()
+	_ = m.store.AppendAudit(model.AuditEvent{
+		Actor:   actor,
+		Source:  source,
+		Action:  "backup.site",
+		Target:  siteName,
+		Status:  "ok",
+		Summary: fmt.Sprintf("archived site %s -> %s (%d bytes)", siteName, filename, arch.SizeBytes),
+	})
+	return fmt.Sprintf("archived site %s -> %s (%d bytes)", siteName, filename, arch.SizeBytes), nil
+}
+
+func (m *Manager) execBackupDBTask(ctx context.Context, task *model.ScheduleTask) (string, error) {
+	connID := strings.TrimSpace(task.TaskParams["conn_id"])
+	dbName := strings.TrimSpace(task.TaskParams["db"])
+	if connID == "" || dbName == "" {
+		return "", errors.New("backup_db requires task_params.conn_id and task_params.db")
+	}
+	hooks := m.getTaskHooks()
+	if hooks.DBDumper == nil {
+		return "", errors.New("database backup hook is not configured")
+	}
+	return hooks.DBDumper(ctx, connID, dbName)
+}
+
+func (m *Manager) execURLCurlTask(ctx context.Context, task *model.ScheduleTask) (string, error) {
+	targetURL := strings.TrimSpace(task.TaskParams["url"])
+	method := strings.ToUpper(strings.TrimSpace(task.TaskParams["method"]))
+	if method == "" {
+		method = http.MethodGet
+	}
+	var bodyReader io.Reader
+	if method == http.MethodPost {
+		bodyReader = strings.NewReader(task.TaskParams["body"])
+	}
+	client := m.getTaskHooks().HTTPClient
+	if client == nil {
+		client = netguard.NewSafeClient(30*time.Second, false)
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, method, targetURL, bodyReader)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "Keel-Cron/1.1")
+	if method == http.MethodPost && task.TaskParams["content_type"] != "" {
+		req.Header.Set("Content-Type", task.TaskParams["content_type"])
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	summary := fmt.Sprintf("HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	if len(summary) > 1024 {
+		summary = summary[:1024] + "..."
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return summary, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+	return summary, nil
+}
+
+func (m *Manager) execCleanLogsTask(ctx context.Context, task *model.ScheduleTask) (string, error) {
+	maxAgeDays := 30
+	if raw := strings.TrimSpace(task.TaskParams["max_age_days"]); raw != "" {
+		if d, err := strconv.Atoi(raw); err == nil && d >= 1 && d <= 3650 {
+			maxAgeDays = d
+		}
+	}
+	hooks := m.getTaskHooks()
+	if hooks.LogCleaner != nil {
+		return hooks.LogCleaner(ctx, maxAgeDays)
+	}
+	cutoff := time.Now().UTC().Add(-time.Duration(maxAgeDays) * 24 * time.Hour)
+	removed := 0
+	var reclaimed int64
+	for _, relDir := range []string{"audit", "schedules/runs", "logs"} {
+		absDir, err := m.store.SafePath(relDir)
+		if err != nil {
+			continue
+		}
+		entries, err := os.ReadDir(absDir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+				continue
+			}
+			name := e.Name()
+			if !strings.HasSuffix(name, ".1") && !strings.HasSuffix(name, ".gz") && !strings.HasSuffix(name, ".old") {
+				continue
+			}
+			fi, err := e.Info()
+			if err != nil || fi.ModTime().After(cutoff) {
+				continue
+			}
+			if os.Remove(filepath.Join(absDir, name)) == nil {
+				removed++
+				reclaimed += fi.Size()
+			}
+		}
+	}
+	return fmt.Sprintf("cleaned %d rotated log files (%d bytes freed, max_age_days=%d)", removed, reclaimed, maxAgeDays), nil
+}
+
+func (m *Manager) execRenewSSLTask(ctx context.Context, task *model.ScheduleTask) (string, error) {
+	withinDays := 30
+	if raw := strings.TrimSpace(task.TaskParams["within_days"]); raw != "" {
+		if d, err := strconv.Atoi(raw); err == nil && d >= 1 && d <= 90 {
+			withinDays = d
+		}
+	}
+	hooks := m.getTaskHooks()
+	if hooks.SSLRenewer == nil {
+		return "", errors.New("SSL renewal hook is not configured")
+	}
+	return hooks.SSLRenewer(ctx, withinDays)
+}
+
+func (m *Manager) SaveSchedule(t model.ScheduleTask, author, source string) (model.ScheduleTask, model.Revision, error) {
+	if err := ValidateScheduleTask(&t); err != nil {
+		return t, model.Revision{}, err
 	}
 	if t.ID == "" {
 		t.ID = store.NewID("cron")
 	}
+	var paramsCopy map[string]string
+	if len(t.TaskParams) > 0 {
+		paramsCopy = make(map[string]string, len(t.TaskParams))
+		for k, v := range t.TaskParams {
+			paramsCopy[k] = v
+		}
+	}
 	// Strip runtime-only fields from declarative tasks.json so drift never fires on runs.
 	decl := model.ScheduleTask{
-		ID:        t.ID,
-		Name:      strings.TrimSpace(t.Name),
-		CronExpr:  strings.TrimSpace(t.CronExpr),
-		Command:   strings.TrimSpace(t.Command),
-		Enabled:   t.Enabled,
-		UpdatedAt: time.Now().UTC(),
+		ID:         t.ID,
+		Name:       strings.TrimSpace(t.Name),
+		TaskType:   t.TaskType,
+		TaskParams: paramsCopy,
+		CronExpr:   strings.TrimSpace(t.CronExpr),
+		Command:    strings.TrimSpace(t.Command),
+		Enabled:    t.Enabled,
+		UpdatedAt:  time.Now().UTC(),
 	}
 	list, _ := m.loadDeclarativeSchedules()
 	replaced := false

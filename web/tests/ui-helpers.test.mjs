@@ -10,6 +10,12 @@ import { renderAreaChart } from '../dist/js/core/charts.js';
 import { attentionText, splitEnvText, splitHeadersText } from '../dist/js/core/widgets.js';
 import { createT } from '../dist/js/i18n.js';
 import { isArchiveFilename } from '../dist/js/views/files.js';
+import {
+  CRON_TASK_TYPES,
+  normalizeTaskType,
+  formatScheduleTarget,
+  buildSchedulePayload,
+} from '../dist/js/views/cron-backups.js';
 import { keelAPI } from '../dist/js/api.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -141,5 +147,59 @@ test('PR #5 archive helper and File Manager/App Store API methods exist', () => 
     'siteAccessStats', 'dockerCreateNetwork', 'dockerCreateVolume',
   ]) {
     assert.equal(typeof keelAPI[fn], 'function', `missing keelAPI.${fn}`);
+  }
+});
+
+test('PR #10 cron task types helpers and i18n labels match backend contract', () => {
+  assert.deepEqual(CRON_TASK_TYPES, ['shell', 'backup_site', 'backup_db', 'url_curl', 'clean_logs', 'renew_ssl']);
+  assert.equal(normalizeTaskType({}), 'shell');
+  assert.equal(normalizeTaskType({ task_type: 'unknown' }), 'shell');
+  assert.equal(normalizeTaskType({ task_type: 'backup_db' }), 'backup_db');
+
+  assert.equal(formatScheduleTarget({ task_type: 'shell', command: 'uptime' }), 'uptime');
+  assert.equal(formatScheduleTarget({ task_type: 'backup_site', task_params: { site: 'blog' } }), 'blog');
+  assert.equal(formatScheduleTarget({ task_type: 'backup_db', task_params: { conn_id: 'c1', db: 'app' } }), 'c1/app');
+  assert.equal(formatScheduleTarget({ task_type: 'url_curl', task_params: { method: 'POST', url: 'https://a.test/hook' } }), 'POST https://a.test/hook');
+  assert.equal(formatScheduleTarget({ task_type: 'clean_logs', task_params: { max_age_days: '14' } }), '>14d');
+  assert.equal(formatScheduleTarget({ task_type: 'renew_ssl', task_params: { within_days: '15' } }), '<=15d');
+
+  const urlPayload = buildSchedulePayload(
+    { name: 'ping', task_type: 'url_curl', cron_expr: '*/5 * * * *', url: 'https://a.test/h', method: 'POST', body: '{"ok":true}', enabled: true },
+    { id: 'sch_1' }
+  );
+  assert.deepEqual(urlPayload, {
+    id: 'sch_1',
+    name: 'ping',
+    task_type: 'url_curl',
+    cron_expr: '*/5 * * * *',
+    command: '',
+    enabled: true,
+    task_params: { url: 'https://a.test/h', method: 'POST', body: '{"ok":true}' },
+  });
+
+  const getPayload = buildSchedulePayload({
+    name: 'get-ping',
+    task_type: 'url_curl',
+    cron_expr: '0 * * * *',
+    url: 'https://a.test/health',
+    method: 'GET',
+    body: 'ignored',
+    enabled: false,
+  });
+  assert.deepEqual(getPayload.task_params, { url: 'https://a.test/health', method: 'GET' });
+  assert.equal(getPayload.enabled, false);
+  assert.equal('id' in getPayload, false);
+
+  const tZh = createT('zh');
+  const tEn = createT('en');
+  const src = fs.readFileSync(path.join(DIST_JS, 'views', 'cron-backups.js'), 'utf8');
+  for (const m of src.matchAll(/\bt\('(cron\w+)'\)/g)) {
+    const key = m[1];
+    assert.notEqual(tZh(key), key, `missing zh key: ${key}`);
+    assert.notEqual(tEn(key), key, `missing en key: ${key}`);
+  }
+  for (const tt of CRON_TASK_TYPES) {
+    assert.notEqual(tZh(`cronType_${tt}`), `cronType_${tt}`);
+    assert.notEqual(tEn(`cronType_${tt}`), `cronType_${tt}`);
   }
 });

@@ -446,7 +446,7 @@ async function renderACME(body, ctx, reload) {
       </div>
 
       <div class="table-wrap is-cards"><table class="responsive-table">
-        <thead><tr><th>${esc(t('colDomains'))}</th><th>Challenge</th><th>${esc(t('colStatus'))}</th><th>Proof / Record</th><th>${esc(t('colActions'))}</th></tr></thead>
+        <thead><tr><th>${esc(t('colDomains'))}</th><th>${esc(t('acmeColChallenge'))}</th><th>${esc(t('colStatus'))}</th><th>${esc(t('acmeColProof'))}</th><th>${esc(t('colActions'))}</th></tr></thead>
         <tbody>${
           orders.length === 0
             ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'lock', title: t('acmeOrdersEmpty') })}</td></tr>`
@@ -462,9 +462,9 @@ async function renderACME(body, ctx, reload) {
                     .join('');
                   return `<tr>
                     <td class="col-primary mono text-xs fw-500">${asArray(o.domains).map(esc).join(', ')}${o.staging ? ' <span class="badge">staging</span>' : ''}</td>
-                    <td class="mono text-xs" data-label="Challenge">${esc(o.challenge_type)}${o.dns_provider ? `/${esc(o.dns_provider)}` : ''}</td>
+                    <td class="mono text-xs" data-label="${esc(t('acmeColChallenge'))}">${esc(o.challenge_type)}${o.dns_provider ? `/${esc(o.dns_provider)}` : ''}</td>
                     <td data-label="${esc(t('colStatus'))}">${badgeForStatus(o.status)}${o.last_error ? `<div class="text-xs text-danger">${esc(o.last_error)}</div>` : ''}</td>
-                    <td data-label="Record">${proofs || '-'}</td>
+                    <td data-label="${esc(t('acmeColProof'))}">${proofs || '-'}</td>
                     <td class="col-actions"><div class="table-actions">
                       ${o.status !== 'valid' ? `<button type="button" class="btn btn-sm btn-primary" data-acme-ver="${esc(o.id)}">${esc(t('acmeVerify'))}</button>` : ''}
                       <button type="button" class="btn btn-sm btn-danger" data-acme-del="${esc(o.id)}">${esc(t('delete'))}</button>
@@ -478,11 +478,11 @@ async function renderACME(body, ctx, reload) {
       <div class="stack-v gap-sm">
         <strong class="text-sm">${esc(t('acmeLogsTitle'))}</strong>
         <div class="table-wrap is-cards"><table class="responsive-table">
-          <thead><tr><th>Time</th><th>Action</th><th>${esc(t('colStatus'))}</th><th>Message</th></tr></thead>
+          <thead><tr><th>${esc(t('acmeColTime'))}</th><th>${esc(t('acmeColAction'))}</th><th>${esc(t('colStatus'))}</th><th>${esc(t('acmeColMessage'))}</th></tr></thead>
           <tbody>${
             logs.length === 0
               ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'logs', title: t('acmeLogsEmpty') })}</td></tr>`
-              : logs.map((l) => `<tr><td class="num text-xs nowrap" data-label="Time">${formatTime(l.timestamp, ctx.lang())}</td><td class="mono text-xs" data-label="Action">${esc(l.action)}</td><td data-label="Status">${badgeForStatus(l.status)}</td><td class="col-primary text-xs muted">${esc(l.message)}</td></tr>`).join('')
+              : logs.map((l) => `<tr><td class="num text-xs nowrap" data-label="${esc(t('acmeColTime'))}">${formatTime(l.timestamp, ctx.lang())}</td><td class="mono text-xs" data-label="${esc(t('acmeColAction'))}">${esc(l.action)}</td><td data-label="${esc(t('colStatus'))}">${badgeForStatus(l.status)}</td><td class="col-primary text-xs muted" data-label="${esc(t('acmeColMessage'))}">${esc(l.message)}</td></tr>`).join('')
           }</tbody>
         </table></div>
       </div>
@@ -521,7 +521,7 @@ async function renderACME(body, ctx, reload) {
       bodyHTML: `
         <div class="field"><label for="ao-dom">${esc(t('colDomains'))} (,)</label><input class="input mono" id="ao-dom" placeholder="example.com" /></div>
         <div class="field"><label for="ao-mail">Email</label><input class="input" id="ao-mail" type="email" placeholder="admin@example.com" /></div>
-        <div class="field"><label for="ao-ch">Challenge</label><select class="select" id="ao-ch">
+        <div class="field"><label for="ao-ch">${esc(t('acmeColChallenge'))}</label><select class="select" id="ao-ch">
           <option value="http-01">HTTP-01</option>
           <option value="dns-01-manual">DNS-01 (manual)</option>
           <option value="dns-01-cloudflare">DNS-01 (Cloudflare)</option>
