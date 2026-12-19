@@ -1526,10 +1526,10 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	switch ext {
 	case ".js", ".mjs":
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=300, must-revalidate")
+		w.Header().Set("Cache-Control", "no-cache")
 	case ".css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		w.Header().Set("Cache-Control", "public, max-age=300, must-revalidate")
+		w.Header().Set("Cache-Control", "no-cache")
 	case ".html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")

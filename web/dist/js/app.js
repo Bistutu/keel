@@ -1,6 +1,7 @@
 import { api, setCSRF } from './api.js';
 import { createT } from './i18n.js';
 import { esc, keelLogo, openModal, toast, filterCommandItems, setUILabels } from './ui.js';
+import { icon } from './icons.js';
 import { renderView, cleanupViewResources } from './views.js';
 
 const state = {
@@ -42,18 +43,6 @@ const NAV = [
   { group: 'groupOps', items: ['plans', 'ops', 'backups', 'security'] },
 ];
 
-const NAV_ICON = {
-  overview: '◈',
-  sites: '⇄',
-  stacks: '▦',
-  services: '⚙',
-  firewall: '⛨',
-  plans: '✦',
-  ops: '⌘',
-  backups: '↺',
-  security: '🔒',
-};
-
 function renderAuthScreen() {
   const t = createT(state.lang);
   const isSetup = !state.auth.initialized;
@@ -80,7 +69,7 @@ function renderAuthScreen() {
         <span>Apache-2.0 · Zero Lock-in</span>
         <div class="row">
           <button class="btn btn-ghost btn-sm" id="auth-lang">${state.lang === 'zh' ? 'EN' : '中文'}</button>
-          <button class="btn btn-ghost btn-sm" id="auth-theme">${state.theme === 'dark' ? '☀' : '☾'}</button>
+          <button class="btn btn-ghost btn-sm" id="auth-theme" aria-label="Toggle theme">${icon(state.theme === 'dark' ? 'sun' : 'moon', 15)}</button>
         </div>
       </div>
     </div>
@@ -118,8 +107,8 @@ function renderShell() {
     <div class="sidebar-scrim" id="sidebar-scrim"></div>
     <aside class="sidebar" id="sidebar">
       <div class="brand">
-        ${keelLogo(26)}
-        <div>
+        ${keelLogo(24)}
+        <div class="brand-text">
           <div class="brand-name">Keel</div>
           <div class="brand-tag">${esc(t('brandTag'))}</div>
         </div>
@@ -134,7 +123,7 @@ function renderShell() {
                 if (id === 'backups' && counts.drift > 0) badge = `<span class="nav-badge warn">${esc(counts.drift)}</span>`;
                 if (id === 'firewall' && dm.active) badge = `<span class="nav-badge danger">!</span>`;
                 return `<button class="nav-btn ${state.route === id ? 'active' : ''}" data-nav="${id}">
-                  <span class="icon">${NAV_ICON[id]}</span>
+                  ${icon(id, 15)}
                   <span>${esc(t('nav_' + id))}</span>
                   ${badge}
                 </button>`;
@@ -144,17 +133,18 @@ function renderShell() {
       </nav>
       <div class="sidebar-foot">
         <span class="mono">${esc(state.auth.user || 'admin')}</span>
-        <button class="btn btn-ghost btn-sm" id="btn-logout">${esc(t('logout'))}</button>
+        <button class="btn btn-ghost btn-sm" id="btn-logout" title="${esc(t('logout'))}">${icon('logout', 14)}<span>${esc(t('logout'))}</span></button>
       </div>
     </aside>
     <div class="main-col">
       <header class="topbar">
-        <button class="btn btn-ghost btn-sm menu-toggle" id="btn-menu" aria-label="Menu">☰</button>
+        <button class="btn btn-ghost btn-sm menu-toggle" id="btn-menu" aria-label="Menu">${icon('menu', 18)}</button>
+        <span class="topbar-brand-mini">${keelLogo(22)}</span>
         <span class="topbar-title">${esc(t('nav_' + state.route))}</span>
         <div class="topbar-spacer"></div>
-        <button class="cmdk-trigger" id="btn-cmdk"><span>${esc(t('searchCmd'))}</span><span class="kbd">⌘K</span></button>
+        <button class="cmdk-trigger" id="btn-cmdk">${icon('search', 13)}<span class="cmdk-label">${esc(t('searchCmd'))}</span><span class="kbd">⌘K</span></button>
         <button class="btn btn-ghost btn-sm" id="btn-lang">${state.lang === 'zh' ? 'EN' : '中文'}</button>
-        <button class="btn btn-ghost btn-sm" id="btn-theme">${state.theme === 'dark' ? '☀' : '☾'}</button>
+        <button class="btn btn-ghost btn-sm" id="btn-theme" aria-label="Toggle theme">${icon(state.theme === 'dark' ? 'sun' : 'moon', 15)}</button>
       </header>
       <div id="deadman-slot">${renderDeadmanBanner(dm, t)}</div>
       <main class="content" id="view-root"><div class="stack-v"><div class="skel skel-lg"></div><div class="grid-4"><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div></div></div></main>
