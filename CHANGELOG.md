@@ -2,18 +2,44 @@
 
 All notable changes to Keel are documented in this file.
 
+## [1.0.1] - 2026-12-19
+
+Full architecture, security, runtime, MCP, packaging, and UI overhaul keeping **zero third-party Go dependencies**, **zero runtime npm dependencies**, `CGO_ENABLED=0`, and pure **Apache-2.0**.
+
+### Added
+- **Real OS Drivers with Honest `dryrun` Fallback**:
+  - `internal/proxy`: Pluggable `caddy`/`nginx`/`dryrun` drivers executing real validate + reload with automatic revision rollback on reload failure, duplicate-domain conflict checks, fixed `ForceHTTPS` / custom TLS rendering, and `netguard`-protected upstream health probes.
+  - `internal/firewall`: Pluggable `nftables`/`ufw`/`iptables`/`dryrun` drivers with hooked `keel_docker_guard`, IPv6 `ip6 saddr`, `Protocol=="any"` port support, CIDR validation, `ProtectedPorts` enforcement, and OS-level Deadman auto-rollback.
+  - `internal/runtime`: Real `systemd` actions (`install`/`reload`/`enable`/`disable`), single batched `docker ps -a`, full Docker Explorer (`containers`, `images`, `volumes`, `networks`, `df`, `prune`), pure-Go `docker run` → Compose converter, and read-only OS update detection (`apt`/`dnf`/`apk`).
+- **New Zero-Dependency Packages**:
+  - `internal/catalog`: Offline embedded App Store with 16 curated Compose templates (`nginx`, `caddy`, `postgresql`, `redis`, `mariadb`, `mysql`, `uptime-kuma`, `gitea`, `minio`, `vaultwarden`, `prometheus`, `grafana`, `n8n`, `memos`, `wordpress`, `portainer`).
+  - `internal/tlsinfo`: Live TLS handshake expiry inspection, PEM validation/import, ECDSA P-256 self-signed cert generator, and bounded local cert discovery.
+  - `internal/alerts`: 8-type rule engine with sustain window, cooldown, overnight quiet hours, auto-resolve, HMAC-SHA256 webhook signing, and Slack/Discord/Telegram delivery guarded by IP-pinned SSRF protection.
+  - `internal/netguard`: Pure-stdlib outbound SSRF protection (`net.Dialer.Control` IP pinning, `Proxy: nil`, metadata/link-local blocking).
+- **MCP v1.0.1 Control Plane**: Expanded to **18 grouped tools** (`15 read_only` / `16 read_sensitive` / `16 propose_only` / `18 operator`), **6 static Resources**, **4 URI templates**, **6 Prompts**, protocol negotiation (`2024-11-05`/`2025-03-26`/`2025-06-18`), compact 32 KiB response capping with `truncated: true`, multi-step `steps[]` Change Plans with LIFO compensating rollback, 24h TTL, `confirm_high_risk`, and vaulted `.env` secrets.
+- **Modular Minimalist UI (`100.8 KiB` gz total / `45.7 KiB` boot shell)**: 4 calm sidebar groups, 15 lazy-loaded ES2022 views, persistent shell, `⌘K` global search, `g *` keyboard navigation, synced interactive SVG area charts (`1m`/`10m`/`1h`/`6h`/`24h`), Diff v2, split Compose + masked `.env` editor, File Manager, delta SSE logs, dual-mode Terminal (allow-list + gated WebSocket `pipe` shell, `pty_available: false`), pure-JS offline TOTP QR, mobile card tables, and 100% EN / 中文 parity.
+- **Full File Manager & APIs**: `/api/v1/files/{roots,stat,content,preview,mkdir,rename,chmod,upload,download,search}`, `/api/v1/dashboard/snapshot`, `/api/v1/search`, `/api/v1/meta/capabilities`, `/api/v1/processes*`, `/api/v1/alerts/*`, `/api/v1/certs*`, `/api/v1/apps*`, `/api/v1/docker/*`, `/api/v1/users*`, `/api/v1/audit/export`, and `/api/v1/terminal/{ws,sessions}`.
+- **Streaming `KEELENC2` Backups & Drift-Free Cron**: Chunked streaming AES-256-GCM archives (reads legacy `KEELENC1`), two-pass tar-slip-safe restore, separate `schedules/state.json` + per-run `schedules/runs/<id>.jsonl`, strict cron bounds & humanization, and cron `allow_shell` gating.
+- **CLI & Packaging**: `keel doctor`, `keel reset-password`, `keel healthcheck`, `keel service print-unit`, `keel upgrade`, `keel plan rollback`, `version --verbose`, `ldflags` versioning, `.dockerignore`, multi-stage `Dockerfile` (`runtime-alpine` default + `runtime-minimal` scratch), hardened `docker-compose.yml`, SHA-256 verified `scripts/install.sh` with non-destructive `--uninstall`, and 5-arch release workflow.
+
+### Security
+- Separated `secrets/` vault (`0600`) from revisions, Git sync, backups, and File Manager APIs.
+- Closed File Browser / `plans.go` `auth/` & `.env` bypasses; added `409 revision_conflict` on stale file writes and `KEEL_SETUP_TOKEN` requirement for non-loopback first-run setup.
+- Enforced `sessionOnly` on sensitive admin endpoints (tokens, settings PUT, users, password/TOTP, terminal/console, restore, schedule run, cert import, alert channels/test, process signal, chmod, audit export, docker prune).
+- Added CIDR-gated trusted proxy handling, bounded `LoginGuard(2048)`, `conditionalGzip` with `http.Hijacker`, CSV formula neutralization on audit export, TOTP replay guard, and password-change session revocation.
+- Fixed `Server.assetSum` map race, `backup.Manager` mutex race, `plans.Approve` `RollbackRevisionID` bug, firewall delete splice bug, and `runtime.ExecConsole` argument validation.
+
 ## [1.0.0] - 2026-12-19
 
 First public open-source release under **Apache-2.0**.
 
 ### Added
-- Zero-dependency Go 1.23+ single-binary server control plane (`CGO_ENABLED=0`, ~7 MB) with embedded 132 KB strict-CSP Web UI (Light & Dark themes, 中文 / English, `⌘K` Command Palette).
+- Zero-dependency Go 1.23+ single-binary server control plane (`CGO_ENABLED=0`, ~7 MB) with embedded strict-CSP Web UI (Light & Dark themes, 中文 / English, `⌘K` Command Palette).
 - **Config-as-Source** storage with SHA-256 content-addressed revisions, one-click rollback, SSH drift detection & adopt, optional local Git sync, and append-only `audit/events.jsonl`.
 - Dual-dialect reverse proxy generator (`Caddyfile` default + `Nginx`), upstream HTTP latency probe, and strict injection validation.
 - Hybrid `Docker Compose` + native `systemd` management with `.env` masking and `read_sensitive` scope isolation.
 - Declarative firewall engine with mutex serialization, optimistic concurrency (`409 rule_stale`), `DOCKER-USER` guard rendering, and persisted 60s Deadman auto-rollback.
 - **13-tool grouped MCP server** (`keel mcp` stdio + `POST /mcp` HTTP) with human-approval Change Plan queue and readable JSON payloads.
-- Background 60-point telemetry sampler (`0.45 ms/op` cached `/api/v1/overview`), SVG trend sparklines, service routing topology graph, dual Unified/Side-by-Side Diff viewer.
+- Background telemetry sampler, SVG trend sparklines, service routing topology graph, and dual Unified/Side-by-Side Diff viewer.
 - Pure-stdlib `tar.gz` and AES-256-GCM (`KEELENC1`) encrypted backups, dry-run restore preview with safety pre-restore backup, and 5-field cron scheduler with retention pruning.
 - Active session management, password rotation, RFC 6238 TOTP 2FA, gzip + ETag `304`, and `keel seed` demo command.
-- Lightweight non-blocking CI/CD, multi-platform Release workflow, GitHub Pages landing page, and unified `./scripts/regression.sh`.

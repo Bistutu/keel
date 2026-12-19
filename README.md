@@ -14,11 +14,11 @@ A zero-lock-in, zero-dependency open-source server control plane for humans and 
 [![Go](https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg)](https://go.dev/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-059669.svg)](#architecture--design)
 
-[Quick Start](#quick-start) · [Website](https://bistutu.github.io/keel/) · [MCP Guide](./docs/MCP.md) · [Architecture](./docs/ARCHITECTURE.md) · [Security](./docs/SECURITY.md) · [简体中文](./README_ZH.md)
+[Quick Start](#quick-start) · [Website](https://bistutu.github.io/keel/) · [MCP Guide](./docs/MCP.md) · [API](./docs/API.md) · [Architecture](./docs/ARCHITECTURE.md) · [Security](./docs/SECURITY.md) · [简体中文](./README_ZH.md)
 
 </div>
 
-Keel is a lightweight, non-intrusive server control panel shipped as a **single ~7 MB static Go binary** (`CGO_ENABLED=0`, **zero third-party Go dependencies**, **zero runtime npm dependencies**). Every site, Compose stack, systemd unit, firewall rule, and scheduled task lives as plain human-readable files on disk — **uninstall Keel anytime and your services keep running**.
+Keel **v1.0.1** is a lightweight, non-intrusive server control panel shipped as a **single static Go binary** (`CGO_ENABLED=0`, **zero third-party Go dependencies**, **zero runtime npm dependencies**). Its strict-CSP embedded UI weighs **`100.8 KiB` gzipped total** (`45.7 KiB` boot shell + 15 lazy-loaded ES2022 views). Every site, Compose stack, systemd unit, firewall rule, and scheduled task lives as plain human-readable files on disk — **uninstall Keel anytime and your services keep running**.
 
 <div align="center">
 <table>
@@ -27,33 +27,35 @@ Keel is a lightweight, non-intrusive server control panel shipped as a **single 
     <td><img src="./docs/assets/backups-drift-dark.png" alt="Keel Drift & Revisions (Dark)" width="460" /></td>
   </tr>
   <tr>
-    <td align="center"><sub>Exception-first Overview, Sparklines & Service Topology (Light)</sub></td>
-    <td align="center"><sub>SSH Drift Detection, Unified Diff & Revision Timeline (Dark)</sub></td>
+    <td align="center"><sub>Exception-first Overview, Tiered Metrics &amp; Service Topology (Light)</sub></td>
+    <td align="center"><sub>SSH Drift Detection, Unified Diff &amp; Revision Timeline (Dark)</sub></td>
   </tr>
 </table>
 </div>
 
 ## Why Keel?
 
-| Dimension | Traditional Panels / Heavy PaaS | **Keel** |
+| Dimension | Legacy Panels / Heavy PaaS | **Keel v1.0.1** |
 | :--- | :--- | :--- |
 | **Source of truth** | Opaque SQLite / Postgres DB; hard to migrate | **Config-as-Source**: plain files + optional local Git sync |
 | **Manual SSH edits** | Silently overwritten on next save | **SHA-256 drift detection** with one-click Adopt or Rollback |
-| **Change safety** | Direct overwrite in place | **Stage → Validate → Unified/Split Diff → Snapshot → Atomic Rename** |
-| **Firewall lock-out** | Easy to cut off SSH permanently | **Protected ports + optimistic lock + `DOCKER-USER` guard + 60s Deadman auto-rollback** |
-| **AI / MCP workflow** | Request-level `confirm: true` or external hosting | **13 concise grouped tools + `read_sensitive` isolation + human Diff approval queue** |
-| **Footprint** | PG / Redis / Flask / 8 GB frontend build | **Single ~7 MB binary, 132 KB strict-CSP UI, `0.45 ms/op` cached overview** |
-| **License** | Often GPL, proprietary split, or non-OSI | **Pure Apache-2.0** |
+| **Change safety** | Direct overwrite in place | **Stage → Validate → Diff v2 → Snapshot → Atomic Rename** |
+| **Firewall lock-out** | Easy to cut off SSH permanently | **Real `nft`/`ufw`/`iptables` drivers + Protected ports + `DOCKER-USER` guard + 60s Deadman rollback** |
+| **AI / MCP workflow** | Request-level `confirm: true` or external hosting | **18 grouped tools + 6 Resources + 4 URI templates + 6 Prompts + LIFO batch rollback** |
+| **Footprint** | PG / Redis / Flask / heavy SPA bundle | **Single static Go binary, `0` Go/npm deps, `100.8 KiB` gz UI (`45.7 KiB` boot shell)** |
+| **License** | Often GPL, AGPL, proprietary split, or non-OSI | **Pure Apache-2.0** |
 
-## Features (v1.0.0)
+## What's in v1.0.1
 
-- **Config-as-Source Sites & Dual Proxy Dialects**: Renders clean `Caddyfile` (default auto-HTTPS) and `Nginx` configs with strict CRLF/delimiter injection checks, upstream latency probe, and equivalent native commands drawer.
-- **Hybrid Runtime (Compose + systemd)**: First-class `docker-compose.yaml` management with `.env` secret masking (key names separated from values) alongside native `systemd` unit generation.
-- **Service Topology & Telemetry**: 60-point background ring-buffer sampler powering SVG trend sparklines (`0.45 ms/op` cached `/api/v1/overview`), plus automatic `Domain → Proxy → Upstream → Port` routing graph flagging unlistening ports.
-- **Declarative Firewall with Deadman Rollback**: Mutex-serialized mutations, optimistic concurrency (`409 rule_stale`), `DOCKER-USER` chain rendering, and persisted 60s auto-rollback timer across restarts.
-- **AI-Native MCP Control Plane**: Dual transport (`keel mcp` stdio + `POST /mcp` HTTP) exposing 13 scoped tools (`read_only`, `read_sensitive`, `propose_only`, `operator`). Unauthorized tools are hidden from `tools/list`; `propose_only` tokens can never mutate the host directly.
-- **Reversible Backups & Cron Scheduler**: Pure-stdlib `tar.gz` and AES-256-GCM (`KEELENC1`) encrypted archives, dry-run restore preview with safety pre-restore backup (tar-slip protected), and 5-field cron runner with retention pruning.
-- **Security-First Defaults**: Loopback binding (`127.0.0.1:8090`), forced first-run admin setup, PBKDF2-HMAC-SHA256 (210k iterations), RFC 6238 TOTP 2FA, CSRF protection, active session management, jailed file editor, allow-listed diagnostic console, gzip + ETag `304`, and strict CSP (`0` inline styles / `0` inline scripts).
+- **Minimalist 4-Group UI (15 Lazy Views)**: Reorganized into calm **Monitor / Deploy / System / Control** groups with Light & Dark Zinc + Teal themes, 100% EN / 中文 parity, persistent shell, `⌘K` live search palette, `g *` keyboard chords, and responsive `<=768px` card tables.
+- **Sites, Dual Proxy & SSL/TLS Certs**: Real `caddy` / `nginx` drivers (`validate` + `reload` with auto-rollback on error and honest `dryrun` fallback when binaries are absent), CRLF/delimiter injection protection, `ForceHTTPS` + custom TLS rendering, `netguard`-guarded upstream probes, live `crypto/tls` cert expiry inspection, PEM import, and ECDSA self-signed generation.
+- **Containers, Compose & 16-App Offline Store**: Single batched `docker ps -a` status, split `compose.yaml` + masked `.env` editor, full Docker Explorer (`containers`, `images`, `volumes`, `networks`, `df`, `prune`), pure-Go `docker run` → Compose converter, and an **offline embedded 16-app catalog** (`nginx`, `caddy`, `postgresql`, `redis`, `mariadb`, `mysql`, `uptime-kuma`, `gitea`, `minio`, `vaultwarden`, `prometheus`, `grafana`, `n8n`, `memos`, `wordpress`, `portainer`).
+- **Native systemd Services**: Declarative unit specs + rendered units with real `install`/`reload`/`enable`/`disable`/`start`/`stop`/`restart` driver and honest dry-run fallback when `systemctl` or privileges are unavailable.
+- **Real Firewall Drivers & Deadman Rollback**: Pluggable `nftables` / `ufw` / `iptables` / `dryrun` drivers with hooked `keel_docker_guard`, IPv6 `ip6 saddr`, optimistic locking (`409 rule_stale`), protected ports enforcement, and persisted OS-level 60s Deadman auto-rollback.
+- **Tiered Telemetry, Processes & Alerts**: Interactive SVG area charts (`1m` / `10m` / `1h` / `6h` / `24h`) with synced hover crosshair, top process list & signal control, read-only OS package update check (`apt`/`dnf`/`apk`), and rule-based alerting (**Webhook, Slack, Discord, Telegram**) with sustain/cooldown, quiet hours, auto-resolve, HMAC signing, and IP-pinned SSRF protection.
+- **Jailed File Manager & Dual-Mode Terminal**: Full File Manager (`roots`, `stat`, `content`, `preview`, `mkdir`, `rename`, `chmod`, `upload` up to 32 MiB, `download`, `search`) strictly symlink-jailed with `409 revision_conflict` detection; delta SSE log streaming; diagnostic allow-list console plus gated WebSocket interactive shell (`mode: "pipe"`, `pty_available: false` — non-CGO portable pipe transport, requires `--allow-shell` and interactive admin session).
+- **AI-Native MCP Control Plane**: Dual transport (`keel mcp` stdio + `POST /mcp` HTTP) with protocol negotiation (`2024-11-05` / `2025-03-26` / `2025-06-18`), **18 scoped tools** (`15 read_only` / `16 read_sensitive` / `16 propose_only` / `18 operator`), **6 static Resources**, **4 URI templates**, **6 Prompts**, audited `keel_get_secret_env`, atomic multi-step `steps[]` Change Plans with LIFO compensating rollback, 24h TTL, and `confirm_high_risk` guard.
+- **Streaming Encrypted Backups, Cron & Hardened Auth**: Chunked streaming AES-256-GCM **`KEELENC2`** archives (backward-read `KEELENC1`), two-pass tar-slip-safe restore, drift-free cron state + per-run JSONL output logs, `secrets/` vault isolated from Git/revisions, `KEEL_SETUP_TOKEN` for non-loopback setup, `sessionOnly` sensitive routes, pure-JS offline TOTP QR, multi-user RBAC, and CSV formula-safe audit export.
 
 ## Quick Start
 
@@ -64,8 +66,11 @@ git clone https://github.com/Bistutu/keel.git
 cd keel
 make build
 
-# Optional: populate a realistic demo workspace (sites, Compose stack, drift & AI proposal)
+# Optional: populate realistic demo data (sites, Compose stack, drift & AI proposal)
 ./dist/keel seed --data ./data
+
+# Verify host binaries, permissions, firewall/proxy drivers & port availability
+./dist/keel doctor --data ./data
 
 # Starts on loopback by default (use SSH tunnel / Tailscale for remote access)
 ./dist/keel serve --data ./data --addr 127.0.0.1:8090
@@ -78,9 +83,9 @@ go install github.com/Bistutu/keel/cmd/keel@latest
 keel serve --data ./data --addr 127.0.0.1:8090
 ```
 
-Open `http://127.0.0.1:8090` to create your administrator account (no weak default password).
+Open `http://127.0.0.1:8090` to create your administrator account (no weak default password). If binding to a non-loopback interface, pass `KEEL_SETUP_TOKEN` (otherwise Keel prints a random one-time setup token to `stderr`).
 
-### Connect Claude Code / Cursor / Codex (MCP)
+### Connect Claude Code / Cursor / Codex / Antigravity (MCP)
 
 ```json
 {
@@ -93,55 +98,67 @@ Open `http://127.0.0.1:8090` to create your administrator account (no weak defau
 }
 ```
 
-See [docs/MCP.md](./docs/MCP.md) for HTTP Bearer token setup and the complete 13-tool scope matrix.
+See [docs/MCP.md](./docs/MCP.md) for HTTP Bearer token setup, all **18 tools**, **6 Resources**, **4 URI templates**, and **6 Prompts**.
 
 ### Docker
 
 ```bash
+# Default Alpine runtime (includes ca-certificates, tzdata, git)
 docker build -t keel:local .
 docker run -d --name keel -p 127.0.0.1:8090:8090 -v keel-data:/data keel:local
+
+# Or minimal scratch target
+docker build --target runtime-minimal -t keel:minimal .
+```
+
+See [docker-compose.yml](./docker-compose.yml) for a hardened compose example (`read_only`, `cap_drop: ALL`, loopback bind).
+
+### Installer Script (Linux / macOS)
+
+```bash
+sh scripts/install.sh --dry-run
+sh scripts/install.sh --service systemd --profile safe --dry-run
+sh scripts/install.sh --uninstall   # leaves managed site/stack/service configs intact
 ```
 
 ## CLI Reference
 
 ```text
-keel serve      [--data ./data] [--addr 127.0.0.1:8090] [--allow-shell] [--deadman 60]
-keel mcp        [--data ./data] [--scope propose_only|read_only|read_sensitive|operator]
-keel status     [--data ./data] [--json]
-keel plan       list|show|approve|reject [--data ./data] [id] [reason]
-keel revisions  [--data ./data] [--target ...]
-keel rollback   <revision-id> [--data ./data]
-keel drift      [--data ./data]
-keel backup     [--data ./data] [--passphrase-env KEEL_BACKUP_KEY]
-keel token      create|list [--data ./data] [--name n] [--scope s]
-keel seed       [--data ./data]
-keel version
+keel serve          [--data ./data] [--addr 127.0.0.1:8090] [--allow-shell] [--deadman 60]
+keel mcp            [--data ./data] [--scope propose_only|read_only|read_sensitive|operator]
+keel status         [--data ./data] [--json]
+keel doctor         [--data ./data] [--addr 127.0.0.1:8090] [--json]
+keel plan           list|show|approve|reject|rollback [--data ./data] [--confirm-high-risk] [id] [reason]
+keel revisions      [--data ./data] [--target ...]
+keel rollback       <revision-id> [--data ./data]
+keel drift          [--data ./data]
+keel backup         [--data ./data] [--policy <id>] [--passphrase-env KEEL_BACKUP_KEY]
+keel token          create|list|revoke [--data ./data] [--name n] [--scope s] [--ttl ...]
+keel reset-password [--data ./data] [--user admin] [--password-env KEEL_NEW_PASSWORD]
+keel healthcheck    [--addr 127.0.0.1:8090] [--timeout 3s]
+keel service        print-unit [--data ./data] [--addr 127.0.0.1:8090] [--user root] [--profile safe|operator]
+keel upgrade        [--version latest] [--install-dir ...] [--repo ...] [--dry-run]
+keel seed           [--data ./data]
+keel version        [--verbose|--json]
 ```
 
 ## Testing & Verification
 
 ```bash
-# Full regression suite (zero-dep audit, strict CSP audit, vet, -race unit + functional tests, web tests, CLI E2E, cross-compile)
+# Full regression suite (0-dep audit, strict CSP/zero-CDN/link audit, gofmt, vet, -race tests, web tests, install.sh dry-runs, cross-compile)
 ./scripts/regression.sh
 ```
 
-- **Unit tests**: 12 Go packages (`go test -race -count=1 ./...`) + 6 Web helper tests (`node --test web/tests/*.test.mjs`)
-- **Functional & CLI tests**: `internal/server/server_test.go` (full HTTP/CSRF/MCP/security lifecycle) + `cmd/keel/main_test.go`
-- **Benchmarks**: `go test -bench=BenchmarkOverviewCached -benchmem ./internal/server/...`
+- **Go packages**: zero external dependencies (`go list -m all` outputs strictly `github.com/Bistutu/keel`)
+- **Web unit tests**: `node --test --test-concurrency=1 web/tests/ui-helpers.test.mjs web/tests/v101-core.test.mjs`
+- **Benchmarks**: `make bench`
 
 ## Architecture & Design
 
-- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Config-as-Source layout & atomic change pipeline
-- [docs/API.md](./docs/API.md) — REST API reference
-- [docs/MCP.md](./docs/MCP.md) — MCP dual-transport setup & tool matrix
-- [docs/SECURITY.md](./docs/SECURITY.md) — Threat model & defense-in-depth invariants
-
-## Roadmap
-
-- **v1.0 (Current)**: Single-binary control plane, Config-as-Source, atomic Diff/rollback, Deadman firewall, 13-tool MCP approval flow, topology, encrypted backups & restore, cron scheduler.
-- **v1.1**: Real Linux `nftables` / `ufw` + `DOCKER-USER` live apply driver, WebAuthn/Passkey sign-in, ACME DNS-01 certificate lifecycle.
-- **v1.2**: S3 / Cloudflare R2 / WebDAV backup targets, webhook alert dispatch, Git webhook compose redeploys.
-- **v2.0**: Agentless SSH multi-node control + ~2.5 MB outbound-only Go metrics agent.
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Config-as-Source layout, `secrets/` vault, drivers & atomic batch pipeline
+- [docs/API.md](./docs/API.md) — Complete REST, SSE & WebSocket API reference
+- [docs/MCP.md](./docs/MCP.md) — Dual-transport MCP guide (18 tools, 6 resources, 4 templates, 6 prompts)
+- [docs/SECURITY.md](./docs/SECURITY.md) — Threat model, `sessionOnly` boundaries, SSRF guard & honest limitations
 
 ## Contributing & License
 
