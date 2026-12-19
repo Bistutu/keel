@@ -47,7 +47,7 @@ export async function mount(el, ctx) {
     if (tab === 'containers') await renderContainers(body, ctx, render);
     else if (tab === 'images') await renderImages(body, ctx, render);
     else if (tab === 'volumes') await renderVolumes(body, ctx, render);
-    else if (tab === 'networks') await renderNetworks(body, ctx);
+    else if (tab === 'networks') await renderNetworks(body, ctx, render);
     else if (tab === 'import') renderConvertRun(body, ctx);
     else await renderStacks(body, ctx, render);
   };
@@ -429,7 +429,10 @@ async function renderVolumes(body, ctx, reload) {
   const t = ctx.t;
   const list = asArray(await keelAPI.dockerVolumes(ctx.scope.signal).catch(() => []));
   body.innerHTML = `
-    ${cardHead({ title: t('tabVolumes') })}
+    ${cardHead({
+      title: t('tabVolumes'),
+      actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="vol-create">${icon('plus', 13)}<span>${esc(t('dockerCreateVolume'))}</span></button>`,
+    })}
     <div class="table-wrap is-cards"><table class="responsive-table">
       <thead><tr><th>Name</th><th>Driver</th><th>Mountpoint</th><th></th></tr></thead>
       <tbody>${
@@ -439,6 +442,22 @@ async function renderVolumes(body, ctx, reload) {
       }</tbody>
     </table></div>
   `;
+  body.querySelector('#vol-create')?.addEventListener('click', () => {
+    openModal({
+      title: t('dockerCreateVolume'),
+      size: 'sm',
+      bodyHTML: `<div class="field"><label>${esc(t('colName'))}</label><input class="input mono" id="nv-name" placeholder="app_data" /></div>`,
+      footerHTML: `<button type="button" class="btn btn-primary" id="nv-go">${esc(t('create'))}</button>`,
+      onMount: (root, close) => {
+        root.querySelector('#nv-go')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            try { await keelAPI.dockerCreateVolume({ name: root.querySelector('#nv-name').value.trim(), driver: 'local' }); toast('OK', 'ok'); close(); reload(); }
+            catch (err) { toast(err.message, 'error'); }
+          })
+        );
+      },
+    });
+  });
   body.querySelectorAll('[data-vrm]').forEach((b) =>
     b.addEventListener('click', async () => {
       const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name: b.dataset.vrm }), message: t('confirmDeleteIrreversible'), danger: true });
@@ -451,11 +470,14 @@ async function renderVolumes(body, ctx, reload) {
   );
 }
 
-async function renderNetworks(body, ctx) {
+async function renderNetworks(body, ctx, reload) {
   const t = ctx.t;
   const list = asArray(await keelAPI.dockerNetworks(ctx.scope.signal).catch(() => []));
   body.innerHTML = `
-    ${cardHead({ title: t('tabNetworks') })}
+    ${cardHead({
+      title: t('tabNetworks'),
+      actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="net-create">${icon('plus', 13)}<span>${esc(t('dockerCreateNetwork'))}</span></button>`,
+    })}
     <div class="table-wrap is-cards"><table class="responsive-table">
       <thead><tr><th>Name</th><th>ID</th><th>Driver</th><th>Scope</th></tr></thead>
       <tbody>${
@@ -465,6 +487,22 @@ async function renderNetworks(body, ctx) {
       }</tbody>
     </table></div>
   `;
+  body.querySelector('#net-create')?.addEventListener('click', () => {
+    openModal({
+      title: t('dockerCreateNetwork'),
+      size: 'sm',
+      bodyHTML: `<div class="field"><label>${esc(t('colName'))}</label><input class="input mono" id="nn-name" placeholder="app_net" /></div><div class="field"><label>Driver</label><select class="select" id="nn-drv"><option value="bridge">bridge</option><option value="overlay">overlay</option><option value="macvlan">macvlan</option><option value="ipvlan">ipvlan</option></select></div>`,
+      footerHTML: `<button type="button" class="btn btn-primary" id="nn-go">${esc(t('create'))}</button>`,
+      onMount: (root, close) => {
+        root.querySelector('#nn-go')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            try { await keelAPI.dockerCreateNetwork({ name: root.querySelector('#nn-name').value.trim(), driver: root.querySelector('#nn-drv').value }); toast('OK', 'ok'); close(); reload(); }
+            catch (err) { toast(err.message, 'error'); }
+          })
+        );
+      },
+    });
+  });
 }
 
 function renderConvertRun(body, ctx) {

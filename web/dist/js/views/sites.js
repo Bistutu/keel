@@ -9,6 +9,7 @@ import {
   confirmDialog,
   toast,
   withBusy,
+  formatBytes,
   formatTime,
   badgeForRisk,
   badgeForStatus,
@@ -84,6 +85,7 @@ async function renderSitesList(body, ctx, reload) {
                       <td data-label="TLS"><span class="badge ${s.tls_mode === 'off' || (!s.tls_mode && !s.auto_https) ? '' : 'ok'}">${esc(s.tls_mode || (s.auto_https ? 'auto' : 'off'))}</span></td>
                       <td data-label="Status">${badgeForStatus(s.enabled ? 'enabled' : 'disabled')} ${s.last_probe ? `<span class="badge ${s.last_probe.ok ? 'ok' : 'danger'} num">${esc(s.last_probe.status || 'ERR')} · ${esc(s.last_probe.latency_ms)}ms</span>` : ''}</td>
                       <td class="col-actions"><div class="table-actions">
+                        <button type="button" class="btn btn-sm" data-stats="${esc(s.name)}">${esc(t('siteAccessStats'))}</button>
                         ${s.upstream ? `<button type="button" class="btn btn-sm" data-probe="${esc(s.name)}">${esc(t('probe'))}</button>` : ''}
                         <button type="button" class="btn btn-sm" data-edit="${esc(s.name)}">${esc(t('edit'))}</button>
                         <button type="button" class="btn btn-sm btn-danger" data-del="${esc(s.name)}">${esc(t('delete'))}</button>
@@ -142,8 +144,22 @@ async function renderSitesList(body, ctx, reload) {
         <div class="row mb-md">
           <label class="checkbox"><input type="checkbox" id="f-forcehttps"${s.force_https ? ' checked' : ''} /> Force HTTPS</label>
           <label class="checkbox"><input type="checkbox" id="f-ws"${s.websocket ? ' checked' : ''} /> WebSocket</label>
+          <label class="checkbox"><input type="checkbox" id="f-compress"${s.compress ? ' checked' : ''} /> Compress (gzip/zstd)</label>
           <label class="checkbox"><input type="checkbox" id="f-enabled"${s.enabled ? ' checked' : ''} /> ${esc(t('enabled'))}</label>
         </div>
+        <details class="mb-md">
+          <summary class="summary-btn">${esc(t('siteAdvancedTitle'))}</summary>
+          <div class="stack-v mt-sm">
+            <div class="field"><label for="f-upstreams">Upstreams (LB, one per line)</label><textarea class="textarea ta-sm" id="f-upstreams">${esc(asArray(s.upstreams).join('\n'))}</textarea></div>
+            <div class="form-row-3">
+              <div class="field"><label for="f-rps">RateLimit RPS</label><input class="input num" type="number" min="0" id="f-rps" value="${esc(s.rate_limit_rps || 0)}" /></div>
+              <div class="field"><label for="f-ipallow">IP Allow (CIDRs ,)</label><input class="input mono" id="f-ipallow" value="${esc(asArray(s.ip_allow).join(', '))}" /></div>
+              <div class="field"><label for="f-ipdeny">IP Deny (CIDRs ,)</label><input class="input mono" id="f-ipdeny" value="${esc(asArray(s.ip_deny).join(', '))}" /></div>
+            </div>
+            <div class="field"><label for="f-alog">Access Log Path</label><input class="input mono" id="f-alog" value="${esc(s.access_log_path || '')}" placeholder="/var/log/caddy/blog.log" /></div>
+            <div class="field"><label for="f-snip">Custom Snippet</label><textarea class="textarea ta-sm" id="f-snip">${esc(s.custom_snippet || '')}</textarea></div>
+          </div>
+        </details>
         <div id="site-preview-area"></div>
       `,
       footerHTML: `
@@ -167,8 +183,18 @@ async function renderSitesList(body, ctx, reload) {
             auto_https: mode !== 'off',
             force_https: root.querySelector('#f-forcehttps').checked,
             websocket: root.querySelector('#f-ws').checked,
+            compress: root.querySelector('#f-compress').checked,
             enabled: root.querySelector('#f-enabled').checked,
+            rate_limit_rps: Number(root.querySelector('#f-rps').value) || 0,
+            access_log_path: root.querySelector('#f-alog').value.trim(),
+            custom_snippet: root.querySelector('#f-snip').value,
           };
+          const upstreams = root.querySelector('#f-upstreams').value.split('\n').map((x) => x.trim()).filter(Boolean);
+          if (upstreams.length) payload.upstreams = upstreams;
+          const ipAllow = root.querySelector('#f-ipallow').value.split(',').map((x) => x.trim()).filter(Boolean);
+          if (ipAllow.length) payload.ip_allow = ipAllow;
+          const ipDeny = root.querySelector('#f-ipdeny').value.split(',').map((x) => x.trim()).filter(Boolean);
+          if (ipDeny.length) payload.ip_deny = ipDeny;
           const headers = splitHeadersText(root.querySelector('#f-headers').value);
           if (Object.keys(headers).length) payload.headers = headers;
           return payload;
@@ -209,6 +235,37 @@ async function renderSitesList(body, ctx, reload) {
   body.querySelector('#empty-new-site')?.addEventListener('click', () => openEditor(null));
   body.querySelectorAll('[data-edit]').forEach((b) =>
     b.addEventListener('click', () => openEditor(sites.find((s) => s.name === b.dataset.edit)))
+  );
+  body.querySelectorAll('[data-stats]').forEach((b) =>
+    b.addEventListener('click', () =>
+      withBusy(b, async () => {
+        try {
+          const st = (await keelAPI.siteAccessStats(b.dataset.stats)) || {};
+          const paths = asArray(st.top_paths);
+          const ips = asArray(st.top_ips);
+          const errs = asArray(st.recent_errors);
+          openDrawer({
+            title: `${t('siteAccessStats')}: ${b.dataset.stats}`,
+            size: 'lg',
+            bodyHTML: !st.total_requests
+              ? emptyState({ iconName: 'activity', title: t('siteAccessStatsEmpty') })
+              : `<div class="stack-v">
+                  <div class="grid-4">
+                    <div class="metric"><div class="metric-label">Requests</div><div class="metric-val">${esc(st.total_requests)}</div><div class="metric-foot num">${formatBytes(st.total_bytes || 0)}</div></div>
+                    <div class="metric"><div class="metric-label">2xx</div><div class="metric-val text-ok">${esc(st.status_2xx || 0)}</div></div>
+                    <div class="metric"><div class="metric-label">3xx / 4xx</div><div class="metric-val text-warn">${esc(st.status_3xx || 0)} / ${esc(st.status_4xx || 0)}</div></div>
+                    <div class="metric"><div class="metric-label">5xx</div><div class="metric-val text-danger">${esc(st.status_5xx || 0)}</div></div>
+                  </div>
+                  <div class="grid-2">
+                    <div class="card"><div class="card-head"><h3 class="card-title">Top Paths</h3></div><div class="table-wrap"><table><tbody>${paths.map((p) => `<tr><td class="mono text-xs">${esc(p.key)}</td><td class="num text-xs">${esc(p.count)}</td></tr>`).join('') || `<tr><td colspan="2" class="empty-cell"><div class="empty">-</div></td></tr>`}</tbody></table></div></div>
+                    <div class="card"><div class="card-head"><h3 class="card-title">Top IPs</h3></div><div class="table-wrap"><table><tbody>${ips.map((p) => `<tr><td class="mono text-xs">${esc(p.key)}</td><td class="num text-xs">${esc(p.count)}</td></tr>`).join('') || `<tr><td colspan="2" class="empty-cell"><div class="empty">-</div></td></tr>`}</tbody></table></div></div>
+                  </div>
+                  ${errs.length ? `<div class="card"><div class="card-head"><h3 class="card-title">Recent Errors</h3></div><div class="table-wrap"><table><tbody>${errs.map((er) => `<tr><td class="num text-xs">${esc(er.status)}</td><td class="mono text-xs">${esc(er.method || '')} ${esc(er.path || '')}</td><td class="mono text-xs subtle">${esc(er.client_ip || '')}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+                </div>`,
+          });
+        } catch (err) { toast(err.message, 'error'); }
+      })
+    )
   );
   body.querySelectorAll('[data-probe]').forEach((b) =>
     b.addEventListener('click', () =>

@@ -119,24 +119,41 @@ type ProbeResult struct {
 // SiteProbeResult preserves backwards naming alongside ProbeResult.
 type SiteProbeResult = ProbeResult
 
+type SiteRedirect struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Code int    `json:"code,omitempty"` // 301 | 302 | 307 | 308 (default 301)
+}
+
 type Site struct {
-	Name        string            `json:"name"`
-	Domains     []string          `json:"domains"`
-	Upstream    string            `json:"upstream,omitempty"`
-	StaticRoot  string            `json:"static_root,omitempty"`
-	AutoHTTPS   bool              `json:"auto_https"`
-	ForceHTTPS  bool              `json:"force_https"`
-	TLSMode     string            `json:"tls_mode,omitempty"` // "auto" | "custom" | "off"
-	TLSCertID   string            `json:"tls_cert_id,omitempty"`
-	HealthPath  string            `json:"health_path,omitempty"`
-	LastProbe   *ProbeResult      `json:"last_probe,omitempty"`
-	WebSocket   bool              `json:"websocket"`
-	Headers     map[string]string `json:"headers,omitempty"`
-	MaxBodyMB   int               `json:"max_body_mb,omitempty"`
-	Enabled     bool              `json:"enabled"`
-	ProxyEngine string            `json:"proxy_engine,omitempty"`
-	Notes       string            `json:"notes,omitempty"`
-	UpdatedAt   time.Time         `json:"updated_at"`
+	Name             string            `json:"name"`
+	Domains          []string          `json:"domains"`
+	Upstream         string            `json:"upstream,omitempty"`
+	Upstreams        []string          `json:"upstreams,omitempty"`
+	StaticRoot       string            `json:"static_root,omitempty"`
+	Redirects        []SiteRedirect    `json:"redirects,omitempty"`
+	IPAllow          []string          `json:"ip_allow,omitempty"`
+	IPDeny           []string          `json:"ip_deny,omitempty"`
+	BasicAuthEnabled bool              `json:"basic_auth_enabled,omitempty"`
+	BasicAuthUser    string            `json:"basic_auth_user,omitempty"`
+	BasicAuthHash    string            `json:"-"`
+	Compress         bool              `json:"compress,omitempty"`
+	RateLimitRPS     int               `json:"rate_limit_rps,omitempty"`
+	AccessLogPath    string            `json:"access_log_path,omitempty"`
+	CustomSnippet    string            `json:"custom_snippet,omitempty"`
+	AutoHTTPS        bool              `json:"auto_https"`
+	ForceHTTPS       bool              `json:"force_https"`
+	TLSMode          string            `json:"tls_mode,omitempty"` // "auto" | "custom" | "off"
+	TLSCertID        string            `json:"tls_cert_id,omitempty"`
+	HealthPath       string            `json:"health_path,omitempty"`
+	LastProbe        *ProbeResult      `json:"last_probe,omitempty"`
+	WebSocket        bool              `json:"websocket"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	MaxBodyMB        int               `json:"max_body_mb,omitempty"`
+	Enabled          bool              `json:"enabled"`
+	ProxyEngine      string            `json:"proxy_engine,omitempty"`
+	Notes            string            `json:"notes,omitempty"`
+	UpdatedAt        time.Time         `json:"updated_at"`
 }
 
 type Stack struct {
@@ -204,18 +221,20 @@ type DeadmanStatus struct {
 }
 
 type ScheduleTask struct {
-	ID             string     `json:"id"`
-	Name           string     `json:"name"`
-	CronExpr       string     `json:"cron_expr"`
-	Command        string     `json:"command"`
-	Enabled        bool       `json:"enabled"`
-	LastRunAt      *time.Time `json:"last_run_at,omitempty"`
-	NextRunAt      *time.Time `json:"next_run_at,omitempty"`
-	LastStatus     string     `json:"last_status,omitempty"`
-	LastDurationMs int64      `json:"last_duration_ms,omitempty"`
-	LastOutput     string     `json:"last_output,omitempty"`
-	RunCount       int        `json:"run_count,omitempty"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	TaskType       string            `json:"task_type,omitempty"` // "shell" | "backup_site" | "backup_db" | "url_curl" | "clean_logs" | "renew_ssl"
+	TaskParams     map[string]string `json:"task_params,omitempty"`
+	CronExpr       string            `json:"cron_expr"`
+	Command        string            `json:"command"`
+	Enabled        bool              `json:"enabled"`
+	LastRunAt      *time.Time        `json:"last_run_at,omitempty"`
+	NextRunAt      *time.Time        `json:"next_run_at,omitempty"`
+	LastStatus     string            `json:"last_status,omitempty"`
+	LastDurationMs int64             `json:"last_duration_ms,omitempty"`
+	LastOutput     string            `json:"last_output,omitempty"`
+	RunCount       int               `json:"run_count,omitempty"`
+	UpdatedAt      time.Time         `json:"updated_at"`
 }
 
 type ScheduleRun struct {

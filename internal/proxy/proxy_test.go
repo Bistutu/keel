@@ -119,3 +119,87 @@ func TestSaveSiteNginxTLSForceHTTPSAndDriver(t *testing.T) {
 		t.Fatalf("expected honest dryrun result, got %+v err=%v", dr, err)
 	}
 }
+
+func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
+	site := model.Site{
+		Name:             "api-gw",
+		Domains:          []string{"api.example.com"},
+		Upstreams:        []string{"http://127.0.0.1:8081", "http://127.0.0.1:8082"},
+		Redirects:        []model.SiteRedirect{{From: "/old", To: "/new", Code: 301}},
+		IPAllow:          []string{"10.0.0.0/8"},
+		IPDeny:           []string{"203.0.113.9"},
+		BasicAuthEnabled: true,
+		BasicAuthUser:    "ops",
+		Compress:         true,
+		RateLimitRPS:     50,
+		AccessLogPath:    "/var/log/keel/api.log",
+		CustomSnippet:    "# custom header\nheader X-Keel \"ok\"",
+		Enabled:          true,
+		TLSMode:          "off",
+	}
+	if errs := ValidateSite(site); len(errs) != 0 {
+		t.Fatalf("unexpected validation errors: %+v", errs)
+	}
+	bad := site
+	bad.CustomSnippet = "location / { broken"
+	bad.IPDeny = []string{"not-a-cidr"}
+	if errs := ValidateSite(bad); len(errs) < 2 {
+		t.Fatalf("expected brace and CIDR validation errors, got %+v", errs)
+	}
+
+	caddy := RenderCaddyfile([]model.Site{site})
+	for _, want := range []string{
+		"reverse_proxy http://127.0.0.1:8081 http://127.0.0.1:8082",
+		"lb_policy round_robin",
+		"redir /old /new 301",
+		"@keel_deny remote_ip 203.0.113.9",
+		"@keel_not_allow not remote_ip 10.0.0.0/8",
+		"output file /var/log/keel/api.log",
+		"rate_limit 50 rps",
+		"basic_auth enabled for user \"ops\"",
+	} {
+		if !strings.Contains(caddy, want) {
+			t.Errorf("Caddyfile missing %q:\n%s", want, caddy)
+		}
+	}
+
+	ng := RenderNginxSite(site)
+	for _, want := range []string{
+		"upstream keel_api_gw {",
+		"server 127.0.0.1:8081;",
+		"server 127.0.0.1:8082;",
+		"proxy_pass http://keel_api_gw;",
+		"gzip on;",
+		"deny 203.0.113.9;",
+		"allow 10.0.0.0/8;",
+		"deny all;",
+		"location = /old { return 301 /new; }",
+		"access_log /var/log/keel/api.log;",
+		"rate_limit 50r/s",
+	} {
+		if !strings.Contains(ng, want) {
+			t.Errorf("Nginx config missing %q:\n%s", want, ng)
+		}
+	}
+
+	sample := strings.Join([]string{
+		`1.2.3.4 - - [19/Dec/2026:10:00:00 +0000] "GET /home?a=1 HTTP/1.1" 200 100 "-" "curl"`,
+		`1.2.3.4 - - [19/Dec/2026:10:00:01 +0000] "GET /miss HTTP/1.1" 404 20 "-" "curl"`,
+		`{"ts":1766138402,"status":502,"size":50,"request":{"remote_ip":"5.6.7.8","method":"POST","uri":"/api/v1"}}`,
+		`{"ts":1766138403,"status":301,"size":0,"request":{"client_ip":"1.2.3.4","method":"GET","uri":"/old"}}`,
+		`malformed line should be skipped safely`,
+	}, "\n")
+	stats := AnalyzeAccessLogReader(strings.NewReader(sample), 5)
+	if stats.TotalRequests != 4 || stats.TotalBytes != 170 {
+		t.Fatalf("unexpected totals: %+v", stats)
+	}
+	if stats.Status2xx != 1 || stats.Status3xx != 1 || stats.Status4xx != 1 || stats.Status5xx != 1 {
+		t.Fatalf("unexpected status buckets: %+v", stats)
+	}
+	if len(stats.TopIPs) == 0 || stats.TopIPs[0].Key != "1.2.3.4" || stats.TopIPs[0].Count != 3 {
+		t.Fatalf("unexpected TopIPs: %+v", stats.TopIPs)
+	}
+	if len(stats.RecentErrors) != 2 || stats.RecentErrors[0].Status != 502 {
+		t.Fatalf("unexpected RecentErrors: %+v", stats.RecentErrors)
+	}
+}

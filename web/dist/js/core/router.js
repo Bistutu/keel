@@ -4,7 +4,7 @@
 export const NAV_GROUPS = [
   { key: 'groupMonitor', items: ['overview', 'processes', 'topology', 'logs'] },
   { key: 'groupDeploy', items: ['sites', 'containers', 'apps', 'databases', 'services'] },
-  { key: 'groupSystem', items: ['files', 'terminal', 'firewall', 'automation'] },
+  { key: 'groupSystem', items: ['files', 'terminal', 'firewall', 'security', 'automation'] },
   { key: 'groupControl', items: ['plans', 'alerts', 'settings'] },
 ];
 
@@ -28,7 +28,6 @@ export const ROUTE_ALIASES = {
   drift: { view: 'plans', params: { tab: 'drift' } },
   mcp: { view: 'plans', params: { tab: 'mcp' } },
   audit: { view: 'alerts', params: { tab: 'audit' } },
-  security: { view: 'settings', params: { tab: 'security' } },
   tokens: { view: 'settings', params: { tab: 'tokens' } },
   sessions: { view: 'settings', params: { tab: 'sessions' } },
 };

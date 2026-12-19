@@ -34,6 +34,7 @@ const VIEW_LOADERS = {
   files: () => import('./views/files.js'),
   terminal: () => import('./views/terminal.js'),
   firewall: () => import('./views/firewall.js'),
+  security: () => import('./views/security.js'),
   automation: () => import('./views/cron-backups.js'),
   plans: () => import('./views/plans.js'),
   alerts: () => import('./views/audit-alerts.js'),
@@ -51,6 +52,7 @@ const CHORD_ROUTES = {
   f: 'files',
   t: 'terminal',
   w: 'firewall',
+  k: 'security',
   i: 'plans',
   b: 'automation',
 };

@@ -1,7 +1,7 @@
 // View 10: Dual-Mode Terminal — Allow-listed diagnostic console + gated WebSocket PTY terminal.
 
 import { keelAPI, terminalWSURL } from '../api.js';
-import { esc, withBusy } from '../core/dom.js';
+import { esc, asArray, openModal, confirmDialog, toast, withBusy } from '../core/dom.js';
 import { renderAnsiFragment } from '../core/ansi.js';
 import { icon } from '../icons.js';
 import { cardHead, tabsBar } from '../core/widgets.js';
@@ -52,13 +52,24 @@ export async function mount(el, ctx) {
     else renderDiag(body);
   };
 
-  const renderDiag = (body) => {
+  const renderDiag = async (body) => {
+    const snippets = asArray(await keelAPI.terminalSnippets(ctx.scope.signal).catch(() => []));
     body.innerHTML = `<div class="stack-v">
       <div class="row">
         ${QUICK_CMDS.map((c) => `<button type="button" class="btn btn-sm" data-quick="${esc(c)}">${esc(c)}</button>`).join('')}
         <span class="spacer"></span>
+        <button type="button" class="btn btn-sm" id="snp-add">${icon('plus', 12)}<span>${esc(t('termSnippetAdd'))}</span></button>
         <button type="button" class="btn btn-sm btn-ghost" id="diag-clear">${esc(t('logsClear'))}</button>
       </div>
+      ${
+        snippets.length > 0
+          ? `<div class="row"><span class="text-xs subtle">${esc(t('termSnippetsTitle'))}:</span>${snippets
+              .map(
+                (sn) => `<span class="badge"><button type="button" class="crumb-btn" data-snp-cmd="${esc(sn.command)}" title="${esc(sn.command)}">${esc(sn.name)}</button><button type="button" class="crumb-btn" data-snp-del="${esc(sn.id)}" aria-label="${esc(t('delete'))}">×</button></span>`
+              )
+              .join('')}</div>`
+          : ''
+      }
       <div class="row">
         <input class="input mono toolbar-search w-full" id="diag-cmd" placeholder="${esc(t('terminalPlaceholder'))}" autocomplete="off" />
         <button type="button" class="btn btn-primary" id="diag-run">${esc(t('terminalRun'))}</button>
@@ -93,6 +104,43 @@ export async function mount(el, ctx) {
     body.querySelectorAll('[data-quick]').forEach((b) =>
       b.addEventListener('click', () => { inp.value = b.dataset.quick; run(b.dataset.quick, b); })
     );
+    body.querySelectorAll('[data-snp-cmd]').forEach((b) =>
+      b.addEventListener('click', () => { inp.value = b.dataset.snpCmd; inp.focus(); })
+    );
+    body.querySelectorAll('[data-snp-del]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const ok = await confirmDialog({ title: t('delete'), message: t('confirmDeleteIrreversible'), danger: true });
+        if (!ok) return;
+        try { await keelAPI.deleteTerminalSnippet(b.dataset.snpDel); renderDiag(body); }
+        catch (err) { toast(err.message, 'error'); }
+      })
+    );
+    body.querySelector('#snp-add')?.addEventListener('click', () => {
+      openModal({
+        title: t('termSnippetAdd'),
+        size: 'sm',
+        bodyHTML: `
+          <div class="field"><label for="sn-name">${esc(t('colName'))}</label><input class="input" id="sn-name" placeholder="Disk usage" /></div>
+          <div class="field"><label for="sn-cmd">Command</label><input class="input mono" id="sn-cmd" value="${esc(inp.value.trim())}" placeholder="df -h" /></div>
+        `,
+        footerHTML: `<button type="button" class="btn btn-primary" id="sn-save">${esc(t('save'))}</button>`,
+        onMount: (root, close) => {
+          root.querySelector('#sn-save')?.addEventListener('click', (e) =>
+            withBusy(e.currentTarget, async () => {
+              try {
+                await keelAPI.saveTerminalSnippet({
+                  name: root.querySelector('#sn-name').value.trim(),
+                  command: root.querySelector('#sn-cmd').value.trim(),
+                });
+                toast(t('save'), 'ok');
+                close();
+                renderDiag(body);
+              } catch (err) { toast(err.message, 'error'); }
+            })
+          );
+        },
+      });
+    });
     body.querySelector('#diag-run')?.addEventListener('click', (e) => run(inp.value, e.currentTarget));
     body.querySelector('#diag-clear')?.addEventListener('click', () => { out.textContent = '$ ready.'; });
     inp?.addEventListener('keydown', (e) => {

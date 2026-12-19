@@ -227,13 +227,14 @@ func ValidateSite(s model.Site) []string {
 			msgs = append(msgs, err.Error())
 		}
 	}
-	hasUpstream := strings.TrimSpace(s.Upstream) != ""
+	allUpstreams := collectUpstreams(s)
+	hasUpstream := len(allUpstreams) > 0
 	hasStatic := strings.TrimSpace(s.StaticRoot) != ""
 	if !hasUpstream && !hasStatic {
-		msgs = append(msgs, "either upstream URL or static_root must be set")
+		msgs = append(msgs, "either upstream/upstreams URL or static_root must be set")
 	}
-	if hasUpstream {
-		up := strings.TrimSpace(s.Upstream)
+	for _, rawUp := range allUpstreams {
+		up := strings.TrimSpace(rawUp)
 		if strings.ContainsAny(up, "\r\n\t ;{}'\"`\\") {
 			msgs = append(msgs, "upstream contains forbidden characters")
 		} else {
@@ -241,6 +242,48 @@ func ValidateSite(s model.Site) []string {
 			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 				msgs = append(msgs, fmt.Sprintf("upstream %q must be a valid http(s):// URL", up))
 			}
+		}
+	}
+	for i, rd := range s.Redirects {
+		from := strings.TrimSpace(rd.From)
+		to := strings.TrimSpace(rd.To)
+		if !strings.HasPrefix(from, "/") || strings.ContainsAny(from, "\r\n\t ;{}'\"`\\") {
+			msgs = append(msgs, fmt.Sprintf("redirect[%d]: from %q must start with '/' and contain no forbidden characters", i, from))
+		}
+		if strings.ContainsAny(to, "\r\n\t ;{}'\"`\\") || (!strings.HasPrefix(to, "/") && !strings.HasPrefix(to, "http://") && !strings.HasPrefix(to, "https://")) {
+			msgs = append(msgs, fmt.Sprintf("redirect[%d]: to %q must be a relative path or http(s) URL", i, to))
+		}
+		if rd.Code != 0 && rd.Code != 301 && rd.Code != 302 && rd.Code != 307 && rd.Code != 308 {
+			msgs = append(msgs, fmt.Sprintf("redirect[%d]: code must be 301, 302, 307, or 308", i))
+		}
+	}
+	for _, cidr := range s.IPAllow {
+		if err := model.ValidateCIDR(cidr); err != nil {
+			msgs = append(msgs, "ip_allow: "+err.Error())
+		}
+	}
+	for _, cidr := range s.IPDeny {
+		if err := model.ValidateCIDR(cidr); err != nil {
+			msgs = append(msgs, "ip_deny: "+err.Error())
+		}
+	}
+	if s.BasicAuthEnabled {
+		u := strings.TrimSpace(s.BasicAuthUser)
+		if u == "" || strings.ContainsAny(u, "\r\n\t :;{}'\"`\\") {
+			msgs = append(msgs, "basic_auth_user is required and cannot contain forbidden characters")
+		}
+	}
+	if s.RateLimitRPS < 0 || s.RateLimitRPS > 100000 {
+		msgs = append(msgs, "rate_limit_rps must be between 0 and 100000")
+	}
+	if lp := strings.TrimSpace(s.AccessLogPath); lp != "" {
+		if !strings.HasPrefix(lp, "/") || strings.Contains(lp, "..") || strings.ContainsAny(lp, "\r\n\t ;{}'\"`\\") {
+			msgs = append(msgs, fmt.Sprintf("access_log_path %q must be a safe absolute path", lp))
+		}
+	}
+	if s.CustomSnippet != "" {
+		if err := validateCustomSnippet(s.CustomSnippet); err != nil {
+			msgs = append(msgs, err.Error())
 		}
 	}
 	if hasStatic {
@@ -368,6 +411,32 @@ func renderCaddyfileWithResolver(sites []model.Site, resolver CertPathResolver) 
 			}
 		}
 		sb.WriteString("    encode zstd gzip\n")
+		if s.AccessLogPath != "" {
+			fmt.Fprintf(&sb, "    log {\n        output file %s\n        format json\n    }\n", s.AccessLogPath)
+		}
+		if s.RateLimitRPS > 0 {
+			fmt.Fprintf(&sb, "    # rate_limit %d rps (requires caddy-ratelimit module if enforced at edge)\n", s.RateLimitRPS)
+		}
+		if len(s.IPDeny) > 0 {
+			fmt.Fprintf(&sb, "    @keel_deny remote_ip %s\n    abort @keel_deny\n", strings.Join(s.IPDeny, " "))
+		}
+		if len(s.IPAllow) > 0 {
+			fmt.Fprintf(&sb, "    @keel_not_allow not remote_ip %s\n    abort @keel_not_allow\n", strings.Join(s.IPAllow, " "))
+		}
+		if s.BasicAuthEnabled && s.BasicAuthUser != "" {
+			if s.BasicAuthHash != "" {
+				fmt.Fprintf(&sb, "    basic_auth {\n        %s %s\n    }\n", s.BasicAuthUser, s.BasicAuthHash)
+			} else {
+				fmt.Fprintf(&sb, "    # basic_auth enabled for user %q (attach bcrypt hash from secret vault)\n", s.BasicAuthUser)
+			}
+		}
+		for _, rd := range s.Redirects {
+			code := rd.Code
+			if code == 0 {
+				code = 301
+			}
+			fmt.Fprintf(&sb, "    redir %s %s %d\n", rd.From, rd.To, code)
+		}
 		if s.MaxBodyMB > 0 {
 			fmt.Fprintf(&sb, "    request_body {\n        max_size %dMB\n    }\n", s.MaxBodyMB)
 		}
@@ -378,8 +447,12 @@ func renderCaddyfileWithResolver(sites []model.Site, resolver CertPathResolver) 
 			}
 			sb.WriteString("    }\n")
 		}
-		if s.Upstream != "" {
-			fmt.Fprintf(&sb, "    reverse_proxy %s {\n", s.Upstream)
+		upstreams := collectUpstreams(s)
+		if len(upstreams) > 0 {
+			fmt.Fprintf(&sb, "    reverse_proxy %s {\n", strings.Join(upstreams, " "))
+			if len(upstreams) > 1 {
+				sb.WriteString("        lb_policy round_robin\n")
+			}
 			if s.WebSocket {
 				sb.WriteString("        # WebSocket upgrades handled natively by Caddy\n")
 			}
@@ -388,6 +461,11 @@ func renderCaddyfileWithResolver(sites []model.Site, resolver CertPathResolver) 
 		} else if s.StaticRoot != "" {
 			fmt.Fprintf(&sb, "    root * %s\n", s.StaticRoot)
 			sb.WriteString("    file_server\n")
+		}
+		if strings.TrimSpace(s.CustomSnippet) != "" {
+			for _, line := range strings.Split(strings.TrimSpace(s.CustomSnippet), "\n") {
+				sb.WriteString("    " + line + "\n")
+			}
 		}
 		sb.WriteString("}\n\n")
 	}
@@ -425,6 +503,17 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# Generated by Keel Control Plane — site: %s (tls=%s)\n", s.Name, tlsMode)
+	upstreams := collectUpstreams(s)
+	upstreamName := "keel_" + strings.ReplaceAll(s.Name, "-", "_")
+	if len(upstreams) > 1 {
+		fmt.Fprintf(&sb, "upstream %s {\n", upstreamName)
+		for _, up := range upstreams {
+			if u, err := url.Parse(up); err == nil && u.Host != "" {
+				fmt.Fprintf(&sb, "    server %s;\n", u.Host)
+			}
+		}
+		sb.WriteString("}\n\n")
+	}
 	if hasCert && s.ForceHTTPS {
 		sb.WriteString("server {\n")
 		sb.WriteString("    listen 80;\n")
@@ -455,6 +544,34 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 	if s.MaxBodyMB > 0 {
 		fmt.Fprintf(&sb, "    client_max_body_size %dm;\n", s.MaxBodyMB)
 	}
+	if s.Compress {
+		sb.WriteString("    gzip on;\n    gzip_min_length 1024;\n    gzip_types text/plain text/css application/json application/javascript;\n")
+	}
+	if s.AccessLogPath != "" {
+		fmt.Fprintf(&sb, "    access_log %s;\n", s.AccessLogPath)
+	}
+	if s.RateLimitRPS > 0 {
+		fmt.Fprintf(&sb, "    # rate_limit %dr/s (configure limit_req_zone in http{} block)\n", s.RateLimitRPS)
+	}
+	for _, cidr := range s.IPDeny {
+		fmt.Fprintf(&sb, "    deny %s;\n", cidr)
+	}
+	if len(s.IPAllow) > 0 {
+		for _, cidr := range s.IPAllow {
+			fmt.Fprintf(&sb, "    allow %s;\n", cidr)
+		}
+		sb.WriteString("    deny all;\n")
+	}
+	if s.BasicAuthEnabled && s.BasicAuthUser != "" {
+		fmt.Fprintf(&sb, "    # basic_auth enabled for user %q (attach htpasswd file)\n", s.BasicAuthUser)
+	}
+	for _, rd := range s.Redirects {
+		code := rd.Code
+		if code == 0 {
+			code = 301
+		}
+		fmt.Fprintf(&sb, "    location = %s { return %d %s; }\n", rd.From, code, rd.To)
+	}
 
 	writeHeaders := func(indent string) {
 		for _, k := range sortedKeys(s.Headers) {
@@ -462,10 +579,18 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 		}
 	}
 
-	if s.Upstream != "" {
+	if len(upstreams) > 0 {
+		target := upstreams[0]
+		if len(upstreams) > 1 {
+			if u, err := url.Parse(upstreams[0]); err == nil && u.Scheme != "" {
+				target = u.Scheme + "://" + upstreamName
+			} else {
+				target = "http://" + upstreamName
+			}
+		}
 		sb.WriteString("    location / {\n")
 		writeHeaders("        ")
-		fmt.Fprintf(&sb, "        proxy_pass %s;\n", s.Upstream)
+		fmt.Fprintf(&sb, "        proxy_pass %s;\n", target)
 		sb.WriteString("        proxy_set_header Host $host;\n")
 		sb.WriteString("        proxy_set_header X-Real-IP $remote_addr;\n")
 		sb.WriteString("        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n")
@@ -485,6 +610,11 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 		writeHeaders("        ")
 		sb.WriteString("        try_files $uri $uri/ =404;\n")
 		sb.WriteString("    }\n")
+	}
+	if strings.TrimSpace(s.CustomSnippet) != "" {
+		for _, line := range strings.Split(strings.TrimSpace(s.CustomSnippet), "\n") {
+			sb.WriteString("    " + line + "\n")
+		}
 	}
 	sb.WriteString("}\n")
 	return sb.String()
@@ -903,4 +1033,42 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+func collectUpstreams(s model.Site) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		u := strings.TrimSpace(raw)
+		if u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	add(s.Upstream)
+	for _, u := range s.Upstreams {
+		add(u)
+	}
+	return out
+}
+
+func validateCustomSnippet(snippet string) error {
+	if strings.ContainsRune(snippet, 0) || strings.ContainsRune(snippet, '\r') {
+		return errors.New("custom_snippet cannot contain NUL or CR characters")
+	}
+	depth := 0
+	for _, r := range snippet {
+		if r == '{' {
+			depth++
+		} else if r == '}' {
+			depth--
+			if depth < 0 {
+				return errors.New("custom_snippet has unbalanced braces")
+			}
+		}
+	}
+	if depth != 0 {
+		return errors.New("custom_snippet has unbalanced braces")
+	}
+	return nil
 }

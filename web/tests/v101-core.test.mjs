@@ -94,8 +94,8 @@ test('router parses parameterized hashes, resolves legacy aliases, and blocks ba
   assert.equal(parseRoute('#/backups').params.tab, 'backups');
   assert.equal(parseRoute('#/drift').view, 'plans');
   assert.equal(parseRoute('#/drift').params.tab, 'drift');
-  assert.equal(parseRoute('#/security').view, 'settings');
-  assert.equal(parseRoute('#/security').params.tab, 'security');
+  assert.equal(parseRoute('#/security').view, 'security');
+  assert.equal(parseRoute('#/settings?tab=security').view, 'settings');
   assert.equal(parseRoute('#/db').view, 'databases');
   assert.equal(parseRoute('#/acme').view, 'sites');
   assert.equal(parseRoute('#/acme').params.tab, 'acme');
@@ -104,7 +104,7 @@ test('router parses parameterized hashes, resolves legacy aliases, and blocks ba
   assert.equal(parseRoute('#/sites/..').id, '');
   assert.equal(parseRoute('#/sites/%2e%2e').id, '');
   assert.equal(parseRoute('#/nonexistent-view').view, 'overview');
-  assert.equal(VALID_VIEWS.size, 16);
+  assert.equal(VALID_VIEWS.size, 17);
   assert.equal(buildHash('plans', 'p_1', { status: 'pending', empty: '' }), '#/plans/p_1?status=pending');
 });
 
