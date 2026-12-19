@@ -125,3 +125,9 @@ func TestFirewallDeadmanOSRollbackAndProtectedPorts(t *testing.T) {
 		t.Fatal("expected deadman inactive after auto-rollback")
 	}
 }
+
+func TestDetectDriverFallsBackToDryRunWhenUnprivileged(t *testing.T) {
+	if drv := detectDriver(1000); drv.Name() != "dryrun" || drv.Available() {
+		t.Fatalf("expected dryrun driver for non-root euid=1000, got name=%q avail=%v", drv.Name(), drv.Available())
+	}
+}
