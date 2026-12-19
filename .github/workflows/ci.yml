@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
-    name: Test & Build
+  test-linux:
+    name: Test & Cross-Compile (Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -24,15 +24,63 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
+          cache: false # zero third-party deps (no go.sum); cached explicitly below
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/go-build
+          key: go-build-linux-${{ hashFiles('**/*.go', 'go.mod') }}
+          restore-keys: go-build-linux-
 
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
+      - name: Format & shell check
+        run: |
+          UNFMT="$(gofmt -l internal/netguard internal/catalog internal/tlsinfo internal/alerts)"
+          if [ -n "$UNFMT" ]; then
+            echo "Unformatted Go files:"
+            echo "$UNFMT"
+            exit 1
+          fi
+          sh -n scripts/install.sh
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning scripts/install.sh
+          fi
+
       - name: Run full regression suite
         run: ./scripts/regression.sh
 
-      - name: Smoke cross-compile (linux/arm64 & darwin/arm64)
+      - name: Multi-arch cross-compile smoke
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/keel-linux-arm64 ./cmd/keel
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/keel-darwin-arm64 ./cmd/keel
+          LDFLAGS="-s -w -X main.version=ci -X main.commit=${GITHUB_SHA::7}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-amd64 ./cmd/keel
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-arm64 ./cmd/keel
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-armv7 ./cmd/keel
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-darwin-amd64 ./cmd/keel
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-darwin-arm64 ./cmd/keel
+          ls -lh /tmp/keel-*
+
+  smoke-macos:
+    name: macOS Smoke Tests
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-build-macos-${{ hashFiles('**/*.go', 'go.mod') }}
+          restore-keys: go-build-macos-
+
+      - name: Run targeted macOS unit tests
+        run: go test -race -count=1 ./internal/sysinfo/... ./internal/catalog/... ./internal/tlsinfo/... ./internal/alerts/...
