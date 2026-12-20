@@ -36,19 +36,70 @@ const (
 
 	DNSProviderManual     = "manual"
 	DNSProviderCloudflare = "cloudflare"
+	DNSProviderAliDNS     = "alidns"
+	DNSProviderDNSPod     = "dnspod"
 
 	DefaultCloudflareAPIBase = "https://api.cloudflare.com/client/v4"
 	DefaultCloudflareKeyName = "acme_cloudflare_token"
+
+	DefaultAliDNSAPIBase = "https://alidns.aliyuncs.com"
+	DefaultAliDNSKeyName = "acme_alidns_credentials"
+
+	DefaultDNSPodAPIBase = "https://dnspod.tencentcloudapi.com"
+	DefaultDNSPodKeyName = "acme_dnspod_credentials"
 
 	maxHTTPBodyBytes = 2 * 1024 * 1024
 )
 
 var (
-	ErrNotFound               = errors.New("acme order not found")
-	ErrInvalidDomain          = errors.New("invalid acme domain")
-	ErrSecretVaultRequired    = errors.New("secret vault callbacks are required to store ACME keys")
-	ErrMissingCloudflareToken = errors.New("cloudflare API token not found in secret vault")
+	ErrNotFound                 = errors.New("acme order not found")
+	ErrInvalidDomain            = errors.New("invalid acme domain")
+	ErrSecretVaultRequired      = errors.New("secret vault callbacks are required to store ACME keys")
+	ErrMissingCloudflareToken   = errors.New("cloudflare API token not found in secret vault")
+	ErrMissingAliDNSCredentials = errors.New("alidns credentials not found in secret vault")
+	ErrMissingDNSPodCredentials = errors.New("dnspod credentials not found in secret vault")
 )
+
+// DNSProviderInfo describes a supported DNS-01 challenge provider.
+type DNSProviderInfo struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	VaultKey      string `json:"vault_key,omitempty"`
+	SecretFormat  string `json:"secret_format,omitempty"`
+	AutoRenewSafe bool   `json:"auto_renew_safe"`
+}
+
+// SupportedDNSProviders returns metadata for all supported DNS-01 providers.
+func SupportedDNSProviders() []DNSProviderInfo {
+	return []DNSProviderInfo{
+		{
+			ID:            DNSProviderManual,
+			Name:          "Manual TXT",
+			AutoRenewSafe: false,
+		},
+		{
+			ID:            DNSProviderCloudflare,
+			Name:          "Cloudflare DNS",
+			VaultKey:      DefaultCloudflareKeyName,
+			SecretFormat:  "bearer_token",
+			AutoRenewSafe: true,
+		},
+		{
+			ID:            DNSProviderAliDNS,
+			Name:          "Aliyun DNS (alidns)",
+			VaultKey:      DefaultAliDNSKeyName,
+			SecretFormat:  "access_key_id:access_key_secret or JSON {access_key_id,access_key_secret}",
+			AutoRenewSafe: true,
+		},
+		{
+			ID:            DNSProviderDNSPod,
+			Name:          "Tencent Cloud DNSPod",
+			VaultKey:      DefaultDNSPodKeyName,
+			SecretFormat:  "secret_id:secret_key or JSON {secret_id,secret_key}",
+			AutoRenewSafe: true,
+		},
+	}
+}
 
 type SecretGetter func(key string) (string, error)
 type SecretSetter func(key, value string) error
@@ -67,6 +118,8 @@ type Options struct {
 	DeleteSecret       SecretDeleter
 	SaveCert           CertSaver
 	CloudflareAPIBase  string
+	AliDNSAPIBase      string
+	DNSPodAPIBase      string
 	PollInterval       time.Duration
 	PollAttempts       int
 	AllowInsecureHTTP  bool // test-only override for custom directory/API URLs
@@ -87,6 +140,9 @@ type Challenge struct {
 	Wildcard    bool   `json:"wildcard,omitempty"`
 	CFRecordID  string `json:"cf_record_id,omitempty"`
 	CFZoneID    string `json:"cf_zone_id,omitempty"`
+	DNSProvider string `json:"dns_provider,omitempty"`
+	DNSZone     string `json:"dns_zone,omitempty"`
+	DNSRecordID string `json:"dns_record_id,omitempty"`
 	LastError   string `json:"last_error,omitempty"`
 	AutoManaged bool   `json:"auto_managed,omitempty"`
 }
@@ -98,8 +154,9 @@ type Order struct {
 	DirectoryURL       string      `json:"directory_url"`
 	Staging            bool        `json:"staging"`
 	ChallengeType      string      `json:"challenge_type"`         // "http-01" | "dns-01"
-	DNSProvider        string      `json:"dns_provider,omitempty"` // "manual" | "cloudflare"
+	DNSProvider        string      `json:"dns_provider,omitempty"` // "manual" | "cloudflare" | "alidns" | "dnspod"
 	CloudflareTokenKey string      `json:"cloudflare_token_key,omitempty"`
+	DNSCredentialKey   string      `json:"dns_credential_key,omitempty"`
 	OrderURL           string      `json:"order_url,omitempty"`
 	FinalizeURL        string      `json:"finalize_url,omitempty"`
 	CertificateURL     string      `json:"certificate_url,omitempty"`
@@ -121,6 +178,7 @@ type CreateOrderRequest struct {
 	ChallengeType      string   `json:"challenge_type"`         // default "http-01"
 	DNSProvider        string   `json:"dns_provider,omitempty"` // default "manual" for dns-01
 	CloudflareTokenKey string   `json:"cloudflare_token_key,omitempty"`
+	DNSCredentialKey   string   `json:"dns_credential_key,omitempty"`
 }
 
 type RenewResult struct {
@@ -175,6 +233,14 @@ func New(opts Options) (*Manager, error) {
 		opts.CloudflareAPIBase = DefaultCloudflareAPIBase
 	}
 	opts.CloudflareAPIBase = strings.TrimRight(opts.CloudflareAPIBase, "/")
+	if opts.AliDNSAPIBase == "" {
+		opts.AliDNSAPIBase = DefaultAliDNSAPIBase
+	}
+	opts.AliDNSAPIBase = strings.TrimRight(opts.AliDNSAPIBase, "/")
+	if opts.DNSPodAPIBase == "" {
+		opts.DNSPodAPIBase = DefaultDNSPodAPIBase
+	}
+	opts.DNSPodAPIBase = strings.TrimRight(opts.DNSPodAPIBase, "/")
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = 2 * time.Second
 	}
@@ -358,8 +424,8 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 	if chType == ChallengeDNS01 && dnsProv == "" {
 		dnsProv = DNSProviderManual
 	}
-	if chType == ChallengeDNS01 && dnsProv != DNSProviderManual && dnsProv != DNSProviderCloudflare {
-		return Order{}, fmt.Errorf("unsupported dns_provider %q (expected manual or cloudflare)", req.DNSProvider)
+	if chType == ChallengeDNS01 && dnsProv != DNSProviderManual && dnsProv != DNSProviderCloudflare && dnsProv != DNSProviderAliDNS && dnsProv != DNSProviderDNSPod {
+		return Order{}, fmt.Errorf("unsupported dns_provider %q (expected manual, cloudflare, alidns, or dnspod)", req.DNSProvider)
 	}
 	dirURL := strings.TrimSpace(req.DirectoryURL)
 	staging := req.Staging || (dirURL == "" && m.opts.DefaultStagingMode)
@@ -374,8 +440,22 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 		return Order{}, fmt.Errorf("invalid directory_url: %w", err)
 	}
 	cfKey := strings.TrimSpace(req.CloudflareTokenKey)
-	if chType == ChallengeDNS01 && dnsProv == DNSProviderCloudflare && cfKey == "" {
-		cfKey = DefaultCloudflareKeyName
+	dnsCredKey := strings.TrimSpace(req.DNSCredentialKey)
+	if chType == ChallengeDNS01 {
+		switch dnsProv {
+		case DNSProviderCloudflare:
+			if cfKey == "" {
+				cfKey = DefaultCloudflareKeyName
+			}
+		case DNSProviderAliDNS:
+			if dnsCredKey == "" {
+				dnsCredKey = DefaultAliDNSKeyName
+			}
+		case DNSProviderDNSPod:
+			if dnsCredKey == "" {
+				dnsCredKey = DefaultDNSPodKeyName
+			}
+		}
 	}
 
 	m.mu.Lock()
@@ -465,7 +545,8 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 				bare := strings.TrimPrefix(authz.Identifier.Value, "*.")
 				c.DNSName = "_acme-challenge." + bare
 				c.DNSValue = ComputeDNS01Value(keyAuth)
-				if dnsProv == DNSProviderCloudflare {
+				switch dnsProv {
+				case DNSProviderCloudflare:
 					zoneID, recID, cfErr := m.cfCreateTXT(ctx, cfKey, c.DNSName, c.DNSValue)
 					if cfErr != nil {
 						c.LastError = cfErr.Error()
@@ -473,6 +554,27 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 					}
 					c.CFZoneID = zoneID
 					c.CFRecordID = recID
+					c.DNSProvider = DNSProviderCloudflare
+					c.AutoManaged = true
+				case DNSProviderAliDNS:
+					zone, recID, aliErr := m.alidnsCreateTXT(ctx, dnsCredKey, c.DNSName, c.DNSValue)
+					if aliErr != nil {
+						c.LastError = aliErr.Error()
+						return Order{}, fmt.Errorf("alidns dns-01 setup for %s: %w", c.DNSName, aliErr)
+					}
+					c.DNSProvider = DNSProviderAliDNS
+					c.DNSZone = zone
+					c.DNSRecordID = recID
+					c.AutoManaged = true
+				case DNSProviderDNSPod:
+					zone, recID, podErr := m.dnspodCreateTXT(ctx, dnsCredKey, c.DNSName, c.DNSValue)
+					if podErr != nil {
+						c.LastError = podErr.Error()
+						return Order{}, fmt.Errorf("dnspod dns-01 setup for %s: %w", c.DNSName, podErr)
+					}
+					c.DNSProvider = DNSProviderDNSPod
+					c.DNSZone = zone
+					c.DNSRecordID = recID
 					c.AutoManaged = true
 				}
 			}
@@ -495,6 +597,7 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 		ChallengeType:      chType,
 		DNSProvider:        dnsProv,
 		CloudflareTokenKey: cfKey,
+		DNSCredentialKey:   dnsCredKey,
 		OrderURL:           hdr.Get("Location"),
 		FinalizeURL:        orderResp.Finalize,
 		Status:             defaultStr(orderResp.Status, "pending"),
@@ -519,7 +622,7 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 
 // VerifyOrder answers pending challenges, polls until ready, generates a fresh ECDSA P-256
 // CSR + private key, finalizes the order, downloads the fullchain PEM, vaults the key,
-// and cleans up any auto-managed Cloudflare DNS-01 TXT records.
+// and cleans up any auto-managed DNS-01 TXT records.
 func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error) {
 	if m.opts.GetSecret == nil || m.opts.SetSecret == nil {
 		return Order{}, ErrSecretVaultRequired
@@ -538,13 +641,26 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 		return Order{}, ErrNotFound
 	}
 	order := m.orders[idx]
-	// Always clean up Cloudflare TXT records when VerifyOrder finishes.
+	// Always clean up auto-managed DNS-01 TXT records when VerifyOrder finishes.
 	defer func() {
 		for i := range order.Challenges {
 			ch := &order.Challenges[i]
 			if ch.AutoManaged && ch.CFZoneID != "" && ch.CFRecordID != "" {
 				_ = m.cfDeleteTXT(ctx, order.CloudflareTokenKey, ch.CFZoneID, ch.CFRecordID)
 				ch.CFRecordID = ""
+				ch.AutoManaged = false
+			} else if ch.AutoManaged && ch.DNSRecordID != "" {
+				prov := ch.DNSProvider
+				if prov == "" {
+					prov = order.DNSProvider
+				}
+				switch prov {
+				case DNSProviderAliDNS:
+					_ = m.alidnsDeleteTXT(ctx, order.DNSCredentialKey, ch.DNSRecordID)
+				case DNSProviderDNSPod:
+					_ = m.dnspodDeleteTXT(ctx, order.DNSCredentialKey, ch.DNSZone, ch.DNSRecordID)
+				}
+				ch.DNSRecordID = ""
 				ch.AutoManaged = false
 			}
 			if ch.Type == ChallengeHTTP01 && ch.Token != "" {
@@ -773,6 +889,7 @@ func (m *Manager) RenewDue(ctx context.Context, withinDays int) ([]RenewResult, 
 			ChallengeType:      o.ChallengeType,
 			DNSProvider:        o.DNSProvider,
 			CloudflareTokenKey: o.CloudflareTokenKey,
+			DNSCredentialKey:   o.DNSCredentialKey,
 		})
 		if err != nil {
 			res.Status = "error"

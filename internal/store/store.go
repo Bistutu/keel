@@ -93,13 +93,15 @@ type Store struct {
 	driftAt     time.Time
 	driftItems  []model.DriftItem
 
-	gitMu      sync.Mutex
-	gitCh      chan gitJob
-	gitWG      sync.WaitGroup
-	gitClosed  bool
-	gitLastErr string
-	gitLastAt  time.Time
-	closeOnce  sync.Once
+	gitMu          sync.Mutex
+	gitCh          chan gitJob
+	gitWG          sync.WaitGroup
+	gitClosed      bool
+	gitLastErr     string
+	gitLastAt      time.Time
+	auditLastHash  string
+	auditHashReady bool
+	closeOnce      sync.Once
 }
 
 // New initializes the Keel directory tree rooted at dataDir and warms caches.
@@ -1192,7 +1194,20 @@ func (s *Store) appendAuditLocked(ev model.AuditEvent) error {
 	if ev.Status == "" {
 		ev.Status = "ok"
 	}
-	line, err := json.Marshal(ev)
+	prevHash, err := s.auditLastHashLocked()
+	if err != nil {
+		return err
+	}
+	hash, err := computeAuditEventHash(prevHash, ev)
+	if err != nil {
+		return err
+	}
+	rec := chainedAuditEvent{
+		AuditEvent: ev,
+		PrevHash:   prevHash,
+		Hash:       hash,
+	}
+	line, err := json.Marshal(rec)
 	if err != nil {
 		return err
 	}
@@ -1202,8 +1217,12 @@ func (s *Store) appendAuditLocked(ev model.AuditEvent) error {
 		return err
 	}
 	defer f.Close()
-	_, err = f.Write(append(line, '\n'))
-	return err
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	s.auditLastHash = hash
+	s.auditHashReady = true
+	return nil
 }
 
 func (s *Store) ListAudit(limit int, actionFilter string) ([]model.AuditEvent, error) {
@@ -1312,6 +1331,8 @@ func (s *Store) RotateAudit(maxBytes int64) (bool, error) {
 	if err := os.Truncate(abs, 0); err != nil {
 		return false, err
 	}
+	s.auditLastHash = ""
+	s.auditHashReady = true
 
 	// Prune old rotated archives.
 	entries, _ := os.ReadDir(filepath.Join(s.root, "audit"))

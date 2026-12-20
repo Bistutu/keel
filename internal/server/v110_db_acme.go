@@ -317,10 +317,13 @@ func writeDBErr(w http.ResponseWriter, err error) {
 
 func (s *Server) handleACMEInfo(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	writeOK(w, http.StatusOK, map[string]any{
-		"certbot_available":    acme.CertbotAvailable(),
-		"default_staging":      true,
-		"has_cloudflare_token": s.store.HasSecret(acme.DefaultCloudflareKeyName),
-		"auto_renew":           s.loadACMEAutoRenewConfig(),
+		"certbot_available":      acme.CertbotAvailable(),
+		"default_staging":        true,
+		"has_cloudflare_token":   s.store.HasSecret(acme.DefaultCloudflareKeyName),
+		"has_alidns_credentials": s.store.HasSecret(acme.DefaultAliDNSKeyName),
+		"has_dnspod_credentials": s.store.HasSecret(acme.DefaultDNSPodKeyName),
+		"dns_providers":          acme.SupportedDNSProviders(),
+		"auto_renew":             s.loadACMEAutoRenewConfig(),
 	})
 }
 
@@ -399,21 +402,23 @@ func (s *Server) handleACMEListOrders(w http.ResponseWriter, r *http.Request, id
 
 func (s *Server) handleACMECreateOrder(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	var req struct {
-		Domains       []string `json:"domains"`
-		Email         string   `json:"email"`
-		ChallengeType string   `json:"challenge_type"`
-		DNSProvider   string   `json:"dns_provider"`
-		Staging       bool     `json:"staging"`
+		Domains          []string `json:"domains"`
+		Email            string   `json:"email"`
+		ChallengeType    string   `json:"challenge_type"`
+		DNSProvider      string   `json:"dns_provider"`
+		DNSCredentialKey string   `json:"dns_credential_key"`
+		Staging          bool     `json:"staging"`
 	}
 	if !decodeStrict(w, r, &req) {
 		return
 	}
 	order, err := s.acme.CreateOrder(r.Context(), acme.CreateOrderRequest{
-		Domains:       req.Domains,
-		Email:         req.Email,
-		ChallengeType: req.ChallengeType,
-		DNSProvider:   req.DNSProvider,
-		Staging:       req.Staging,
+		Domains:          req.Domains,
+		Email:            req.Email,
+		ChallengeType:    req.ChallengeType,
+		DNSProvider:      req.DNSProvider,
+		DNSCredentialKey: req.DNSCredentialKey,
+		Staging:          req.Staging,
 	})
 	if err != nil {
 		writeACMEErr(w, err)
@@ -491,7 +496,7 @@ func writeACMEErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, acme.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "ACME order not found")
-	case errors.Is(err, acme.ErrInvalidDomain), errors.Is(err, acme.ErrMissingCloudflareToken):
+	case errors.Is(err, acme.ErrInvalidDomain), errors.Is(err, acme.ErrMissingCloudflareToken), errors.Is(err, acme.ErrMissingAliDNSCredentials), errors.Is(err, acme.ErrMissingDNSPodCredentials):
 		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
 	default:
 		writeErr(w, http.StatusBadGateway, "acme_error", err.Error())

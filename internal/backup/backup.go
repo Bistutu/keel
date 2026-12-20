@@ -2003,3 +2003,87 @@ func firstNonNil(errs ...error) error {
 	}
 	return nil
 }
+
+// LoadS3Config returns the stored S3 off-site backup config (never includes secret key material).
+func (m *Manager) LoadS3Config() (S3Config, error) {
+	return LoadS3Config(m.store)
+}
+
+// SaveS3Config validates and persists S3 off-site backup config in backup/s3.json.
+func (m *Manager) SaveS3Config(cfg S3Config) (S3Config, error) {
+	return SaveS3Config(m.store, cfg)
+}
+
+func (m *Manager) s3Client(httpClient *http.Client) (*S3Client, S3Config, error) {
+	cfg, err := LoadS3Config(m.store)
+	if err != nil {
+		return nil, S3Config{}, err
+	}
+	if err := ValidateS3Config(&cfg); err != nil {
+		return nil, S3Config{}, err
+	}
+	secret, err := m.store.GetSecret(cfg.SecretKeyName)
+	if err != nil || strings.TrimSpace(secret) == "" {
+		return nil, S3Config{}, fmt.Errorf("S3 secret vault entry %q is missing", cfg.SecretKeyName)
+	}
+	cl, err := NewS3Client(cfg, secret, httpClient)
+	if err != nil {
+		return nil, S3Config{}, err
+	}
+	return cl, cfg, nil
+}
+
+// TestS3Connection verifies connectivity and SigV4 credentials via HeadBucket.
+func (m *Manager) TestS3Connection(ctx context.Context, httpClient *http.Client) error {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return err
+	}
+	return cl.TestConnection(ctx)
+}
+
+// UploadArchiveToS3 streams an existing local backup archive to the configured S3 bucket.
+func (m *Manager) UploadArchiveToS3(ctx context.Context, archiveID string, httpClient *http.Client) (S3Object, error) {
+	arch, abs, err := m.findArchive(archiveID)
+	if err != nil {
+		return S3Object{}, err
+	}
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return S3Object{}, err
+	}
+	obj, err := cl.PutFile(ctx, arch.Filename, abs, "application/octet-stream")
+	if err != nil {
+		return S3Object{}, err
+	}
+	_ = m.store.AppendAudit(model.AuditEvent{
+		Actor:   "system",
+		Source:  "backup",
+		Action:  "backup.s3_upload",
+		Target:  obj.Key,
+		Status:  "ok",
+		Summary: fmt.Sprintf("uploaded backup archive %s (%d bytes)", arch.Filename, obj.Size),
+	})
+	return obj, nil
+}
+
+// ListS3Archives lists remote objects under the configured S3 prefix.
+func (m *Manager) ListS3Archives(ctx context.Context, httpClient *http.Client) ([]S3Object, error) {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return cl.ListObjectsV2(ctx, "")
+}
+
+// PruneS3Archives retains the newest keep remote archives (falling back to cfg.RetentionCount).
+func (m *Manager) PruneS3Archives(ctx context.Context, keep int, httpClient *http.Client) ([]string, error) {
+	cl, cfg, err := m.s3Client(httpClient)
+	if err != nil {
+		return nil, err
+	}
+	if keep <= 0 {
+		keep = cfg.RetentionCount
+	}
+	return cl.PruneRemoteArchives(ctx, keep)
+}

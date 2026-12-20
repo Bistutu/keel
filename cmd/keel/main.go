@@ -81,6 +81,8 @@ func main() {
 		runBackup(args)
 	case "token":
 		runToken(args)
+	case "audit":
+		runAudit(args)
 	case "seed":
 		runSeed(args)
 	case "version", "--version", "-v":
@@ -112,6 +114,7 @@ Usage:
   keel drift          [--data ./data]
   keel backup         [--data ./data] [--policy pol-default] [--passphrase-env KEEL_BACKUP_KEY]
   keel token          create|list|revoke [--data ./data] [--name n] [--scope s] [--ttl 0] [id]
+  keel audit          verify [--data ./data] [--json]
   keel seed           [--data ./data] (populate demo sites, stack, service, drift & AI plan)
   keel version        [--verbose] [--json]`)
 }
@@ -917,6 +920,43 @@ func runToken(args []string) {
 		printJSON(map[string]string{"revoked": fs.Arg(0)})
 	default:
 		fatalf("unknown token subcommand: %s", sub)
+	}
+}
+
+func runAudit(args []string) {
+	if len(args) == 0 || args[0] != "verify" {
+		fatalf("usage: keel audit verify [--data ./data] [--json]")
+	}
+	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
+	dataDir := fs.String("data", envOr("KEEL_DATA_DIR", "./data"), "data directory")
+	asJSON := fs.Bool("json", false, "output JSON")
+	parseFlags(fs, args[1:])
+
+	st, err := store.New(*dataDir)
+	if err != nil {
+		fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	report, err := st.VerifyAuditChain()
+	if err != nil {
+		fatalf("verify audit chain: %v", err)
+	}
+	if *asJSON {
+		printJSON(report)
+	} else if report.OK {
+		head := report.HeadHash
+		if head == "" {
+			head = "(none)"
+		}
+		fmt.Printf("Audit chain OK: total=%d chained=%d legacy=%d head=%s\n",
+			report.TotalEvents, report.ChainedEvents, report.LegacyUnhashedEvents, head)
+	} else {
+		fmt.Fprintf(os.Stderr, "Audit chain BROKEN at line %d: %s (total=%d chained=%d legacy=%d)\n",
+			report.FirstBrokenLine, report.Reason, report.TotalEvents, report.ChainedEvents, report.LegacyUnhashedEvents)
+	}
+	if !report.OK {
+		os.Exit(2)
 	}
 }
 

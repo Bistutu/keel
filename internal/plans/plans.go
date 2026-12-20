@@ -134,6 +134,8 @@ type rollbackEntry struct {
 	StepIndex     int    `json:"step_index"`
 	Path          string `json:"path"`
 	Target        string `json:"target"`
+	ResourceType  string `json:"resource_type,omitempty"`
+	ResourceName  string `json:"resource_name,omitempty"`
 	ExistedBefore bool   `json:"existed_before"`
 	BeforeContent string `json:"before_content,omitempty"`
 	BeforeSHA256  string `json:"before_sha256,omitempty"`
@@ -151,11 +153,14 @@ type preparedStep struct {
 }
 
 type Manager struct {
-	mu       sync.Mutex
-	store    *store.Store
-	proxy    SiteManager
-	runtime  RuntimeManager
-	firewall FirewallManager
+	mu         sync.Mutex
+	store      *store.Store
+	proxy      SiteManager
+	runtime    RuntimeManager
+	firewall   FirewallManager
+	alertRules AlertRuleApplier
+	schedules  ScheduleApplier
+	hosts      HostsApplier
 
 	cacheLoaded  bool
 	cacheDirMod  time.Time
@@ -640,6 +645,9 @@ func (m *Manager) prepareStepLocked(sr StepRequest) (preparedStep, error) {
 		}
 		return preparedStep{step: step, preview: prev, risk: risk, reasons: reasons}, nil
 
+	case "alert_rule", "schedule", "hosts":
+		return m.prepareExtendedStepLocked(sr, step)
+
 	default:
 		return preparedStep{}, fmt.Errorf("unsupported resource_type %q", step.ResourceType)
 	}
@@ -870,6 +878,21 @@ func (m *Manager) ApproveWithOptions(id, actor, source string, opts ApproveOptio
 
 	// Pre-flight check ALL steps for protected-path violations and TOCTOU drift BEFORE mutating anything.
 	for i, st := range steps {
+		if isExtendedResourceType(st.ResourceType) {
+			if err := m.extendedApplierConfiguredLocked(st.ResourceType); err != nil {
+				return model.Plan{}, fmt.Errorf("step %d: %w", i, err)
+			}
+			if st.ExpectedBeforeSHA != "" {
+				currSHA, err := m.extendedHashOrAbsentLocked(st.ResourceType, st.ResourceName)
+				if err != nil {
+					return model.Plan{}, fmt.Errorf("step %d (%s %s): %w", i, st.ResourceType, st.ResourceName, err)
+				}
+				if currSHA != st.ExpectedBeforeSHA {
+					return model.Plan{}, fmt.Errorf("%w: step %d (%s) expected=%s actual=%s", ErrPlanConflict, i, st.TargetPath, shortSHA(st.ExpectedBeforeSHA), shortSHA(currSHA))
+				}
+			}
+			continue
+		}
 		if st.ResourceType == "file" || st.ResourceType == "rollback" || st.ResourceType == "adopt_drift" {
 			if _, err := isPlanPathBlocked(st.TargetPath); err != nil {
 				return model.Plan{}, fmt.Errorf("step %d: %w", i, err)
@@ -899,7 +922,21 @@ func (m *Manager) ApproveWithOptions(id, actor, source string, opts ApproveOptio
 
 	for i := range steps {
 		st := &steps[i]
-		stepSnapshots := m.snapshotAffectedPathsLocked(i, *st, actor, source)
+		var stepSnapshots []rollbackEntry
+		if isExtendedResourceType(st.ResourceType) {
+			var snapErr error
+			stepSnapshots, snapErr = m.snapshotExtendedStepLocked(i, *st)
+			if snapErr != nil {
+				applyErr = fmt.Errorf("step %d (%s %s): %w", i, st.ResourceType, st.ResourceName, snapErr)
+				rbErr := m.replayRollbackEntriesLocked(journal, actor, source)
+				if rbErr != nil {
+					applyErr = fmt.Errorf("%w (compensating rollback incomplete: %v)", applyErr, rbErr)
+				}
+				break
+			}
+		} else {
+			stepSnapshots = m.snapshotAffectedPathsLocked(i, *st, actor, source)
+		}
 		prevRevID := ""
 		if len(stepSnapshots) > 0 {
 			prevRevID = stepSnapshots[0].BeforeRevID
@@ -1084,6 +1121,9 @@ func (m *Manager) applyStepLocked(planID string, idx int, st model.PlanStep, exp
 		}
 		m.reconcileDerivedLocked(st.TargetPath, actor, source)
 		return rev.ID, nil
+
+	case "alert_rule", "schedule", "hosts":
+		return m.applyExtendedStepLocked(st, actor, source)
 
 	default:
 		return "", fmt.Errorf("unsupported resource_type %q", st.ResourceType)
@@ -1333,6 +1373,12 @@ func (m *Manager) replayRollbackEntriesLocked(entries []rollbackEntry, actor, so
 	touchedFW := false
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
+		if isExtendedResourceType(e.ResourceType) {
+			if err := m.rollbackExtendedEntryLocked(e, actor, source); err != nil {
+				errs = append(errs, fmt.Sprintf("%s %s: %v", e.ResourceType, e.ResourceName, err))
+			}
+			continue
+		}
 		if e.Path == "" || store.IsSecretRel(e.Path) {
 			continue
 		}

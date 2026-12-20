@@ -556,3 +556,77 @@ func TestCLIHelpersExtended(t *testing.T) {
 		t.Fatalf("expected empty checksum miss, got %q", got)
 	}
 }
+
+func TestCLIAuditVerify(t *testing.T) {
+	bin := buildTestBinary(t)
+	dataDir := filepath.Join(t.TempDir(), "data")
+
+	st, err := store.New(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := st.AppendAudit(model.AuditEvent{
+			Actor: "cli-test", Source: "test", Action: "audit.sample", Target: "item", Summary: "ok-entry",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unknown subcommand exits non-zero.
+	if _, _, err := runKeel(t, bin, nil, "", "audit", "unknown"); err == nil {
+		t.Fatal("expected unknown audit subcommand to fail")
+	}
+
+	// Human output exits 0.
+	out, stderr, err := runKeel(t, bin, nil, "", "audit", "verify", "--data", dataDir)
+	if err != nil || !strings.Contains(out, "Audit chain OK:") {
+		t.Fatalf("audit verify failed: err=%v out=%q stderr=%q", err, out, stderr)
+	}
+
+	// JSON output exits 0 with expected counts.
+	out, stderr, err = runKeel(t, bin, nil, "", "audit", "verify", "--data", dataDir, "--json")
+	if err != nil {
+		t.Fatalf("audit verify --json failed: err=%v stderr=%s", err, stderr)
+	}
+	var rep store.AuditChainReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("decode audit verify json: %v\n%s", err, out)
+	}
+	if !rep.OK || rep.TotalEvents != 3 || rep.ChainedEvents != 3 || len(rep.HeadHash) != 64 {
+		t.Fatalf("unexpected audit verify report: %+v", rep)
+	}
+
+	// Tamper second line and confirm exit code 2 (human and JSON).
+	auditPath := filepath.Join(dataDir, "audit", "events.jsonl")
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(raw), "ok-entry", "tampered-entry", 1)
+	if err := os.WriteFile(auditPath, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, stderr, err = runKeel(t, bin, nil, "", "audit", "verify", "--data", dataDir, "--json")
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 2 {
+		t.Fatalf("expected exit code 2 on tampered log, got err=%v out=%q stderr=%q", err, out, stderr)
+	}
+	var badRep store.AuditChainReport
+	if err := json.Unmarshal([]byte(out), &badRep); err != nil {
+		t.Fatalf("decode broken audit verify json: %v\n%s", err, out)
+	}
+	if badRep.OK || badRep.FirstBrokenLine != 1 {
+		t.Fatalf("expected broken report at line 1, got %+v", badRep)
+	}
+
+	_, stderr, err = runKeel(t, bin, nil, "", "audit", "verify", "--data", dataDir)
+	exitErr, ok = err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 2 || !strings.Contains(stderr, "BROKEN") {
+		t.Fatalf("expected exit code 2 and BROKEN message, got err=%v stderr=%q", err, stderr)
+	}
+}
