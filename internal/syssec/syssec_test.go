@@ -133,6 +133,15 @@ func TestFail2banHostsAndToolbox(t *testing.T) {
 	if err := m.Fail2banUnban(context.Background(), "sshd", "203.0.113.10"); err != nil || len(unbanned) != 4 {
 		t.Fatalf("unban failed: err=%v args=%v", err, unbanned)
 	}
+	if err := m.Fail2banBan(context.Background(), "sshd;rm", "203.0.113.10"); !errors.Is(err, ErrInvalidJail) {
+		t.Fatalf("expected ErrInvalidJail on ban, got %v", err)
+	}
+	if err := m.Fail2banBan(context.Background(), "sshd", "not-an-ip"); !errors.Is(err, ErrInvalidIP) {
+		t.Fatalf("expected ErrInvalidIP on ban, got %v", err)
+	}
+	if err := m.Fail2banBan(context.Background(), "sshd", "203.0.113.10"); err != nil || len(unbanned) != 4 || unbanned[2] != "banip" {
+		t.Fatalf("ban failed: err=%v args=%v", err, unbanned)
+	}
 	sess, err := m.ListActiveSessions(context.Background())
 	if err != nil || len(sess) != 1 || sess[0].Host != "203.0.113.5" {
 		t.Fatalf("unexpected sessions: %+v err=%v", sess, err)

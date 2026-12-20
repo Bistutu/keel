@@ -20,7 +20,8 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 
 | Method | Path | Auth | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/healthz` | None | `{"ok":true,"status":"ok","version":"..."}` (un-gzipped, `no-store`) |
+| `GET` | `/healthz` | None | `{"ok":true,"status":"ok","version":"..."}` (default `1.3.0`; un-gzipped, `no-store`) |
+| `GET` | `/favicon.ico` | None | Inline SVG favicon |
 | `GET` | `/.well-known/acme-challenge/{token}` | None | Native ACME HTTP-01 challenge response |
 | `POST` | `/mcp` | Bearer `keel_` token | MCP JSON-RPC 2.0 — 20 grouped tools (see [MCP.md](./MCP.md)) |
 
@@ -47,6 +48,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | Method | Path | Scope | Notes |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/meta/capabilities` | `read_only` | Active OS drivers (`proxy`, `firewall`, `docker`, `systemctl`), `allow_shell`, `pty_available` (`true` on Linux zero-CGO PTY; `false` on pipe fallback) |
+| `GET` | `/meta/doctor` | `read_only` | Host readiness diagnostics (CLI/driver availability, warnings, optional v1.1.0+ binaries) |
 | `GET` | `/dashboard/snapshot` | `read_only` | Batched overview + topology + pending counts for instant load |
 | `GET` | `/metrics/history` | `read_only` | Tiered history (`1m`, `10m`, `1h`, `6h`, `24h`) |
 | `GET` | `/host/history` | `read_only` | Alias of `/metrics/history` |
@@ -139,6 +141,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `POST` | `/revisions/{id}/rollback` | `operator` | Restore snapshot to disk |
 | `GET` | `/drift` | `read_only` | SHA-256 disk drift vs manifest |
 | `POST` | `/drift/adopt` | `operator` | Adopt manual edit into revision history (`{path}`) |
+| `POST` | `/drift/revert` | `operator` `[session]` | Revert drifted file back to last recorded snapshot (`{target}`) |
 | `GET` | `/audit` | `read_only` | Filterable audit log (`?limit=...&action=...`) |
 | `GET` | `/audit/verify` | `read_only` | Verify SHA-256 audit hash chain (`AuditChainReport`; CLI: `keel audit verify [--data] [--json]`, exit `0`/`2`) |
 | `GET` | `/audit/export` | `operator` `[session]` | JSON/CSV export (spreadsheet formula neutralization!) |
@@ -147,7 +150,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 
 | Method | Path | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` / `POST` | `/alerts/rules` | `read_only` / `operator` | 8 rule types (background loop via `EvaluateTypes` isolates continuous rules vs `backup_failed`), sustain window, cooldown, quiet hours |
+| `GET` / `POST` | `/alerts/rules` | `read_only` / `operator` | 9 rule types incl. `probe_down` (background loop via `EvaluateTypes` isolates continuous rules, `probe_down`, and `backup_failed`), sustain window, cooldown, quiet hours |
 | `PUT` / `DELETE` | `/alerts/rules/{id}` | `operator` | Update or delete rule |
 | `GET` | `/alerts/channels` | `read_only` | Redacted `webhook`/`slack`/`discord`/`telegram`/`dingtalk`/`feishu`/`wecom`/`bark`/`ntfy` channels |
 | `POST` | `/alerts/channels` | `operator` `[session]` | Save channel (secret stored in `secrets/`) |
@@ -155,8 +158,8 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `POST` | `/alerts/channels/{id}/test` | `operator` `[session]` | Send test notification via IP-pinned SSRF guard |
 | `GET` | `/alerts/history` | `read_only` | Firing & resolved alert events |
 | `GET` | `/alerts/state` | `read_only` | Live alert rule evaluation state |
-| `GET` / `POST` | `/probes` | `read_only` / `operator` `[session]` | List probe statuses (`{targets}`) or create/update HTTP/TCP probe (`netguard`-guarded; metadata always blocked) |
-| `DELETE` | `/probes/{id}` | `operator` `[session]` | Remove uptime probe target |
+| `GET` / `POST` | `/probes` | `read_only` / `operator` `[session]` | List probe statuses (`{targets}`) or create HTTP/TCP probe (`netguard`-guarded; metadata always blocked) |
+| `PUT` / `DELETE` | `/probes/{id}` | `operator` `[session]` | Update or remove uptime probe target |
 | `POST` | `/probes/{id}/run` | `operator` | Run single probe immediately & return updated `TargetStatus` |
 | `GET` | `/probes/{id}/history` | `read_only` | Bounded probe run history (`{results}`) |
 | `GET` | `/processes` | `read_only` | Top host processes (`?sort=cpu\|mem&limit=...`) |
@@ -175,14 +178,16 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `POST` | `/backups/archives/{id}/restore-preview` | `operator` | Streaming tar-slip-safe restore preview |
 | `POST` | `/backups/archives/{id}/restore` | `operator` `[session]` | Two-pass restore with pre-restore safety backup |
 | `DELETE` | `/backups/archives/{id}` | `operator` | Delete archive |
-| `GET` / `PUT` | `/backups/s3` | `read_only` / `operator` `[session]` | Read (`{config, has_secret}`, secret never returned) or save S3 config + optional write-only `secret_key` (vault-only; validated before storing) |
+| `GET` / `PUT` | `/backups/s3` | `read_only` / `operator` `[session]` | Read (`{config, has_secret}`, secret never returned) or save S3 config (`auto_upload_s3`, etc.) + optional write-only `secret_key` (vault-only; validated before storing; `400` on missing config/bad key, `502` on upstream error) |
 | `POST` | `/backups/s3/test` | `operator` `[session]` | Test S3 bucket connectivity (`HeadBucket`, SigV4) |
 | `GET` | `/backups/s3/objects` | `read_only` | List remote archives (`ListObjectsV2`, paginated) |
+| `GET` / `DELETE` | `/backups/s3/objects/download` / `/backups/s3/objects` | `operator` `[session]` | Stream download (`Content-Disposition` sanitized) or delete remote archive (`?key=...`, prefix & traversal guarded) |
 | `POST` | `/backups/s3/upload` | `operator` `[session]` | Stream local archive `{name}` to S3 (traversal names rejected) |
+| `POST` | `/backups/s3/restore` | `operator` `[session]` | Download remote archive `{key}` and run verified two-pass restore (prefix & traversal guarded) |
 | `POST` | `/backups/s3/prune` | `operator` `[session]` | Prune remote archives keeping `{keep}` newest (0 = `retention_count`) |
 | `GET` | `/schedules` | `read_only` | Declarative cron tasks + runtime state |
 | `GET` | `/schedules/preview` | `read_only` | Cron validation, human text & next fire times |
-| `POST` / `PUT` / `DELETE` | `/schedules` / `/schedules/{id}` | `operator` | CRUD cron task definitions (`task_type`: `shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, `renew_ssl`) |
+| `POST` / `PUT` / `DELETE` | `/schedules` / `/schedules/{id}` | `operator` | CRUD cron task definitions (`task_type`: `shell`, `backup_site_config` [alias `backup_site`], `backup_db`, `url_curl`, `clean_keel_logs` [alias `clean_logs`], `renew_ssl`) |
 | `GET` | `/schedules/{id}/runs` | `read_only` | Per-run exit code, duration & captured stdout/stderr |
 | `POST` | `/schedules/{id}/run` | `operator` `[session]` | Trigger cron task immediately |
 
@@ -229,6 +234,7 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 | `GET` | `/acme/info` | `read_only` | ACME account, `dns_providers`, `has_cloudflare_token`, `has_alidns_credentials`, `has_dnspod_credentials` & `auto_renew` config/status |
 | `PUT` | `/acme/auto-renew` | `operator` `[session]` | Update background ACME auto-renewal (`enabled`, `within_days` `1..90`, `interval_hours` `1..168`; `acme/auto_renew.json`) |
 | `PUT` | `/acme/cloudflare-token` | `operator` `[session]` | Store Cloudflare DNS-01 token in `secrets/` |
+| `PUT` / `DELETE` | `/acme/dns-credentials/{provider}` | `operator` `[session]` | Store or remove DNS-01 credentials (`cloudflare`, `alidns`, `dnspod`) in `secrets/` (strict decode, zero secret echo) |
 | `GET` / `POST` | `/acme/orders` | `read_only` / `operator` | List or create Let's Encrypt v2 orders (DNS-01 providers: `cloudflare`, `alidns`, `dnspod`, `manual`; optional `dns_credential_key`) |
 | `GET` / `DELETE` | `/acme/orders/{id}` | `read_only` / `operator` | Inspect or delete order |
 | `POST` | `/acme/orders/{id}/verify` | `operator` | Trigger HTTP-01 / DNS-01 challenge verification |
@@ -244,6 +250,7 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 | `GET` / `POST` | `/security/ssh/keys` | `read_only` / `operator` `[session]` | List or add `authorized_keys` (rejects malformed/dups) |
 | `DELETE` | `/security/ssh/keys/{id}` | `operator` `[session]` | Remove SSH public key |
 | `GET` | `/security/fail2ban` | `read_only` | Fail2ban jails & banned IP status |
+| `POST` | `/security/fail2ban/ban` | `operator` `[session]` | Ban IP in jail (strict IP + jail validation; audited `security.fail2ban_ban`) |
 | `POST` | `/security/fail2ban/unban` | `operator` `[session]` | Unban IP (strict IP validation) |
 | `GET` | `/security/sessions` | `read_only` | Active OS SSH/TTY login sessions |
 | `GET` | `/toolbox/info` | `read_only` | Hostname, DNS, Timezone, Swap & Kernel details |
@@ -259,7 +266,7 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 | `GET` | `/logs/stream` | `read_only` | Delta SSE (`text/event-stream`, pre-header source check, 15s `: keepalive`) |
 | `GET` | `/logs/download` | `operator` | Download filtered log snapshot |
 | `POST` | `/console/exec` | `operator` `[session]` | Allow-listed diagnostics unless `--allow-shell` is enabled; audited & redacted |
-| `GET` | `/terminal/ws` | `operator` `[session]` | RFC 6455 WebSocket shell (`--allow-shell` + Origin check; zero-CGO Linux PTY w/ `pipe` fallback) |
+| `GET` | `/terminal/ws` | `operator` `[session]` | RFC 6455 WebSocket shell (`--allow-shell` + Origin check; zero-CGO Linux PTY w/ `TIOCSWINSZ` resize + `pipe` fallback; vendored `@xterm/xterm@6.0.0` + `addon-fit@0.11.0`) |
 | `GET` | `/terminal/sessions` | `operator` `[session]` | List active interactive sessions |
 | `GET` / `POST` | `/terminal/snippets` | `read_only` / `operator` `[session]` | List or save Quick Command Snippets |
 | `DELETE` | `/terminal/snippets/{id}` | `operator` `[session]` | Delete saved snippet |

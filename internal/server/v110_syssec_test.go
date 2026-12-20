@@ -49,6 +49,18 @@ func TestPR7SysSecToolboxSnippetsAndAccessStats(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid fail2ban IP, got %d %s", rec.Code, rec.Body.String())
 	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/security/fail2ban/ban", map[string]string{
+		"jail": "sshd;rm", "ip": "203.0.113.10",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid fail2ban ban jail, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec, _ = doJSON(t, h, http.MethodPost, "/api/v1/security/fail2ban/ban", map[string]string{
+		"jail": "sshd", "ip": "not-an-ip",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid fail2ban ban IP, got %d %s", rec.Code, rec.Body.String())
+	}
 	rec, _ = doJSON(t, h, http.MethodGet, "/api/v1/security/sessions", nil, sess, "", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/security/sessions failed: %d", rec.Code)
@@ -65,6 +77,12 @@ func TestPR7SysSecToolboxSnippetsAndAccessStats(t *testing.T) {
 	rec, resp = doJSON(t, h, http.MethodPut, "/api/v1/security/ssh", map[string]any{}, nil, "", tok.Secret)
 	if rec.Code != http.StatusForbidden || resp.Error.Code != "session_required" {
 		t.Fatalf("expected 403 session_required for API token on PUT /security/ssh, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/security/fail2ban/ban", map[string]string{
+		"jail": "sshd", "ip": "203.0.113.10",
+	}, nil, "", tok.Secret)
+	if rec.Code != http.StatusForbidden || resp.Error.Code != "session_required" {
+		t.Fatalf("expected 403 session_required for API token on POST /security/fail2ban/ban, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// 4. Toolbox info + hosts preview (invalid IP -> 400)

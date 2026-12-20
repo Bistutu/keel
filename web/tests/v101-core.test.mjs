@@ -272,6 +272,10 @@ test('static CSP & zero-CDN hygiene audit across all web/dist assets', () => {
   const walk = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
+      const rel = path.relative(DIST_ROOT, full);
+      // Third-party vendored bundles (e.g. @xterm/xterm@6.0.0) are excluded from the
+      // strict inline-style check; our own code under web/dist/{index.html,css,js} stays locked.
+      if (rel === 'vendor' || rel.startsWith(`vendor${path.sep}`)) continue;
       if (ent.isDirectory()) walk(full);
       else files.push(full);
     }

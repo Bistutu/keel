@@ -1,8 +1,8 @@
-// Keel v1.0.1 Persistent Application Shell, Lazy Router, Command Palette & Shortcuts.
+// Keel Persistent Application Shell, Lazy Router, Notification Center, Command Palette & Shortcuts.
 // Zero dependencies, strict CSP, zero shell wipes on nav/theme/lang changes.
 
 import { keelAPI, setCSRF, setUnauthorizedHandler } from './api.js';
-import { createT } from './i18n.js';
+import { createT, setLang, tp } from './i18n.js';
 import { icon } from './icons.js';
 import { createStore, createViewScope } from './core/store.js';
 import { NAV_GROUPS, createRouter, parseRoute } from './core/router.js';
@@ -10,9 +10,13 @@ import {
   esc,
   asArray,
   setDOMLabels,
+  setDOMTranslator,
   openModal,
   confirmDialog,
   hasOpenOverlay,
+  closeAllOverlays,
+  hasUnsavedChanges,
+  platformShortcut,
   toast,
   withBusy,
   formatCountdown,
@@ -57,6 +61,8 @@ const CHORD_ROUTES = {
   b: 'automation',
 };
 
+const NOTIF_POLL_MS = 25000;
+
 function detectInitialLang() {
   const saved = safeStorageGet('keel_lang');
   if (saved === 'zh' || saved === 'en') return saved;
@@ -73,16 +79,21 @@ const store = createStore({
   auth: { initialized: false, authenticated: false },
   route: parseRoute(location.hash),
   counts: {},
+  alertStates: {},
   deadman: { active: false },
+  connOk: true,
   version: '',
 });
 
 let shellMounted = false;
 let activeScope = null;
+let lastMountedView = '';
 let navGeneration = 0;
 let deadmanTimer = null;
 let deadmanExpiresAt = 0;
 let deadmanTotalSec = 60;
+let notifTimer = null;
+let notifOpen = false;
 let chordPending = false;
 let chordTimer = null;
 
@@ -97,9 +108,24 @@ function t(key, params) {
   return createT(store.get('lang'))(key, params);
 }
 
+function formatAuthError(err) {
+  const status = Number(err?.status) || 0;
+  const raw = String(err?.message || '');
+  if (status === 401 || /^HTTP\s+401$/i.test(raw)) {
+    return t('backendError', { msg: t('status.denied') });
+  }
+  if (status === 403 || /^HTTP\s+403$/i.test(raw)) {
+    return t('backendError', { msg: t('status.denied') });
+  }
+  return raw || t('backendError', { msg: t('common.error') });
+}
+
 function syncLocale() {
   const lang = store.get('lang');
+  setLang(lang);
   document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+  document.title = t('appTitle');
+  setDOMTranslator(t);
   setDOMLabels({
     close: t('close'),
     cancel: t('cancel'),
@@ -125,8 +151,16 @@ function syncLocale() {
     commands: t('equivCommands'),
     dryRun: t('dryRunBadge'),
   });
-  const skip = document.querySelector('.skip-link');
-  if (skip) skip.textContent = t('skipToContent');
+  document.querySelectorAll('[data-i18n]').forEach((node) => {
+    const key = node.dataset.i18n;
+    if (key) node.textContent = t(key);
+  });
+  document.querySelectorAll('[data-i18n-aria]').forEach((node) => {
+    const key = node.dataset.i18nAria;
+    if (!key) return;
+    const translated = t(key);
+    node.setAttribute('aria-label', translated !== key ? translated : t('appTitle'));
+  });
 }
 
 function applyTheme() {
@@ -134,7 +168,11 @@ function applyTheme() {
   document.documentElement.dataset.theme = theme;
   safeStorageSet('keel_theme', theme);
   const btn = document.getElementById('btn-theme') || document.getElementById('auth-theme');
-  if (btn) btn.innerHTML = icon(theme === 'dark' ? 'sun' : 'moon', 15);
+  if (btn) {
+    btn.innerHTML = icon(theme === 'dark' ? 'sun' : 'moon', 15);
+    btn.setAttribute('aria-label', t('ariaToggleTheme'));
+    btn.title = t(theme === 'dark' ? 'toggleThemeLight' : 'toggleThemeDark');
+  }
 }
 
 function toggleTheme() {
@@ -153,7 +191,7 @@ function toggleLang() {
     syncLocale();
     if (shellMounted) {
       updateShellText();
-      loadActiveView();
+      loadActiveView({ skipSkeleton: true });
     } else {
       renderAuthScreen();
     }
@@ -163,9 +201,11 @@ function toggleLang() {
 }
 
 const router = createRouter({
+  shouldBlock: () => hasUnsavedChanges() && !window.confirm(t('common.discardLeave')),
   onChange: (next) => {
     store.set({ route: next });
     if (shellMounted) {
+      closeNotifPopover();
       updateActiveNav();
       loadActiveView();
     }
@@ -174,6 +214,7 @@ const router = createRouter({
 
 function navigate(view, opts = {}) {
   closeMobileDrawer();
+  closeNotifPopover();
   router.navigate(view, opts);
 }
 
@@ -182,11 +223,109 @@ function closeMobileDrawer() {
   document.getElementById('sidebar-scrim')?.classList.remove('open');
 }
 
+function setConnStatus(ok) {
+  store.set({ connOk: Boolean(ok) });
+  const dot = document.getElementById('conn-dot');
+  if (!dot) return;
+  dot.className = `conn-dot${ok ? '' : ' is-error'}`;
+  const label = t(ok ? 'common.connected' : 'common.disconnected');
+  dot.title = label;
+  dot.setAttribute('aria-label', label);
+}
+
+function closeNotifPopover() {
+  notifOpen = false;
+  const pop = document.getElementById('notif-popover');
+  const btn = document.getElementById('btn-notif');
+  if (pop) pop.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function firingAlertsList() {
+  const states = store.get('alertStates') || {};
+  return Object.entries(states)
+    .filter(([, st]) => st && st.firing)
+    .map(([id, st]) => ({ id, ...st }));
+}
+
+function renderNotifPopover() {
+  const pop = document.getElementById('notif-popover');
+  if (!pop) return;
+  const counts = store.get('counts') || {};
+  const dm = store.get('deadman') || {};
+  const firing = firingAlertsList();
+  const pending = Number(counts.pending_plans) || 0;
+  const drift = Number(counts.drift) || 0;
+  const items = [];
+
+  if (dm.active) {
+    items.push(`<button type="button" class="cmdk-item" data-notif-go="firewall">
+      <span class="cmdk-item-left"><span class="dot danger"></span><span>${esc(t('att_firewall_deadman_title'))}</span></span>
+      <span class="badge danger">${esc(t('status.active'))}</span>
+    </button>`);
+  }
+  for (const a of firing.slice(0, 6)) {
+    items.push(`<button type="button" class="cmdk-item" data-notif-go="alerts?tab=active">
+      <span class="cmdk-item-left"><span class="dot danger"></span><span>${esc(a.last_message || a.id)}</span></span>
+      <span class="badge danger">${esc(t('status.firing'))}</span>
+    </button>`);
+  }
+  if (pending > 0) {
+    items.push(`<button type="button" class="cmdk-item" data-notif-go="plans?tab=pending">
+      <span class="cmdk-item-left"><span class="dot warn"></span><span>${esc(tp(pending, 'changesCount_one', 'changesCount_other', {}, store.get('lang')))}</span></span>
+      <span class="badge warn">${esc(pending)}</span>
+    </button>`);
+  }
+  if (drift > 0) {
+    items.push(`<button type="button" class="cmdk-item" data-notif-go="plans?tab=drift">
+      <span class="cmdk-item-left"><span class="dot warn"></span><span>${esc(tp(drift, 'editsCount_one', 'editsCount_other', {}, store.get('lang')))}</span></span>
+      <span class="badge warn">${esc(drift)}</span>
+    </button>`);
+  }
+
+  pop.innerHTML = `<div class="card-head">
+    <span class="card-title">${esc(t('common.notifications'))}</span>
+    <button type="button" class="btn btn-ghost btn-sm" id="notif-close">${esc(t('common.close'))}</button>
+  </div>
+  <div class="card-body stack-v">
+    ${items.length ? items.join('') : `<div class="subtle text-sm">${esc(t('common.noNotifications'))}</div>`}
+  </div>`;
+
+  pop.querySelector('#notif-close')?.addEventListener('click', closeNotifPopover);
+  pop.querySelectorAll('[data-notif-go]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const [v, q] = String(btn.dataset.notifGo || '').split('?');
+      const params = q ? Object.fromEntries(new URLSearchParams(q)) : {};
+      navigate(v, { params });
+    });
+  });
+}
+
+function stopNotifPoller() {
+  if (notifTimer) {
+    clearInterval(notifTimer);
+    notifTimer = null;
+  }
+}
+
+function startNotifPoller() {
+  stopNotifPoller();
+  notifTimer = setInterval(() => {
+    if (!store.get('auth')?.authenticated) return;
+    void hydrateMeta();
+  }, NOTIF_POLL_MS);
+}
+
 setUnauthorizedHandler(() => {
   if (!store.get('auth')?.authenticated) return;
   store.set({ auth: { ...store.get('auth'), authenticated: false } });
   setCSRF('');
+  clearDeadmanTimer();
+  stopNotifPoller();
+  closeNotifPopover();
+  closeAllOverlays({ restoreFocus: false });
   disposeActiveView();
+  lastMountedView = '';
   shellMounted = false;
   renderAuthScreen();
 });
@@ -233,7 +372,7 @@ function setDeadman(dm) {
       clearDeadmanTimer();
       keelAPI.firewall().then((d) => {
         setDeadman(d?.deadman);
-        if (store.get('route').view === 'firewall') loadActiveView();
+        if (store.get('route').view === 'firewall') loadActiveView({ skipSkeleton: true });
       }).catch(() => {});
     }
   };
@@ -255,7 +394,8 @@ function setDeadman(dm) {
         await keelAPI.firewallConfirm();
         setDeadman({ active: false });
         toast(t('deadmanConfirmed'), 'ok');
-        if (store.get('route').view === 'firewall' || store.get('route').view === 'overview') loadActiveView();
+        const v = store.get('route').view;
+        if (v === 'firewall' || v === 'overview') loadActiveView({ skipSkeleton: true });
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -271,7 +411,8 @@ function setDeadman(dm) {
         await keelAPI.firewallRollback();
         setDeadman({ active: false });
         toast(t('deadmanRolledBack'), 'ok');
-        if (store.get('route').view === 'firewall' || store.get('route').view === 'overview') loadActiveView();
+        const v = store.get('route').view;
+        if (v === 'firewall' || v === 'overview') loadActiveView({ skipSkeleton: true });
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -303,23 +444,40 @@ function renderAuthScreen() {
     <p class="auth-sub">${esc(isSetup ? t('setupSub') : t('loginSub'))}</p>
     <form id="auth-form">
       <div class="field"><label for="au-user">${esc(t('username'))}</label><input class="input" id="au-user" autocomplete="username" value="${isSetup ? 'admin' : ''}" required /></div>
-      <div class="field"><label for="au-pass">${esc(t('password'))}</label><input class="input" id="au-pass" type="password" autocomplete="${isSetup ? 'new-password' : 'current-password'}" ${isSetup ? 'minlength="8"' : ''} placeholder="${esc(isSetup ? t('passwordMinHint') : '')}" required /></div>
+      <div class="field">
+        <label for="au-pass">${esc(t('password'))}</label>
+        <div class="row gap-xs">
+          <input class="input" id="au-pass" type="password" autocomplete="${isSetup ? 'new-password' : 'current-password'}" ${isSetup ? 'minlength="8"' : ''} placeholder="${esc(isSetup ? t('passwordMinHint') : '')}" required />
+          <button type="button" class="btn btn-ghost btn-icon sm" id="au-pass-vis" aria-label="${esc(t('revealEnv'))}" aria-pressed="false">${icon('eye', 15)}</button>
+        </div>
+        ${isSetup ? `<div class="text-xs subtle">${esc(t('passwordMinHint'))}</div>` : ''}
+      </div>
       ${isSetup ? `<div class="field"><label for="au-pass2">${esc(t('passwordConfirm'))}</label><input class="input" id="au-pass2" type="password" autocomplete="new-password" minlength="8" required /></div>` : `<div class="field"><label for="au-totp">${esc(t('totp'))}</label><input class="input mono" id="au-totp" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" /></div>`}
       ${needSetupToken ? `<div class="field"><label for="au-stoken">KEEL_SETUP_TOKEN</label><input class="input mono" id="au-stoken" autocomplete="off" required /></div>` : ''}
-      <div class="field-error" id="au-err" hidden></div>
+      <div class="field-error" id="au-err" role="alert" hidden></div>
       <button class="btn btn-primary auth-submit" id="au-submit" type="submit">${esc(isSetup ? t('setupBtn') : t('loginBtn'))}</button>
     </form>
     <div class="auth-foot">
-      <span>Apache-2.0 · Zero Lock-in</span>
+      <span>${esc(t('authFooter'))}</span>
       <div class="row gap-xs">
         <button type="button" class="btn btn-ghost btn-sm" id="auth-lang">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
-        <button type="button" class="btn btn-ghost btn-icon sm" id="auth-theme" aria-label="Toggle theme">${icon(store.get('theme') === 'dark' ? 'sun' : 'moon', 15)}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm" id="auth-theme" aria-label="${esc(t('ariaToggleTheme'))}">${icon(store.get('theme') === 'dark' ? 'sun' : 'moon', 15)}</button>
       </div>
     </div>
   </div>`;
 
   app.querySelector('#auth-lang')?.addEventListener('click', toggleLang);
   app.querySelector('#auth-theme')?.addEventListener('click', toggleTheme);
+  app.querySelector('#au-pass-vis')?.addEventListener('click', (e) => {
+    const passIn = app.querySelector('#au-pass');
+    const pass2In = app.querySelector('#au-pass2');
+    if (!passIn) return;
+    const show = passIn.type === 'password';
+    passIn.type = show ? 'text' : 'password';
+    if (pass2In) pass2In.type = show ? 'text' : 'password';
+    e.currentTarget.setAttribute('aria-pressed', show ? 'true' : 'false');
+    e.currentTarget.innerHTML = icon(show ? 'eyeOff' : 'eye', 15);
+  });
   app.querySelector('#auth-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const errEl = app.querySelector('#au-err');
@@ -331,6 +489,11 @@ function renderAuthScreen() {
         const password = app.querySelector('#au-pass').value;
         if (isSetup) {
           const pass2 = app.querySelector('#au-pass2').value;
+          if (password.length < 8) {
+            errEl.textContent = t('passwordMinHint');
+            errEl.hidden = false;
+            return;
+          }
           if (password !== pass2) {
             errEl.textContent = t('passwordMismatch');
             errEl.hidden = false;
@@ -351,9 +514,10 @@ function renderAuthScreen() {
         toast(isSetup ? t('setupDone') : t('loginDone'), 'ok');
         mountShell();
         hydrateMeta();
+        startNotifPoller();
         loadActiveView();
       } catch (err) {
-        errEl.textContent = err.message;
+        errEl.textContent = formatAuthError(err);
         errEl.hidden = false;
       }
     });
@@ -375,10 +539,11 @@ function buildNavHTML() {
 function mountShell() {
   const app = document.getElementById('app');
   const collapsed = store.get('sidebarCollapsed');
+  const shortcutLabel = platformShortcut('K');
   app.className = `shell${collapsed ? ' is-collapsed' : ''}`;
   app.innerHTML = `
     <div class="sidebar-scrim" id="sidebar-scrim"></div>
-    <aside class="sidebar" id="sidebar" aria-label="Navigation">
+    <aside class="sidebar" id="sidebar" aria-label="${esc(t('ariaNavigation'))}">
       <div class="brand">
         ${keelLogo(24)}
         <div class="brand-text">
@@ -395,16 +560,21 @@ function mountShell() {
     </aside>
     <div class="main-col">
       <header class="topbar">
-        <button type="button" class="btn btn-ghost btn-icon sm menu-toggle" id="btn-menu" aria-label="Menu">${icon('menu', 18)}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm menu-toggle" id="btn-menu" aria-label="${esc(t('ariaMenu'))}">${icon('menu', 18)}</button>
         <span class="topbar-brand-mini">${keelLogo(22)}</span>
         <div class="topbar-breadcrumb">
           <h1 class="topbar-title" id="topbar-title">${esc(t('nav_' + store.get('route').view))}</h1>
           <span class="topbar-sub" id="topbar-sub"></span>
         </div>
         <div class="topbar-spacer"></div>
-        <button type="button" class="cmdk-trigger" id="btn-cmdk">${icon('search', 13)}<span class="cmdk-label" id="cmdk-label">${esc(t('searchCmd'))}</span><span class="kbd">⌘K</span></button>
+        <span class="conn-dot" id="conn-dot" role="status" aria-live="polite" title="${esc(t('common.connected'))}" aria-label="${esc(t('common.connected'))}"></span>
+        <button type="button" class="cmdk-trigger" id="btn-cmdk">${icon('search', 13)}<span class="cmdk-label" id="cmdk-label">${esc(t('searchCmd'))}</span><span class="kbd kbd-desktop">${esc(shortcutLabel)}</span></button>
+        <div class="bell-wrap" id="notif-wrap">
+          <button type="button" class="bell-btn" id="btn-notif" aria-label="${esc(t('common.notifications'))}" aria-expanded="false" aria-controls="notif-popover">${icon('bell', 16)}<span class="bell-badge" id="notif-badge" hidden></span></button>
+          <div class="notif-popover" id="notif-popover" role="region" aria-label="${esc(t('common.notifications'))}" hidden></div>
+        </div>
         <button type="button" class="btn btn-ghost btn-sm" id="btn-lang">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
-        <button type="button" class="btn btn-ghost btn-icon sm" id="btn-theme" aria-label="Toggle theme">${icon(store.get('theme') === 'dark' ? 'sun' : 'moon', 15)}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm" id="btn-theme" aria-label="${esc(t('ariaToggleTheme'))}">${icon(store.get('theme') === 'dark' ? 'sun' : 'moon', 15)}</button>
       </header>
       <div id="deadman-slot"></div>
       <main class="content" id="view-root" tabindex="-1"></main>
@@ -430,6 +600,16 @@ function mountShell() {
     if (btn) navigate(btn.dataset.nav);
   });
   app.querySelector('#btn-cmdk')?.addEventListener('click', openCommandPalette);
+  app.querySelector('#btn-notif')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    notifOpen = !notifOpen;
+    const pop = document.getElementById('notif-popover');
+    if (pop) {
+      pop.hidden = !notifOpen;
+      if (notifOpen) renderNotifPopover();
+    }
+    e.currentTarget.setAttribute('aria-expanded', notifOpen ? 'true' : 'false');
+  });
   app.querySelector('#btn-lang')?.addEventListener('click', toggleLang);
   app.querySelector('#btn-theme')?.addEventListener('click', toggleTheme);
   app.querySelector('#btn-logout')?.addEventListener('click', (e) =>
@@ -438,9 +618,13 @@ function mountShell() {
         await keelAPI.logout();
       } catch { /* clear local session regardless */ }
       clearDeadmanTimer();
+      stopNotifPoller();
+      closeNotifPopover();
+      closeAllOverlays({ restoreFocus: false });
       disposeActiveView();
+      lastMountedView = '';
       setCSRF('');
-      store.set({ auth: { initialized: true, authenticated: false }, deadman: { active: false } });
+      store.set({ auth: { initialized: true, authenticated: false }, deadman: { active: false }, alertStates: {} });
       shellMounted = false;
       renderAuthScreen();
     })
@@ -456,6 +640,15 @@ function updateShellText() {
   set('cmdk-label', t('searchCmd'));
   set('btn-lang', store.get('lang') === 'zh' ? 'EN' : '中文');
   set('topbar-title', t('nav_' + store.get('route').view));
+  document.getElementById('sidebar')?.setAttribute('aria-label', t('ariaNavigation'));
+  document.getElementById('btn-menu')?.setAttribute('aria-label', t('ariaMenu'));
+  document.getElementById('btn-notif')?.setAttribute('aria-label', t('common.notifications'));
+  document.getElementById('notif-popover')?.setAttribute('aria-label', t('common.notifications'));
+  const themeBtn = document.getElementById('btn-theme');
+  if (themeBtn) {
+    themeBtn.setAttribute('aria-label', t('ariaToggleTheme'));
+    themeBtn.title = t(store.get('theme') === 'dark' ? 'toggleThemeLight' : 'toggleThemeDark');
+  }
   document.querySelectorAll('[data-group-key]').forEach((el) => { el.textContent = t(el.dataset.groupKey); });
   document.querySelectorAll('[data-nav]').forEach((btn) => {
     const id = btn.dataset.nav;
@@ -471,22 +664,41 @@ function updateShellText() {
     colBtn.title = cLbl;
     colBtn.setAttribute('aria-label', cLbl);
   }
+  setConnStatus(store.get('connOk'));
+  if (notifOpen) renderNotifPopover();
 }
 
 async function hydrateMeta() {
   try {
-    const ov = await keelAPI.overview();
-    if (!ov) return;
-    store.set({ counts: ov.counts || {}, version: ov.version || store.get('version') });
-    if (ov.deadman) setDeadman(ov.deadman);
+    const [ov, alertStates] = await Promise.all([
+      keelAPI.overview(),
+      keelAPI.alertState().catch(() => null),
+    ]);
+    setConnStatus(true);
+    const patch = {};
+    if (ov) {
+      patch.counts = { ...(ov.counts || {}) };
+      patch.version = ov.version || store.get('version');
+      if (ov.deadman) setDeadman(ov.deadman);
+    }
+    if (alertStates && typeof alertStates === 'object') {
+      patch.alertStates = alertStates;
+      const firingCount = Object.values(alertStates).filter((st) => st && st.firing).length;
+      patch.counts = { ...(patch.counts || store.get('counts') || {}), active_alerts: firingCount };
+    }
+    store.set(patch);
     updateNavBadges();
-  } catch { /* non-fatal on boot; active view handles errors */ }
+    if (notifOpen) renderNotifPopover();
+  } catch {
+    setConnStatus(false);
+  }
 }
 
 function updateActiveNav() {
   const cur = store.get('route').view;
+  const navHighlight = cur === 'processes' || cur === 'topology' ? 'overview' : cur;
   document.querySelectorAll('[data-nav]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.nav === cur);
+    btn.classList.toggle('active', btn.dataset.nav === navHighlight);
   });
   const title = document.getElementById('topbar-title');
   if (title) title.textContent = t('nav_' + cur);
@@ -506,22 +718,35 @@ function updateNavBadges() {
     el.textContent = String(value);
     el.className = `nav-badge${kind ? ' ' + kind : ''}`;
   };
-  const planTotal = (Number(counts.pending_plans) || 0) + (Number(counts.drift) || 0);
+  const pending = Number(counts.pending_plans) || 0;
+  const drift = Number(counts.drift) || 0;
+  const firing = Number(counts.active_alerts) || firingAlertsList().length;
+  const planTotal = pending + drift;
   setBadge('plans', planTotal > 0 ? planTotal : 0, 'warn');
   setBadge('firewall', dm.active ? '!' : 0, 'danger');
-  setBadge('alerts', Number(counts.active_alerts) > 0 ? counts.active_alerts : 0, 'danger');
+  setBadge('alerts', firing > 0 ? firing : 0, 'danger');
+
+  const notifTotal = firing + planTotal + (dm.active ? 1 : 0);
+  const notifBadge = document.getElementById('notif-badge');
+  if (notifBadge) {
+    notifBadge.hidden = notifTotal === 0;
+    notifBadge.textContent = notifTotal > 99 ? '99+' : String(notifTotal);
+  }
   const sub = document.getElementById('topbar-sub');
   if (sub && store.get('version')) sub.textContent = `v${store.get('version')}`;
 }
 
-async function loadActiveView() {
+async function loadActiveView({ skipSkeleton = false } = {}) {
   const root = document.getElementById('view-root');
   if (!root) return;
   const route = store.get('route');
   const myGen = ++navGeneration;
+  const showSkeleton = !skipSkeleton && lastMountedView !== route.view;
   disposeActiveView();
   activeScope = createViewScope();
-  root.innerHTML = skeletonView(route.view === 'overview' ? 'cards' : 'table');
+  if (showSkeleton) {
+    root.innerHTML = skeletonView(route.view === 'overview' ? 'cards' : 'table');
+  }
 
   const ctx = {
     t,
@@ -529,13 +754,15 @@ async function loadActiveView() {
     route,
     scope: activeScope,
     navigate,
-    refresh: () => loadActiveView(),
+    refresh: () => loadActiveView({ skipSkeleton: true }),
     setDeadman,
     updateMeta: (patch) => {
       if (patch?.counts) store.set({ counts: patch.counts });
       if (patch?.version) store.set({ version: patch.version });
       if (patch?.deadman) setDeadman(patch.deadman);
+      if (patch?.connOk !== undefined) setConnStatus(patch.connOk);
       updateNavBadges();
+      if (notifOpen) renderNotifPopover();
     },
     lang: () => store.get('lang'),
   };
@@ -546,6 +773,7 @@ async function loadActiveView() {
     if (myGen !== navGeneration || activeScope.signal.aborted) return;
     await mod.mount(root, ctx);
     if (myGen !== navGeneration) return;
+    lastMountedView = route.view;
     bindCopyHandlers(root);
     bindDiffControls(root);
   } catch (err) {
@@ -555,19 +783,56 @@ async function loadActiveView() {
   }
 }
 
-// === Global ⌘K Command Palette (keyboard arrows + live /api/v1/search) ===
+function searchGroupLabel(kind) {
+  const k = String(kind || '').toLowerCase();
+  if (k === 'site' || k === 'cert' || k === 'acme') return t('nav_sites');
+  if (k === 'stack' || k === 'container') return t('nav_containers');
+  if (k === 'service') return t('nav_services');
+  if (k === 'db' || k === 'database') return t('nav_databases');
+  if (k === 'plan' || k === 'drift') return t('nav_plans');
+  if (k === 'probe') return t('nav_probes');
+  if (k === 'alert' || k === 'rule' || k === 'channel') return t('nav_alerts');
+  if (k === 'backup' || k === 'schedule') return t('nav_automation');
+  if (k === 'file') return t('nav_files');
+  return t('common.search');
+}
+
+// === Global Command Palette (keyboard arrows + AbortController search + executable quick actions) ===
 function openCommandPalette() {
+  const quickGroup = t('groupControl');
   const baseItems = [
+    { group: quickGroup, label: t('quickNewSite'), keywords: 'new create site website', icon: 'plus', run: () => navigate('sites', { params: { action: 'new' } }) },
+    { group: quickGroup, label: t('quickAppStore'), keywords: 'apps store deploy', icon: 'apps', run: () => navigate('apps') },
+    { group: quickGroup, label: t('runNow') + ' · ' + t('tabBackups'), keywords: 'backup s3 archive run', icon: 'backups', run: () => navigate('automation', { params: { tab: 'backups' } }) },
+    {
+      group: quickGroup,
+      label: t('audit.verifyBtn'),
+      keywords: 'audit verify chain hash integrity',
+      icon: 'checkCircle',
+      run: async () => {
+        try {
+          const rep = await keelAPI.auditVerify();
+          if (rep?.ok) toast(`${t('audit.stateOk')} (${rep.total_events || 0})`, 'ok');
+          else toast(`${t('audit.stateTampered')}: ${rep?.reason || ''}`, 'error');
+          navigate('alerts', { params: { tab: 'audit' } });
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      },
+    },
+    { group: quickGroup, label: t('nav_terminal'), keywords: 'terminal shell ssh console', icon: 'terminal', run: () => navigate('terminal') },
+    { group: quickGroup, label: t(store.get('theme') === 'dark' ? 'toggleThemeLight' : 'toggleThemeDark'), keywords: 'theme dark light', icon: 'sun', run: toggleTheme },
+    { group: quickGroup, label: store.get('lang') === 'zh' ? 'English' : '中文', keywords: 'language i18n zh en', icon: 'sites', run: toggleLang },
     ...NAV_GROUPS.flatMap((g) =>
       g.items.map((id) => ({ group: t(g.key), label: t('nav_' + id), keywords: id, icon: id, run: () => navigate(id) }))
     ),
-    { group: t('groupControl'), label: t(store.get('theme') === 'dark' ? 'toggleThemeLight' : 'toggleThemeDark'), keywords: 'theme dark light', icon: 'sun', run: toggleTheme },
-    { group: t('groupControl'), label: store.get('lang') === 'zh' ? 'English' : '中文', keywords: 'language i18n zh en', icon: 'sites', run: toggleLang },
   ];
 
   let items = [...baseItems];
   let activeIdx = 0;
   let searchTimer = null;
+  let searchAbort = null;
+  let searchGen = 0;
 
   openModal({
     title: t('searchCmd'),
@@ -636,6 +901,11 @@ function openCommandPalette() {
         activeIdx = 0;
         render();
         clearTimeout(searchTimer);
+        if (searchAbort) {
+          searchAbort.abort();
+          searchAbort = null;
+        }
+        const myGen = ++searchGen;
         const q = inp.value.trim();
         if (q.length < 2) {
           items = [...baseItems];
@@ -643,13 +913,16 @@ function openCommandPalette() {
           return;
         }
         searchTimer = setTimeout(async () => {
+          const ctrl = new AbortController();
+          searchAbort = ctrl;
           try {
-            const hits = asArray(await keelAPI.search(q));
+            const hits = asArray(await keelAPI.search(q, ctrl.signal));
+            if (myGen !== searchGen || ctrl.signal.aborted) return;
             const remote = hits.map((h) => ({
-              group: h.kind || h.category || 'Search',
+              group: searchGroupLabel(h.kind || h.category),
               label: h.title || h.label || h.name,
               keywords: `${h.kind || ''} ${h.subtitle || ''} ${h.title || ''}`,
-              icon: h.kind === 'site' ? 'sites' : h.kind === 'stack' ? 'containers' : h.kind === 'plan' ? 'plans' : h.kind === 'file' ? 'file' : 'search',
+              icon: h.kind === 'site' ? 'sites' : h.kind === 'stack' ? 'containers' : h.kind === 'plan' ? 'plans' : h.kind === 'file' ? 'file' : h.kind === 'probe' ? 'activity' : 'search',
               run: () => {
                 const parsed = parseRoute(h.route || '#/overview');
                 navigate(parsed.view, { id: parsed.id, params: parsed.params });
@@ -657,30 +930,39 @@ function openCommandPalette() {
             }));
             items = [...baseItems, ...remote];
             render();
-          } catch { /* fallback to base items silently */ }
+          } catch { /* abort or fallback to base items silently */ }
         }, 160);
       });
 
       render();
     },
-    onClose: () => clearTimeout(searchTimer),
+    onClose: () => {
+      clearTimeout(searchTimer);
+      if (searchAbort) {
+        searchAbort.abort();
+        searchAbort = null;
+      }
+    },
   });
 }
 
 function openShortcutsModal() {
   const rows = [
-    ['⌘K / Ctrl+K', t('searchCmd')],
+    [platformShortcut('K'), t('searchCmd')],
     ['g o', t('nav_overview')],
     ['g p', t('nav_processes')],
     ['g l', t('nav_logs')],
     ['g s', t('nav_sites')],
     ['g c', t('nav_containers')],
     ['g a', t('nav_apps')],
+    ['g d', t('nav_databases')],
     ['g f', t('nav_files')],
     ['g t', t('nav_terminal')],
     ['g w', t('nav_firewall')],
+    ['g k', t('nav_security')],
     ['g i', t('nav_plans')],
     ['g b', t('nav_automation')],
+    ['?', t('shortcutsTitle')],
     ['Escape', t('close')],
   ];
   openModal({
@@ -690,10 +972,20 @@ function openShortcutsModal() {
   });
 }
 
+document.addEventListener('click', (e) => {
+  if (!notifOpen) return;
+  if (!e.target.closest?.('#notif-wrap')) closeNotifPopover();
+});
+
 window.addEventListener('keydown', (e) => {
   if (!store.get('auth')?.authenticated) return;
+  if (e.key === 'Escape' && notifOpen) {
+    closeNotifPopover();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
+    closeNotifPopover();
     if (!hasOpenOverlay()) openCommandPalette();
     return;
   }
@@ -735,6 +1027,7 @@ window.addEventListener('keydown', (e) => {
   if (store.get('auth')?.authenticated) {
     mountShell();
     hydrateMeta();
+    startNotifPoller();
     loadActiveView();
   } else {
     renderAuthScreen();

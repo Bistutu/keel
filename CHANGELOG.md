@@ -23,6 +23,12 @@ Branch `feat/v113-sprint1-hardening` (still **zero third-party Go deps**, **zero
   - **S3-Compatible Off-Site Backups**: Pure-stdlib AWS SigV4 streaming client (`internal/backup/s3.go`), vault-only secret refs, HTTPS enforcement, `GET/PUT /api/v1/backups/s3`, `POST /api/v1/backups/s3/{test,upload,prune}`, `GET /api/v1/backups/s3/objects`, and Backups S3 UI.
   - **Active Uptime Probes**: `netguard`-guarded HTTP/HTTPS & TCP probe engine (`internal/probes`, metadata always blocked, TLS expiry days, lock-free transitions), `/api/v1/probes*` routes, and Overview Uptime Probes card.
   - **Change Plans v2**: Extended Change Plans & MCP `keel_propose_change` to support `alert_rule`, `schedule`, and `hosts` with TOCTOU checks and LIFO mixed-batch rollback (`internal/plans/extended.go`, `internal/server/plans_appliers.go`).
+- **Wave 1 (`7c33b70` — UX Foundation, S3 DR, `probe_down`, DNS Creds & xterm.js)**:
+  - Added `GET /favicon.ico` inline SVG, bumped default version `1.1.2 → 1.3.0`, added `GET /api/v1/meta/doctor` (`read_only`), `POST /api/v1/drift/revert` (`sessionOnly`), and `PUT /api/v1/probes/{id}` (`sessionOnly`).
+  - Added `probe_down` alert rule type (9 total), `PUT/DELETE /api/v1/acme/dns-credentials/{provider}` (`sessionOnly`, zero secret echo), and canonical truthful cron task types `backup_site_config` & `clean_keel_logs` (legacy aliases preserved).
+  - Completed S3 round-trip DR: `GET /api/v1/backups/s3/objects/download`, `DELETE /api/v1/backups/s3/objects`, `POST /api/v1/backups/s3/restore` (`sessionOnly`), `auto_upload_s3`, and HTTP `400` on missing S3 config / invalid key (`502` on upstream error).
+  - Vendored `@xterm/xterm@6.0.0` + `addon-fit@0.11.0` under `web/dist/vendor/xterm/` (`style-src 'self' 'unsafe-inline'` solely for xterm.js dynamic styles; `script-src 'self'` strictly locked), added Linux `TIOCSWINSZ` PTY resize, and upgraded core frontend UX primitives (`api.js`, `dom.js`, `charts.js`, `router.js`, `i18n.js`).
+  - Expanded MCP static resources `10 → 13` (`keel://probes`, `keel://backups/s3` redacted, `keel://audit/verify`).
 
 ## [1.1.2] - 2026-12-19
 

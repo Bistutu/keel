@@ -1,6 +1,6 @@
 # Keel MCP Server Guide (v1.1.2)
 
-Keel exposes **20 grouped MCP tools**, **10 static Resources**, **6 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`) on both local **stdio** (`keel mcp`) and **HTTP** (`POST /mcp`).
+Keel exposes **20 grouped MCP tools**, **13 static Resources**, **6 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`) on both local **stdio** (`keel mcp`) and **HTTP** (`POST /mcp`).
 
 All tool responses are compact JSON capped at **`32 KiB`** (setting `"truncated": true` when trimmed) so AI agent context windows remain clean. Max JSON-RPC request line size is `4 MiB`.
 
@@ -92,7 +92,7 @@ sequenceDiagram
 | `keel_propose_change` | `propose_only` | `title`, `rationale?`, `resource_type`, `resource_name?`, `action?`, `payload?`, `target_path?`, `proposed_content?`, `ttl_seconds?`, `steps?` | Single or 1..10 ordered `steps[]` (`site`, `stack`, `service`, `catalog`, `firewall`, `file`, `alert_rule`, `schedule`, `hosts`) w/ LIFO rollback; `.env` vaulted in `secrets/`; blocks protected paths |
 | `keel_decide_plan` | `operator` | `action`: `approve \| reject \| rollback`, `id`, `reason?`, `confirm_high_risk?` | High-risk approve/rollback requires `confirm_high_risk: true` |
 
-## Resources (10 Static + 6 URI Templates)
+## Resources (13 Static + 6 URI Templates)
 
 **Static Resources**:
 - `keel://overview` (`application/json`) — Host summary, engine/docker/git status, deadman state, counts
@@ -100,11 +100,14 @@ sequenceDiagram
 - `keel://drift` (`application/json`) — Active SHA-256 drift vs revision manifest
 - `keel://plans/pending` (`application/json`) — Compact pending Change Plan queue
 - `keel://audit/recent` (`application/json`) — Last 30 audit events (secrets omitted)
+- `keel://audit/verify` (`application/json`) — Live SHA-256 tamper-evidence verification report for `audit/events.jsonl`
 - `keel://certs` (`application/json`) — Certificate inventory & expiry status
 - `keel://databases` (`application/json`) — DB driver availability & connection metadata (passwords/URIs redacted)
 - `keel://security` (`application/json`) — SSH config summary, key count/fingerprints, fail2ban jails & toolbox snapshot
 - `keel://alerts` (`application/json`) — Enabled alert rules, firing state & redacted notification channels
 - `keel://acme/orders` (`application/json`) — ACME orders & recent renewal logs (tokens/account keys omitted)
+- `keel://probes` (`application/json`) — HTTP/TCP uptime probe targets, state, latency, uptime % & TLS days left
+- `keel://backups/s3` (`application/json`) — S3 off-site backup config (credentials masked, `auto_upload_s3`) & remote archive objects
 
 **URI Templates**:
 - `keel://sites/{name}` (`application/json`) — Single site configuration

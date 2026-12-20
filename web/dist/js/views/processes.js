@@ -1,138 +1,119 @@
-// View 2: Processes & OS Updates — Live sortable process list with guarded signaling.
+// View 2: Processes & OS Updates — Non-destructive live sortable process table, kernel-thread filter, guarded signaling.
 
 import { keelAPI } from '../api.js';
-import { esc, asArray, formatBytes, confirmDialog, toast, withBusy, badgeForStatus } from '../core/dom.js';
+import {
+  esc,
+  asArray,
+  formatBytes,
+  confirmDialog,
+  toast,
+  withBusy,
+  badgeForStatus,
+  bindTableSort,
+} from '../core/dom.js';
 import { icon } from '../icons.js';
 import { cardHead, emptyState } from '../core/widgets.js';
 
+function isKernelThread(p) {
+  const name = String(p?.name || '').trim();
+  const pid = Number(p?.pid) || 0;
+  const rss = Number(p?.rss_bytes) || 0;
+  if (pid <= 1) return false;
+  if (/^\[.+\]$/.test(name)) return true;
+  if (rss === 0 && /^(kworker|ksoftirqd|migration|rcu_|watchdog|cpuhp|irq\/|kswapd|kcompactd|khugepaged|kthreadd|scsi_|jbd2|ext4)/i.test(name)) {
+    return true;
+  }
+  return false;
+}
+
+function normalizeUpdateEntry(pkg) {
+  if (typeof pkg === 'string') {
+    const trimmed = pkg.trim();
+    const parts = trimmed.split(/\s+/);
+    return { name: parts[0] || trimmed, detail: parts.slice(1).join(' ') };
+  }
+  if (pkg && typeof pkg === 'object') {
+    const name = String(pkg.name || pkg.package || '').trim();
+    const detail = pkg.new_version
+      ? `${pkg.current_version || '-'} -> ${pkg.new_version}`
+      : String(pkg.version || pkg.detail || '');
+    return { name: name || '-', detail, security: Boolean(pkg.security) };
+  }
+  return { name: '-', detail: '' };
+}
+
 export async function mount(el, ctx) {
   const t = ctx.t;
+  const embedded = Boolean(ctx.embedded);
   let sortBy = 'cpu';
   let query = '';
+  let hideKernel = true;
   let intervalMs = 5000;
+  let composing = false;
   let poller = null;
   let lastProcs = [];
   let updates = null;
+  let sorter = null;
 
   const restartPoller = () => {
     if (poller) { poller.stop(); poller = null; }
-    if (intervalMs > 0) poller = ctx.scope.poll((signal) => load(signal), intervalMs);
+    if (intervalMs > 0) poller = ctx.scope.poll((signal) => loadProcs(signal), intervalMs);
+  };
+  ctx.scope.onCleanup(() => {
+    if (sorter) { sorter.destroy(); sorter = null; }
+  });
+
+  const filteredProcs = () => {
+    const q = query.trim().toLowerCase();
+    return lastProcs.filter((p) => {
+      if (hideKernel && isKernelThread(p)) return false;
+      if (!q) return true;
+      return (
+        String(p.name || '').toLowerCase().includes(q) ||
+        String(p.command || '').toLowerCase().includes(q) ||
+        String(p.user || '').toLowerCase().includes(q) ||
+        String(p.pid || '').includes(q)
+      );
+    });
   };
 
-  const paint = () => {
-    const q = query.trim().toLowerCase();
-    const list = q
-      ? lastProcs.filter(
-          (p) =>
-            String(p.name || '').toLowerCase().includes(q) ||
-            String(p.command || '').toLowerCase().includes(q) ||
-            String(p.user || '').toLowerCase().includes(q) ||
-            String(p.pid || '').includes(q)
-        )
-      : lastProcs;
+  const renderRows = (rows) => {
+    const tbody = el.querySelector('#proc-body');
+    if (!tbody) return;
+    if (rows.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${emptyState({ iconName: 'processes', title: query.trim() ? t('noResults') : t('processesEmpty') })}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows
+      .map((p) => {
+        const pid = Number(p.pid) || 0;
+        const protectedPid = pid <= 1;
+        return `<tr>
+          <td class="mono num" data-label="${esc(t('proc.colPID'))}">${esc(pid)}</td>
+          <td class="col-primary fw-500 mono">${esc(p.name || '-')}</td>
+          <td class="mono text-xs" data-label="${esc(t('proc.colUser'))}">${esc(p.user || '-')}</td>
+          <td class="mono num" data-label="${esc(t('proc.colCPU'))}">${Number(p.cpu_percent || 0).toFixed(1)}%</td>
+          <td class="mono num" data-label="${esc(t('proc.colMem'))}">${Number(p.mem_percent || 0).toFixed(1)}%</td>
+          <td class="mono num text-xs nowrap" data-label="${esc(t('proc.colRSS'))}">${formatBytes(p.rss_bytes || 0)}</td>
+          <td class="mono text-xs subtle truncate max-w-220" data-label="${esc(t('proc.colCmd'))}" title="${esc(p.command || '')}">${esc(p.command || '-')}</td>
+          <td class="col-actions"><div class="table-actions">
+            <button type="button" class="btn btn-sm" data-sig="SIGTERM" data-pid="${esc(pid)}" data-pname="${esc(p.name)}" ${protectedPid ? 'disabled' : ''}>${esc(t('proc.signalTerm'))}</button>
+            <button type="button" class="btn btn-sm danger-soft-btn" data-sig="SIGKILL" data-pid="${esc(pid)}" data-pname="${esc(p.name)}" ${protectedPid ? 'disabled' : ''}>${esc(t('proc.signalKill'))}</button>
+          </div></td>
+        </tr>`;
+      })
+      .join('');
 
-    const updItems = asArray(updates?.packages);
-    el.innerHTML = `
-      <div class="card">
-        ${cardHead({
-          title: t('processesTitle'),
-          subtitle: t('processesSub'),
-          actionsHTML: `<div class="toolbar-inline">
-            <input class="input toolbar-search" id="proc-q" value="${esc(query)}" placeholder="${esc(t('search'))}..." />
-            <select class="select toolbar-select" id="proc-sort">
-              <option value="cpu"${sortBy === 'cpu' ? ' selected' : ''}>CPU%</option>
-              <option value="mem"${sortBy === 'mem' ? ' selected' : ''}>MEM%</option>
-              <option value="pid"${sortBy === 'pid' ? ' selected' : ''}>PID</option>
-            </select>
-            <select class="select toolbar-select text-xs" id="proc-interval" aria-label="${esc(t('liveLabel'))}">
-              <option value="2000"${intervalMs === 2000 ? ' selected' : ''}>2s</option>
-              <option value="5000"${intervalMs === 5000 ? ' selected' : ''}>5s</option>
-              <option value="0"${intervalMs === 0 ? ' selected' : ''}>${esc(t('liveIntervalOff'))}</option>
-            </select>
-            <button type="button" class="btn btn-sm" id="proc-refresh">${icon('refresh', 13)}<span>${esc(t('refresh'))}</span></button>
-          </div>`,
-        })}
-        <div class="table-wrap is-cards">
-          <table class="responsive-table">
-            <thead>
-              <tr><th>PID</th><th>Name</th><th>User</th><th>CPU%</th><th>MEM%</th><th>RSS</th><th>Command</th><th></th></tr>
-            </thead>
-            <tbody>
-              ${
-                list.length === 0
-                  ? `<tr><td colspan="8" class="empty-cell">${emptyState({ iconName: 'processes', title: q ? t('noResults') : t('processesEmpty') })}</td></tr>`
-                  : list
-                      .map((p) => {
-                        const protectedPid = Number(p.pid) <= 1;
-                        return `<tr>
-                          <td class="mono num" data-label="PID">${esc(p.pid)}</td>
-                          <td class="col-primary fw-500 mono">${esc(p.name || '-')}</td>
-                          <td class="mono text-xs" data-label="User">${esc(p.user || '-')}</td>
-                          <td class="mono num" data-label="CPU%">${Number(p.cpu_percent || 0).toFixed(1)}%</td>
-                          <td class="mono num" data-label="MEM%">${Number(p.mem_percent || 0).toFixed(1)}%</td>
-                          <td class="mono num text-xs" data-label="RSS">${formatBytes(p.rss_bytes || 0)}</td>
-                          <td class="mono text-xs subtle truncate max-w-220" data-label="Command" title="${esc(p.command || '')}">${esc(p.command || '-')}</td>
-                          <td class="col-actions"><div class="table-actions">
-                            <button type="button" class="btn btn-sm" data-sig="SIGTERM" data-pid="${esc(p.pid)}" data-pname="${esc(p.name)}" ${protectedPid ? 'disabled' : ''}>TERM</button>
-                            <button type="button" class="btn btn-sm btn-danger" data-sig="SIGKILL" data-pid="${esc(p.pid)}" data-pname="${esc(p.name)}" ${protectedPid ? 'disabled' : ''}>KILL</button>
-                          </div></td>
-                        </tr>`;
-                      })
-                      .join('')
-              }
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        ${cardHead({
-          title: t('osUpdatesTitle'),
-          subtitle: updates ? `${esc(updates.manager || '-')} · ${esc(updates.total || updItems.length)} ${esc(t('osUpdatesPending'))}` : t('loading'),
-          actionsHTML: updates?.security_count > 0 ? `<span class="badge danger">${esc(updates.security_count)} security</span>` : badgeForStatus(updates?.available ? 'pending' : 'ok'),
-        })}
-        <div class="card-body">
-          ${
-            !updates
-              ? `<div class="subtle text-sm">${esc(t('loading'))}</div>`
-              : updItems.length === 0
-                ? `<div class="text-sm muted">${esc(updates.message || t('osUpdatesClean'))}</div>`
-                : `<div class="table-wrap is-cards"><table class="responsive-table"><tbody>${updItems
-                    .slice(0, 40)
-                    .map(
-                      (pkg) => `<tr><td class="col-primary mono fw-500">${esc(pkg.name)}</td><td class="mono text-xs" data-label="From">${esc(pkg.current_version || '-')}</td><td class="mono text-xs" data-label="To">${esc(pkg.new_version || '-')}</td><td data-label="Kind">${pkg.security ? '<span class="badge danger">security</span>' : '<span class="badge">update</span>'}</td></tr>`
-                    )
-                    .join('')}</tbody></table></div>`
-          }
-        </div>
-      </div>
-    `;
-
-    el.querySelector('#proc-q')?.addEventListener('input', (e) => {
-      query = e.target.value;
-      const pos = e.target.selectionStart;
-      paint();
-      const inp = el.querySelector('#proc-q');
-      if (inp) { inp.focus(); inp.setSelectionRange(pos, pos); }
-    });
-    el.querySelector('#proc-sort')?.addEventListener('change', (e) => {
-      sortBy = e.target.value;
-      load(ctx.scope.signal);
-    });
-    el.querySelector('#proc-interval')?.addEventListener('change', (e) => {
-      intervalMs = Number(e.target.value) || 0;
-      restartPoller();
-    });
-    el.querySelector('#proc-refresh')?.addEventListener('click', (e) => withBusy(e.currentTarget, () => load(ctx.scope.signal)));
-    el.querySelectorAll('[data-sig]').forEach((btn) =>
+    tbody.querySelectorAll('[data-sig]').forEach((btn) =>
       btn.addEventListener('click', async () => {
         const pid = Number(btn.dataset.pid);
         const name = btn.dataset.pname || String(pid);
         const sig = btn.dataset.sig;
+        const isCritical = sig === 'SIGKILL' || pid <= 100;
         const ok = await confirmDialog({
           title: t('confirm'),
           message: t('procKillConfirm', { pid, name, sig }),
-          danger: sig === 'SIGKILL',
+          danger: isCritical,
           requireText: sig === 'SIGKILL' ? String(pid) : '',
         });
         if (!ok) return;
@@ -140,7 +121,7 @@ export async function mount(el, ctx) {
           try {
             await keelAPI.signalProcess(pid, sig);
             toast(t('procSignalSent', { sig, pid }), 'ok');
-            await load(ctx.scope.signal);
+            await loadProcs(ctx.scope.signal);
           } catch (err) {
             toast(err.message, 'error');
           }
@@ -149,17 +130,179 @@ export async function mount(el, ctx) {
     );
   };
 
-  const load = async (signal) => {
-    const [procs, upd] = await Promise.all([
-      keelAPI.processes(sortBy, 80, signal).catch(() => []),
-      updates ? Promise.resolve(updates) : keelAPI.osUpdates(signal).catch(() => ({ manager: '-', total: 0, packages: [] })),
-    ]);
-    if (signal?.aborted) return;
-    lastProcs = asArray(procs);
-    updates = upd;
-    paint();
+  const renderUpdates = () => {
+    const subEl = el.querySelector('#proc-upd-sub');
+    const badgeEl = el.querySelector('#proc-upd-badge');
+    const bodyEl = el.querySelector('#proc-upd-body');
+    if (!bodyEl) return;
+
+    if (!updates) {
+      if (subEl) subEl.textContent = t('loading');
+      bodyEl.innerHTML = `<div class="subtle text-sm">${esc(t('loading'))}</div>`;
+      return;
+    }
+
+    const rawItems = asArray(updates.packages);
+    const items = rawItems.map(normalizeUpdateEntry);
+    const pendingCount = Number.isFinite(Number(updates.pending_count))
+      ? Number(updates.pending_count)
+      : items.length;
+    const secCount = Number(updates.security_count) || 0;
+    const manager = updates.manager || '-';
+
+    if (subEl) {
+      const countText = t.p(pendingCount, 'updatesCount_one', 'updatesCount_other');
+      subEl.textContent = `${manager} · ${countText}`;
+    }
+    if (badgeEl) {
+      badgeEl.innerHTML = secCount > 0
+        ? `<span class="badge danger">${esc(t('proc.updatesSecurityCount', { n: secCount }))}</span>`
+        : badgeForStatus(pendingCount > 0 ? 'pending' : 'ok');
+    }
+
+    if (items.length === 0) {
+      bodyEl.innerHTML = `<div class="text-sm muted">${esc(updates.message || t('proc.updatesEmpty'))}</div>`;
+      return;
+    }
+
+    bodyEl.innerHTML = `<div class="table-wrap is-cards"><table class="responsive-table">
+      <thead><tr><th>${esc(t('proc.updatesPackageCol'))}</th><th>${esc(t('common.details'))}</th><th>${esc(t('common.status'))}</th></tr></thead>
+      <tbody>${items
+        .slice(0, 60)
+        .map(
+          (pkg) => `<tr>
+            <td class="col-primary mono fw-500">${esc(pkg.name)}</td>
+            <td class="mono text-xs muted" data-label="${esc(t('common.details'))}">${esc(pkg.detail || '-')}</td>
+            <td data-label="${esc(t('common.status'))}">${pkg.security ? `<span class="badge danger">${esc(t('risk.high'))}</span>` : `<span class="badge warn">${esc(t('proc.updatesAvailableBadge'))}</span>`}</td>
+          </tr>`
+        )
+        .join('')}</tbody>
+    </table></div>`;
   };
 
-  await load(ctx.scope.signal);
+  const buildShell = () => {
+    const headerHTML = embedded
+      ? ''
+      : `<div class="page-header">
+          <div>
+            <h2 class="page-title">${esc(t('processesTitle'))}</h2>
+            <div class="page-subtitle">${esc(t('pageSub_processes'))}</div>
+          </div>
+        </div>`;
+
+    el.innerHTML = `
+      ${headerHTML}
+      <div class="card">
+        ${cardHead({
+          title: t('processesTitle'),
+          subtitle: t('processesSub'),
+          actionsHTML: `<div class="toolbar-inline">
+            <input class="input toolbar-search" id="proc-q" placeholder="${esc(t('proc.searchPlaceholder'))}" aria-label="${esc(t('common.search'))}" />
+            <label class="checkbox"><input type="checkbox" id="proc-hide-kernel" checked /> <span>${esc(t('proc.hideKernel'))}</span></label>
+            <select class="select toolbar-select" id="proc-sort" aria-label="${esc(t('filter'))}">
+              <option value="cpu" selected>${esc(t('proc.sortByCPU'))}</option>
+              <option value="mem">${esc(t('proc.sortByMem'))}</option>
+              <option value="pid">${esc(t('proc.sortByPID'))}</option>
+            </select>
+            <select class="select toolbar-select text-xs" id="proc-interval" aria-label="${esc(t('liveLabel'))}">
+              <option value="2000">2s</option>
+              <option value="5000" selected>5s</option>
+              <option value="0">${esc(t('liveIntervalOff'))}</option>
+            </select>
+            <button type="button" class="btn btn-sm" id="proc-refresh">${icon('refresh', 13)}<span>${esc(t('refresh'))}</span></button>
+          </div>`,
+        })}
+        <div class="table-wrap is-cards">
+          <table class="responsive-table" id="proc-table">
+            <thead>
+              <tr>
+                <th class="sortable" data-sort="pid" data-sort-type="number">${esc(t('proc.colPID'))}</th>
+                <th class="sortable" data-sort="name">${esc(t('proc.colName'))}</th>
+                <th class="sortable" data-sort="user">${esc(t('proc.colUser'))}</th>
+                <th class="sortable" data-sort="cpu_percent" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colCPU'))}</th>
+                <th class="sortable" data-sort="mem_percent" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colMem'))}</th>
+                <th class="sortable" data-sort="rss_bytes" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colRSS'))}</th>
+                <th>${esc(t('proc.colCmd'))}</th>
+                <th>${esc(t('proc.colActions'))}</th>
+              </tr>
+            </thead>
+            <tbody id="proc-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">${esc(t('proc.updatesTitle'))}</h2>
+            <div class="card-sub" id="proc-upd-sub">${esc(t('loading'))}</div>
+          </div>
+          <div class="row">
+            <span id="proc-upd-badge"></span>
+            <button type="button" class="btn btn-sm" id="proc-upd-refresh">${icon('refresh', 13)}<span>${esc(t('proc.refreshBtn'))}</span></button>
+          </div>
+        </div>
+        <div class="card-body" id="proc-upd-body"></div>
+      </div>
+    `;
+
+    sorter = bindTableSort(el.querySelector('#proc-table'), [], renderRows, {
+      initialKey: 'cpu_percent',
+      initialDir: 'desc',
+    });
+
+    const searchEl = el.querySelector('#proc-q');
+    searchEl?.addEventListener('compositionstart', () => { composing = true; });
+    searchEl?.addEventListener('compositionend', (e) => {
+      composing = false;
+      query = e.target.value;
+      sorter?.setRows(filteredProcs());
+    });
+    searchEl?.addEventListener('input', (e) => {
+      if (composing) return;
+      query = e.target.value;
+      sorter?.setRows(filteredProcs());
+    });
+    el.querySelector('#proc-hide-kernel')?.addEventListener('change', (e) => {
+      hideKernel = e.target.checked;
+      sorter?.setRows(filteredProcs());
+    });
+    el.querySelector('#proc-sort')?.addEventListener('change', (e) => {
+      sortBy = e.target.value;
+      const key = sortBy === 'mem' ? 'mem_percent' : sortBy === 'pid' ? 'pid' : 'cpu_percent';
+      const dir = sortBy === 'pid' ? 'asc' : 'desc';
+      sorter?.sort(key, dir, 'number');
+      void loadProcs(ctx.scope.signal);
+    });
+    el.querySelector('#proc-interval')?.addEventListener('change', (e) => {
+      intervalMs = Number(e.target.value) || 0;
+      restartPoller();
+    });
+    el.querySelector('#proc-refresh')?.addEventListener('click', (e) =>
+      withBusy(e.currentTarget, () => loadProcs(ctx.scope.signal))
+    );
+    el.querySelector('#proc-upd-refresh')?.addEventListener('click', (e) =>
+      withBusy(e.currentTarget, () => loadUpdates(ctx.scope.signal))
+    );
+  };
+
+  const loadProcs = async (signal) => {
+    const procs = await keelAPI.processes(sortBy, 120, signal).catch(() => null);
+    if (signal?.aborted) return;
+    if (Array.isArray(procs)) {
+      lastProcs = procs;
+      sorter?.setRows(filteredProcs());
+    }
+  };
+
+  const loadUpdates = async (signal) => {
+    const upd = await keelAPI.osUpdates(signal).catch(() => ({ manager: '-', pending_count: 0, security_count: 0, packages: [] }));
+    if (signal?.aborted) return;
+    updates = upd;
+    renderUpdates();
+  };
+
+  buildShell();
+  await Promise.all([loadProcs(ctx.scope.signal), loadUpdates(ctx.scope.signal)]);
   restartPoller();
 }

@@ -562,6 +562,24 @@ func (m *Manager) Fail2banUnban(ctx context.Context, jail, ip string) error {
 	return nil
 }
 
+func (m *Manager) Fail2banBan(ctx context.Context, jail, ip string) error {
+	if !jailRe.MatchString(jail) {
+		return fmt.Errorf("%w: %q", ErrInvalidJail, jail)
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return fmt.Errorf("%w: %q", ErrInvalidIP, ip)
+	}
+	if _, err := m.lookPath("fail2ban-client"); err != nil {
+		return ErrToolUnavailable
+	}
+	out, err := m.runCLI(ctx, "fail2ban-client", "set", jail, "banip", addr.String())
+	if err != nil {
+		return errors.New(cleanErr(err, out))
+	}
+	return nil
+}
+
 func (m *Manager) ListActiveSessions(ctx context.Context) ([]ActiveSession, error) {
 	if _, err := m.lookPath("who"); err != nil {
 		return []ActiveSession{}, nil

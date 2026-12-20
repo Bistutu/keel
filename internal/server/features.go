@@ -1674,11 +1674,15 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 	}
 	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
 	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
-	if cols <= 0 {
-		cols = 120
+	if cols < 1 {
+		cols = 80
+	} else if cols > 500 {
+		cols = 500
 	}
-	if rows <= 0 {
-		rows = 36
+	if rows < 1 {
+		rows = 24
+	} else if rows > 500 {
+		rows = 500
 	}
 	sid := store.NewID("term")
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Hour)

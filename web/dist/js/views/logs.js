@@ -1,10 +1,10 @@
-// View 4: Live Logs — Incremental ring-buffer SSE stream with ANSI colors, pause/follow, highlight & export.
+// View 4: Live Logs — De-boxed incremental ring-buffer SSE stream with ANSI colors, pause/follow, highlight & export.
 
 import { keelAPI, openLogStream } from '../api.js';
-import { esc, asArray, toast } from '../core/dom.js';
+import { esc, asArray, copyText, toast } from '../core/dom.js';
 import { parseAnsi } from '../core/ansi.js';
 import { icon } from '../icons.js';
-import { cardHead, downloadTextFile } from '../core/widgets.js';
+import { downloadTextFile } from '../core/widgets.js';
 
 const MAX_LINES = 2000;
 const ERRORS_ONLY_RE = /error|fail|fatal|panic|crit|warn|5\d\d/i;
@@ -43,6 +43,18 @@ function appendHighlightedText(parent, text, highlightRe, doc = document) {
   }
 }
 
+function localizeLogSource(item, t) {
+  const val = typeof item === 'string' ? item : item?.source || item?.id || '';
+  const rawLabel = typeof item === 'string' ? item : item?.label || val;
+  if (val === 'audit') return `${t('tabAuditLog')}`;
+  if (val === 'keel') return `Keel`;
+  if (val.startsWith('stack:')) return `${t('tabStacks')}: ${val.slice(6)}`;
+  if (val.startsWith('site:')) return `${t('nav_sites')}: ${val.slice(5)}`;
+  if (val.startsWith('service:')) return `${t('nav_services')}: ${val.slice(8)}`;
+  if (val.startsWith('container:')) return `${t('tabContainers')}: ${val.slice(10)}`;
+  return rawLabel;
+}
+
 export async function mount(el, ctx) {
   const t = ctx.t;
   let source = ctx.route.params?.source || 'audit';
@@ -51,11 +63,13 @@ export async function mount(el, ctx) {
   let useRegex = false;
   let invertMatch = false;
   let errorsOnly = false;
+  let wrapLines = false;
   let regexError = '';
   let activeMatcher = null;
   let activeHighlightRe = null;
   let follow = true;
   let paused = false;
+  let disconnected = false;
   let ring = [];
   let buffered = [];
   let seenKeys = new Set();
@@ -72,6 +86,9 @@ export async function mount(el, ctx) {
         { source: 'audit', label: 'audit' },
         { source: 'keel', label: 'keel' },
       ];
+  if (source && !sources.some((s) => (typeof s === 'string' ? s : s.source || s.id) === source)) {
+    sources.push({ source, label: source });
+  }
 
   const closeStream = () => {
     if (sse) {
@@ -82,40 +99,56 @@ export async function mount(el, ctx) {
   ctx.scope.onCleanup(closeStream);
 
   el.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h2 class="page-title">${esc(t('logsTitle'))}</h2>
+        <div class="page-subtitle">${esc(t('pageSub_logs'))}</div>
+      </div>
+      <div class="page-actions">
+        <span class="badge warn" id="log-status">${esc(t('logs.streamConnect'))}</span>
+        <button type="button" class="btn btn-sm" id="log-copy">${icon('copy', 13)}<span>${esc(t('logs.copyVisible'))}</span></button>
+        <button type="button" class="btn btn-sm" id="log-dl">${icon('download', 13)}<span>${esc(t('logs.downloadBtn'))}</span></button>
+      </div>
+    </div>
+
+    <div class="auth-warning" id="log-disc-banner" role="alert" hidden>
+      ${icon('alertTriangle', 15)}
+      <span>${esc(t('logs.disconnectedBanner'))}</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn btn-sm" id="log-retry-now">${icon('refresh', 13)}<span>${esc(t('logs.retryNow'))}</span></button>
+    </div>
+
     <div class="card">
-      ${cardHead({
-        title: t('logsTitle'),
-        subtitle: t('logsSub'),
-        actionsHTML: `<span class="badge ok" id="log-status">LIVE</span>`,
-      })}
       <div class="card-body stack-v">
         <div class="toolbar">
           <div class="toolbar-inline">
-            <select class="select toolbar-select" id="log-src">
+            <select class="select toolbar-select" id="log-src" aria-label="${esc(t('logs.sourceLabel'))}">
               ${sources
                 .map((s) => {
                   const val = typeof s === 'string' ? s : s.source || s.id;
-                  const lbl = typeof s === 'string' ? s : s.label || val;
-                  return `<option value="${esc(val)}"${val === source ? ' selected' : ''}>${esc(lbl)}</option>`;
+                  return `<option value="${esc(val)}"${val === source ? ' selected' : ''}>${esc(localizeLogSource(s, t))}</option>`;
                 })
                 .join('')}
             </select>
-            <select class="select toolbar-select" id="log-lvl">
+            <select class="select toolbar-select" id="log-lvl" aria-label="${esc(t('logs.levelLabel'))}">
               <option value="all"${level === 'all' ? ' selected' : ''}>${esc(t('logsLevelAll'))}</option>
-              <option value="info"${level === 'info' ? ' selected' : ''}>INFO</option>
-              <option value="warn"${level === 'warn' ? ' selected' : ''}>WARN</option>
-              <option value="error"${level === 'error' ? ' selected' : ''}>ERROR</option>
+              <option value="debug"${level === 'debug' ? ' selected' : ''}>${esc(t('logs.levelDebug'))}</option>
+              <option value="info"${level === 'info' ? ' selected' : ''}>${esc(t('logs.levelInfo'))}</option>
+              <option value="warn"${level === 'warn' ? ' selected' : ''}>${esc(t('logs.levelWarn'))}</option>
+              <option value="error"${level === 'error' ? ' selected' : ''}>${esc(t('logs.levelError'))}</option>
             </select>
           </div>
-          <input class="input toolbar-search" id="log-q" value="${esc(query)}" placeholder="${esc(t('search'))}..." />
-          <button type="button" class="btn btn-sm" id="log-regex" aria-pressed="false" title="Regex filter">.*</button>
-          <button type="button" class="btn btn-sm" id="log-invert" aria-pressed="false" title="Invert match">-v</button>
-          <button type="button" class="btn btn-sm" id="log-errors" aria-pressed="false" title="Errors &amp; warnings only">ERR</button>
+          <input class="input toolbar-search" id="log-q" value="${esc(query)}" placeholder="${esc(t('logs.queryPlaceholder'))}" aria-label="${esc(t('common.search'))}" />
+          <div class="action-group">
+            <button type="button" class="btn btn-sm" id="log-regex" aria-pressed="false" title="${esc(t('logs.regexHint'))}">.* Regex</button>
+            <button type="button" class="btn btn-sm" id="log-invert" aria-pressed="false" title="${esc(t('filter'))}">-v</button>
+            <button type="button" class="btn btn-sm" id="log-errors" aria-pressed="false" title="${esc(t('logs.levelError'))}">${esc(t('logs.levelError'))}+</button>
+          </div>
           <span class="badge danger" id="log-regex-err" hidden></span>
+          <label class="checkbox"><input type="checkbox" id="log-wrap" /> ${esc(t('logs.wrapLines'))}</label>
           <label class="checkbox"><input type="checkbox" id="log-follow" checked /> ${esc(t('logsFollow'))}</label>
           <button type="button" class="btn btn-sm" id="log-pause">${icon('pause', 13)}<span>${esc(t('logsPause'))}</span></button>
           <button type="button" class="btn btn-sm" id="log-clear">${esc(t('logsClear'))}</button>
-          <button type="button" class="btn btn-sm" id="log-dl">${icon('download', 13)}<span>${esc(t('download'))}</span></button>
         </div>
         <div id="log-buf-pill" hidden><button type="button" class="btn btn-sm btn-primary" id="log-flush"></button></div>
         <div class="log-view log-min" id="log-view" role="log" aria-live="off"></div>
@@ -125,6 +158,7 @@ export async function mount(el, ctx) {
 
   const viewEl = el.querySelector('#log-view');
   const statusEl = el.querySelector('#log-status');
+  const discBanner = el.querySelector('#log-disc-banner');
   const bufWrap = el.querySelector('#log-buf-pill');
   const flushBtn = el.querySelector('#log-flush');
   const pauseBtn = el.querySelector('#log-pause');
@@ -132,6 +166,25 @@ export async function mount(el, ctx) {
   const invertBtn = el.querySelector('#log-invert');
   const errorsBtn = el.querySelector('#log-errors');
   const regexErrEl = el.querySelector('#log-regex-err');
+
+  const setStreamState = (state) => {
+    disconnected = state === 'retry';
+    if (discBanner) discBanner.hidden = !disconnected;
+    if (!statusEl) return;
+    if (state === 'live') {
+      statusEl.textContent = t('logs.streamLive');
+      statusEl.className = 'badge ok';
+    } else if (state === 'paused') {
+      statusEl.textContent = t('logs.streamPaused');
+      statusEl.className = 'badge warn';
+    } else if (state === 'connect') {
+      statusEl.textContent = t('logs.streamConnect');
+      statusEl.className = 'badge warn';
+    } else {
+      statusEl.textContent = t('logs.streamRetry');
+      statusEl.className = 'badge danger';
+    }
+  };
 
   const recompileQuery = () => {
     regexError = '';
@@ -143,7 +196,7 @@ export async function mount(el, ctx) {
           activeMatcher = new RegExp(query, 'i');
           activeHighlightRe = invertMatch ? null : new RegExp(query, 'gi');
         } catch (err) {
-          regexError = err?.message || 'invalid regex';
+          regexError = err?.message || 'regex';
         }
       } else {
         const lower = query.toLowerCase();
@@ -187,7 +240,7 @@ export async function mount(el, ctx) {
     lvl.className = `log-lvl ${lNorm}`;
     lvl.textContent = lNorm;
     const msg = document.createElement('span');
-    msg.className = 'log-msg';
+    msg.className = `log-msg${wrapLines ? ' wrap' : ''}`;
     const hl = activeHighlightRe || (errorsOnly && !invertMatch ? ERRORS_ONLY_RE : null);
     const hlRe = hl === ERRORS_ONLY_RE ? new RegExp(ERRORS_ONLY_RE.source, 'gi') : hl;
     for (const tok of parseAnsi(String(entry.message || ''))) {
@@ -211,7 +264,7 @@ export async function mount(el, ctx) {
     if (shown.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'diff-empty';
-      empty.textContent = t('logsEmpty');
+      empty.textContent = `${t('logsEmpty')} — ${t('logs.emptyHint')}`;
       viewEl.appendChild(empty);
       return;
     }
@@ -274,8 +327,7 @@ export async function mount(el, ctx) {
     seenKeys = new Set();
     lastCursor = '';
     bufWrap.hidden = true;
-    statusEl.textContent = 'CONNECT';
-    statusEl.className = 'badge warn';
+    setStreamState('connect');
     renderAll();
 
     const serverQ = useRegex || invertMatch ? '' : query;
@@ -288,9 +340,7 @@ export async function mount(el, ctx) {
     sse = openLogStream(
       { source, query: serverQ, level, since: lastCursor },
       (batch) => {
-        statusEl.textContent = paused ? 'PAUSED' : 'LIVE';
-        statusEl.className = `badge ${paused ? 'warn' : 'ok'}`;
-        // Deduplicate full-frame legacy SSE payloads by timestamp+message tail.
+        setStreamState(paused ? 'paused' : 'live');
         const arr = asArray(batch);
         if (ring.length === 0) appendBatch(arr);
         else {
@@ -299,12 +349,10 @@ export async function mount(el, ctx) {
         }
       },
       () => {
-        statusEl.textContent = 'RETRY';
-        statusEl.className = 'badge danger';
+        setStreamState('retry');
       },
       () => {
-        statusEl.textContent = paused ? 'PAUSED' : 'LIVE';
-        statusEl.className = `badge ${paused ? 'warn' : 'ok'}`;
+        setStreamState(paused ? 'paused' : 'live');
       }
     );
   };
@@ -319,6 +367,7 @@ export async function mount(el, ctx) {
 
   el.querySelector('#log-src')?.addEventListener('change', (e) => { source = e.target.value; connect(); });
   el.querySelector('#log-lvl')?.addEventListener('change', (e) => { level = e.target.value; renderAll(); });
+  el.querySelector('#log-retry-now')?.addEventListener('click', () => connect());
   regexBtn?.addEventListener('click', () => {
     useRegex = !useRegex;
     syncToggleBtn(regexBtn, useRegex);
@@ -342,6 +391,10 @@ export async function mount(el, ctx) {
   });
   ctx.scope.onCleanup(() => clearTimeout(qTimer));
 
+  el.querySelector('#log-wrap')?.addEventListener('change', (e) => {
+    wrapLines = e.target.checked;
+    renderAll();
+  });
   el.querySelector('#log-follow')?.addEventListener('change', (e) => {
     follow = e.target.checked;
     if (follow) viewEl.scrollTop = viewEl.scrollHeight;
@@ -349,8 +402,7 @@ export async function mount(el, ctx) {
   pauseBtn?.addEventListener('click', () => {
     paused = !paused;
     pauseBtn.innerHTML = `${icon(paused ? 'play' : 'pause', 13)}<span>${esc(t(paused ? 'logsResume' : 'logsPause'))}</span>`;
-    statusEl.textContent = paused ? 'PAUSED' : 'LIVE';
-    statusEl.className = `badge ${paused ? 'warn' : 'ok'}`;
+    setStreamState(paused ? 'paused' : (disconnected ? 'retry' : 'live'));
     if (!paused && buffered.length > 0) {
       const copy = buffered;
       buffered = [];
@@ -372,6 +424,15 @@ export async function mount(el, ctx) {
     seenKeys = new Set();
     bufWrap.hidden = true;
     renderAll();
+  });
+  el.querySelector('#log-copy')?.addEventListener('click', async () => {
+    const text = ring.filter(matchesFilter).map((e) => `${e.timestamp || ''} [${e.level || 'info'}] ${e.message || ''}`).join('\n');
+    try {
+      await copyText(text);
+      toast(t('copied'), 'ok');
+    } catch {
+      toast(t('copyFail'), 'error');
+    }
   });
   el.querySelector('#log-dl')?.addEventListener('click', () => {
     const text = ring.filter(matchesFilter).map((e) => `${e.timestamp || ''} [${e.level || 'info'}] ${e.message || ''}`).join('\n');

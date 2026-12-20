@@ -111,6 +111,7 @@ func (s *Server) registerSysSecRoutes(m *http.ServeMux) {
 
 	// Fail2ban & Active Logins
 	m.HandleFunc("GET /api/v1/security/fail2ban", s.withAuth(model.ScopeReadOnly, false, s.handleFail2banStatus))
+	m.HandleFunc("POST /api/v1/security/fail2ban/ban", s.withAuth(model.ScopeOperator, true, s.handleFail2banBan))
 	m.HandleFunc("POST /api/v1/security/fail2ban/unban", s.withAuth(model.ScopeOperator, true, s.handleFail2banUnban))
 	m.HandleFunc("GET /api/v1/security/sessions", s.withAuth(model.ScopeReadOnly, false, s.handleActiveSessions))
 
@@ -275,6 +276,24 @@ func (s *Server) handleFail2banUnban(w http.ResponseWriter, r *http.Request, id 
 		Actor: actorOf(id), Source: id.Kind, Action: "security.fail2ban.unban", Target: req.Jail + ":" + req.IP, Status: "ok", Summary: "unbanned IP from fail2ban jail",
 	})
 	writeOK(w, http.StatusOK, map[string]any{"jail": req.Jail, "ip": req.IP, "unbanned": true})
+}
+
+func (s *Server) handleFail2banBan(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Jail string `json:"jail"`
+		IP   string `json:"ip"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	if err := s.syssecManager().Fail2banBan(r.Context(), req.Jail, req.IP); err != nil {
+		writeSysSecErr(w, err)
+		return
+	}
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor: actorOf(id), Source: id.Kind, Action: "security.fail2ban_ban", Target: req.Jail + ":" + req.IP, Status: "ok", Summary: "banned IP in fail2ban jail",
+	})
+	writeOK(w, http.StatusOK, map[string]any{"jail": req.Jail, "ip": req.IP, "banned": true})
 }
 
 func (s *Server) handleActiveSessions(w http.ResponseWriter, r *http.Request, id auth.Identity) {
