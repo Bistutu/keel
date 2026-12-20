@@ -59,7 +59,7 @@ Keel auto-generates a `.gitignore` excluding `auth/`, `secrets/`, `revisions/`, 
 | :--- | :--- |
 | `internal/model` | Domain structs, scopes, strict name/CIDR validators |
 | `internal/diff` | SHA-256 hashing & Myers unified diff |
-| `internal/store` | Config-as-Source FS store, `FilePolicy`, `secrets/` vault, revisions, drift, audit, async Git sync |
+| `internal/store` | Config-as-Source FS store, `FilePolicy`, `secrets/` vault, revisions, drift, SHA-256 tamper-evident audit hash chain, async Git sync |
 | `internal/auth` | PBKDF2-HMAC-SHA256, TOTP, sessions, multi-user RBAC, scoped tokens, `LoginGuard(2048)` |
 | `internal/netguard` | Outbound SSRF dialer (`net.Dialer.Control` IP pinning, `Proxy: nil`) |
 | `internal/sysinfo` | Host metrics, 3-tier history ring buffer, processes & signals, locale-neutral `AttentionItem` |
@@ -68,13 +68,14 @@ Keel auto-generates a `.gitignore` excluding `auth/`, `secrets/`, `revisions/`, 
 | `internal/firewall` | `nftables`/`ufw`/`iptables`/`dryrun` drivers, `keel_docker_guard`, Deadman timer |
 | `internal/catalog` | 24 bilingual offline embedded self-hosted Compose templates |
 | `internal/dbmgr` | MySQL/MariaDB/PostgreSQL/Redis/SQLite management, vaulted creds, read-only default workbench & gzip SHA-256 dumps |
-| `internal/acme` | Pure-stdlib RFC 8555 ES256 JWS Let's Encrypt v2 client (HTTP-01 + DNS-01/Cloudflare, background auto-renew via `acme/auto_renew.json`, renewal logs) |
+| `internal/acme` | Pure-stdlib RFC 8555 ES256 JWS Let's Encrypt v2 client (HTTP-01 + DNS-01 Cloudflare/AliDNS POP/DNSPod TC3, background auto-renew via `acme/auto_renew.json`, renewal logs) |
 | `internal/syssec` | `sshd_config` diff/validate, `authorized_keys`, Fail2ban, host sessions, `/etc/hosts` & toolbox |
 | `internal/tlsinfo` | Live TLS inspection, PEM validator, ECDSA P-256 self-signed generator, local cert discovery |
 | `internal/alerts` | 8-type rule engine (background loop via `EvaluateTypes` isolating continuous rules vs `backup_failed`), cooldown, quiet hours, HMAC-SHA256 signing & 9 notifiers (`webhook`/`slack`/`discord`/`telegram`/`dingtalk`/`feishu`/`wecom`/`bark`/`ntfy`) |
-| `internal/backup` | Streaming `KEELENC2` (compat `KEELENC1`) backups, two-pass restore, drift-free cron scheduler |
-| `internal/plans` | Change Plan lifecycle, `steps[]` batching, LIFO compensating rollback, secret vaulting |
+| `internal/probes` | Active HTTP/HTTPS & TCP uptime probe engine (`netguard` SSRF guard, TLS expiry tracking, lock-free transition audit hooks) |
+| `internal/backup` | Streaming `KEELENC2` (compat `KEELENC1`) backups, pure-stdlib AWS SigV4 S3 off-site client (`backup/s3.json`), two-pass restore, drift-free cron scheduler |
+| `internal/plans` | Change Plan lifecycle (`site`/`stack`/`service`/`catalog`/`firewall`/`file`/`alert_rule`/`schedule`/`hosts`), `steps[]` batching, LIFO compensating rollback, secret vaulting |
 | `internal/topology` | `Domain → Proxy → Upstream → Stack/Container/Service` graph with TLS & probe status |
 | `internal/mcp` | JSON-RPC 2.0 server (`stdio` + HTTP w/ optional provider parity), 20 tools, 10 resources, 6 URI templates, 6 prompts |
 | `internal/server` | `net/http` API, middleware, RFC 6455 WS, zero-CGO Linux PTY (`pty_linux.go` + `pipe` fallback), jailed File Manager, embedded SPA |
-| `cmd/keel` | Single binary CLI (`serve`, `mcp`, `doctor`, `plan`, `reset-password`, `healthcheck`, `upgrade`, ...) |
+| `cmd/keel` | Single binary CLI (`serve`, `mcp`, `doctor`, `plan`, `audit verify`, `reset-password`, `healthcheck`, `upgrade`, ...) |

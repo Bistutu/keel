@@ -1,7 +1,19 @@
 // View 1: Overview — Exception-first attention queue, live KPI strip, 2x2 synced SVG charts, in-place polling.
 
-import { keelAPI } from '../api.js';
-import { esc, asArray, formatBytes, formatBps, formatUptime, formatTime, badgeForStatus, withBusy } from '../core/dom.js';
+import { keelAPI, api } from '../api.js';
+import {
+  esc,
+  asArray,
+  formatBytes,
+  formatBps,
+  formatUptime,
+  formatTime,
+  badgeForStatus,
+  withBusy,
+  openModal,
+  confirmDialog,
+  toast,
+} from '../core/dom.js';
 import { icon } from '../icons.js';
 import {
   TIME_RANGES,
@@ -10,7 +22,7 @@ import {
   mountAreaChart,
   renderTimeRangeSelector,
 } from '../core/charts.js';
-import { cardHead, attentionText } from '../core/widgets.js';
+import { cardHead, attentionText, emptyState } from '../core/widgets.js';
 
 const LIVE_KEY = 'keel_live_interval';
 const INTERVAL_OPTS = [
@@ -143,6 +155,23 @@ export async function mount(el, ctx) {
         </div>
       </div>
 
+      <div class="card">
+        ${cardHead({
+          title: 'Uptime Probes',
+          subtitle: 'Active HTTP/TCP & TLS expiry checks',
+          actionsHTML: `
+            <button type="button" class="btn btn-sm" id="ov-probes-refresh">${icon('refresh', 13)}<span>${esc(t('refresh'))}</span></button>
+            <button type="button" class="btn btn-primary btn-sm" id="ov-probes-add">${icon('plus', 13)}<span>Add Probe</span></button>
+          `,
+        })}
+        <div class="table-wrap is-cards">
+          <table class="responsive-table">
+            <thead><tr><th>Name</th><th>Type</th><th>State</th><th>Latency</th><th>Uptime</th><th>TLS</th><th></th></tr></thead>
+            <tbody id="ov-probes-body"></tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="grid-2">
         <div class="card">
           ${cardHead({
@@ -178,6 +207,11 @@ export async function mount(el, ctx) {
     bindGo(el);
     el._bindGo = bindGo;
 
+    el.querySelector('#ov-probes-refresh')?.addEventListener('click', (e) =>
+      withBusy(e.currentTarget, () => loadProbes(ctx.scope.signal))
+    );
+    el.querySelector('#ov-probes-add')?.addEventListener('click', () => openAddProbeModal());
+
     el.querySelector('#ov-interval')?.addEventListener('change', (e) => {
       intervalMs = Number(e.target.value) || 0;
       try { localStorage.setItem(LIVE_KEY, String(intervalMs)); } catch { /* ignore */ }
@@ -208,6 +242,158 @@ export async function mount(el, ctx) {
     };
     bindRanges();
     mounted = true;
+  };
+
+  const renderProbes = (list, errMsg = '') => {
+    const tbody = el.querySelector('#ov-probes-body');
+    if (!tbody) return;
+    if (errMsg) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-cell"><div class="subtle text-sm">${esc(errMsg)}</div></td></tr>`;
+      return;
+    }
+    if (list.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">${emptyState({ iconName: 'activity', title: 'No uptime probes configured' })}</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = list
+      .map((st) => {
+        const tgt = st.target || {};
+        const lat = st.latest || null;
+        const state = st.state || 'unknown';
+        const stateBadge = state === 'up'
+          ? '<span class="badge ok">up</span>'
+          : state === 'down'
+            ? '<span class="badge danger">down</span>'
+            : badgeForStatus('unknown');
+        const latencyTxt = lat ? `${Number(lat.latency_ms || 0)} ms` : '-';
+        const uptimeTxt = Number(st.samples || 0) > 0 ? `${Number(st.uptime_pct || 0).toFixed(1)}%` : '-';
+        const tlsTxt = lat && lat.tls_days_left !== undefined && lat.tls_days_left !== null
+          ? `${lat.tls_days_left}d`
+          : '-';
+        const tlsClass = lat && lat.tls_days_left !== undefined && lat.tls_days_left !== null && lat.tls_days_left <= 14
+          ? ' text-danger'
+          : '';
+        return `<tr>
+          <td class="col-primary"><div class="fw-500">${esc(tgt.name || tgt.id || '-')}</div><div class="mono text-xs subtle">${esc(tgt.url_or_addr || '')}</div></td>
+          <td data-label="Type"><span class="badge info">${esc(String(tgt.type || 'http').toUpperCase())}</span></td>
+          <td data-label="State">${stateBadge}</td>
+          <td class="mono num text-xs" data-label="Latency">${esc(latencyTxt)}</td>
+          <td class="mono num text-xs" data-label="Uptime">${esc(uptimeTxt)}</td>
+          <td class="mono num text-xs${tlsClass}" data-label="TLS">${esc(tlsTxt)}</td>
+          <td class="col-actions"><div class="table-actions">
+            <button type="button" class="btn btn-sm" data-pr-run="${esc(tgt.id)}">Run</button>
+            <button type="button" class="btn btn-sm btn-danger" data-pr-del="${esc(tgt.id)}" data-pr-name="${esc(tgt.name || tgt.id)}">${esc(t('delete'))}</button>
+          </div></td>
+        </tr>`;
+      })
+      .join('');
+
+    tbody.querySelectorAll('[data-pr-run]').forEach((b) =>
+      b.addEventListener('click', () =>
+        withBusy(b, async () => {
+          try {
+            const res = await api(`/api/v1/probes/${encodeURIComponent(b.dataset.prRun)}/run`, {
+              method: 'POST',
+              signal: ctx.scope.signal,
+            });
+            const lat = res?.latest;
+            if (lat?.ok) toast(`Probe up (${lat.latency_ms} ms)`, 'ok');
+            else toast(`Probe down: ${lat?.error || res?.state || 'failed'}`, 'error');
+            await loadProbes(ctx.scope.signal);
+          } catch (err) { toast(err.message, 'error'); }
+        })
+      )
+    );
+    tbody.querySelectorAll('[data-pr-del]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const ok = await confirmDialog({
+          title: t('confirmDeleteTitle', { name: b.dataset.prName }),
+          message: t('confirmDeleteIrreversible'),
+          danger: true,
+        });
+        if (!ok) return;
+        withBusy(b, async () => {
+          try {
+            await api(`/api/v1/probes/${encodeURIComponent(b.dataset.prDel)}`, {
+              method: 'DELETE',
+              signal: ctx.scope.signal,
+            });
+            toast(t('delete'), 'ok');
+            await loadProbes(ctx.scope.signal);
+          } catch (err) { toast(err.message, 'error'); }
+        });
+      })
+    );
+  };
+
+  const loadProbes = async (signal) => {
+    try {
+      const resp = await api('/api/v1/probes', { signal });
+      if (signal?.aborted) return;
+      renderProbes(asArray(resp?.targets));
+    } catch {
+      if (signal?.aborted) return;
+      renderProbes([], 'Uptime probes unavailable');
+    }
+  };
+
+  const openAddProbeModal = () => {
+    openModal({
+      title: 'Add Uptime Probe',
+      size: 'sm',
+      bodyHTML: `
+        <div class="field"><label>Name</label><input class="input" id="pr-name" placeholder="Main API" /></div>
+        <div class="form-row">
+          <div class="field"><label>Type</label><select class="select" id="pr-type"><option value="http">HTTP</option><option value="tcp">TCP</option></select></div>
+          <div class="field"><label>Timeout (s)</label><input class="input num" id="pr-timeout" type="number" min="1" max="60" value="5" /></div>
+        </div>
+        <div class="field"><label id="pr-target-lbl">URL</label><input class="input mono" id="pr-target" placeholder="https://example.com/healthz" /></div>
+        <div class="form-row" id="pr-http-row">
+          <div class="field"><label>Method</label><select class="select" id="pr-method"><option value="GET">GET</option><option value="HEAD">HEAD</option></select></div>
+          <div class="field"><label>Expected Status (0 = 2xx/3xx)</label><input class="input num" id="pr-status" type="number" min="0" max="599" value="0" /></div>
+        </div>
+        <div class="field"><label>Interval (s)</label><input class="input num" id="pr-interval" type="number" min="10" max="86400" value="60" /></div>
+        <div class="field"><label class="checkbox"><input type="checkbox" id="pr-priv" /> <span>Allow private / loopback IPs</span></label></div>
+        <div class="field"><label class="checkbox"><input type="checkbox" id="pr-enabled" checked /> <span>${esc(t('enabled'))}</span></label></div>
+      `,
+      footerHTML: `<button type="button" class="btn btn-primary" id="pr-save">${esc(t('save'))}</button>`,
+      onMount: (root, close) => {
+        const typeEl = root.querySelector('#pr-type');
+        const targetLbl = root.querySelector('#pr-target-lbl');
+        const targetEl = root.querySelector('#pr-target');
+        const httpRow = root.querySelector('#pr-http-row');
+        const syncType = () => {
+          const isTCP = typeEl.value === 'tcp';
+          httpRow.hidden = isTCP;
+          targetLbl.textContent = isTCP ? 'Host:Port' : 'URL';
+          targetEl.placeholder = isTCP ? '127.0.0.1:5432' : 'https://example.com/healthz';
+        };
+        typeEl?.addEventListener('change', syncType);
+        syncType();
+        root.querySelector('#pr-save')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, async () => {
+            try {
+              const isTCP = typeEl.value === 'tcp';
+              const payload = {
+                name: root.querySelector('#pr-name').value.trim(),
+                type: typeEl.value,
+                url_or_addr: targetEl.value.trim(),
+                method: isTCP ? '' : root.querySelector('#pr-method').value,
+                expected_status: isTCP ? 0 : (Number(root.querySelector('#pr-status').value) || 0),
+                timeout_seconds: Number(root.querySelector('#pr-timeout').value) || 5,
+                interval_seconds: Number(root.querySelector('#pr-interval').value) || 60,
+                allow_private: Boolean(root.querySelector('#pr-priv')?.checked),
+                enabled: Boolean(root.querySelector('#pr-enabled')?.checked),
+              };
+              await api('/api/v1/probes', { method: 'POST', body: payload, signal: ctx.scope.signal });
+              toast(t('save'), 'ok');
+              close();
+              await loadProbes(ctx.scope.signal);
+            } catch (err) { toast(err.message, 'error'); }
+          })
+        );
+      },
+    });
   };
 
   const load = async (signal) => {
@@ -394,5 +580,6 @@ export async function mount(el, ctx) {
 
   buildShell();
   await load(ctx.scope.signal);
+  void loadProbes(ctx.scope.signal);
   restartPoller();
 }

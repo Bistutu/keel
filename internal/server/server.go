@@ -36,6 +36,7 @@ import (
 	"github.com/Bistutu/keel/internal/model"
 	"github.com/Bistutu/keel/internal/netguard"
 	"github.com/Bistutu/keel/internal/plans"
+	"github.com/Bistutu/keel/internal/probes"
 	"github.com/Bistutu/keel/internal/proxy"
 	"github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
@@ -67,6 +68,7 @@ type Server struct {
 	alerts           *alerts.Engine
 	dbmgr            *dbmgr.Manager
 	acme             *acme.Manager
+	probes           *probes.Engine
 	plans            *plans.Manager
 	mcp              *mcp.Server
 	sampler          *sysinfo.Sampler
@@ -211,6 +213,31 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
+	prb, err := probes.New(probes.Options{
+		Store: st,
+		OnTransition: func(status probes.TargetStatus, prevState string) {
+			auditStatus := "ok"
+			if status.State == probes.StateDown {
+				auditStatus = "error"
+			}
+			summary := fmt.Sprintf("probe %s transitioned %s -> %s", status.Target.Name, prevState, status.State)
+			if status.Latest != nil && status.Latest.Error != "" {
+				summary += ": " + status.Latest.Error
+			}
+			_ = st.AppendAudit(model.AuditEvent{
+				Actor:   "system",
+				Source:  "probes",
+				Action:  "probe.state_changed",
+				Target:  status.Target.ID,
+				Status:  auditStatus,
+				Summary: summary,
+			})
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	s := &Server{
 		cfg:        cfg,
 		setupToken: setupTok,
@@ -223,6 +250,7 @@ func New(cfg Config) (*Server, error) {
 		alerts:     al,
 		dbmgr:      dm,
 		acme:       ac,
+		probes:     prb,
 		plans:      pm,
 		mcp:        mc,
 		sampler:    sampler,
@@ -231,11 +259,13 @@ func New(cfg Config) (*Server, error) {
 		limiter:    auth.NewLoginGuard(2048),
 	}
 	pr.SetCertResolver(s.resolveCertPaths)
+	s.wirePlanAppliers()
 	s.wireMCPProviders()
 	s.precomputeAssetETags()
 	s.registerRoutes()
 	s.startAlertsLoop()
 	s.startACMELoop()
+	s.probes.Start(context.Background())
 	return s, nil
 }
 
@@ -243,6 +273,9 @@ func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) SetupToken() string  { return s.setupToken }
 
 func (s *Server) Close() error {
+	if s.probes != nil {
+		s.probes.Close()
+	}
 	s.stopACMELoop()
 	s.stopAlertsLoop()
 	if s.terminals != nil {
@@ -646,7 +679,15 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/drift", s.withAuth(model.ScopeReadOnly, false, s.handleListDrift))
 	m.HandleFunc("POST /api/v1/drift/adopt", s.withAuth(model.ScopeOperator, false, s.handleAdoptDrift))
 	m.HandleFunc("GET /api/v1/audit", s.withAuth(model.ScopeReadOnly, false, s.handleListAudit))
+	m.HandleFunc("GET /api/v1/audit/verify", s.withAuth(model.ScopeReadOnly, false, s.handleVerifyAuditChain))
 	m.HandleFunc("GET /api/v1/audit/export", s.withAuth(model.ScopeOperator, true, s.handleExportAudit))
+
+	// Uptime Probes
+	m.HandleFunc("GET /api/v1/probes", s.withAuth(model.ScopeReadOnly, false, s.handleListProbes))
+	m.HandleFunc("POST /api/v1/probes", s.withAuth(model.ScopeOperator, true, s.handleSaveProbe))
+	m.HandleFunc("DELETE /api/v1/probes/{id}", s.withAuth(model.ScopeOperator, true, s.handleDeleteProbe))
+	m.HandleFunc("POST /api/v1/probes/{id}/run", s.withAuth(model.ScopeOperator, false, s.handleRunProbe))
+	m.HandleFunc("GET /api/v1/probes/{id}/history", s.withAuth(model.ScopeReadOnly, false, s.handleProbeHistory))
 
 	// Alerts & Notifications
 	m.HandleFunc("GET /api/v1/alerts/rules", s.withAuth(model.ScopeReadOnly, false, s.handleListAlertRules))
@@ -675,6 +716,13 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/backups/archives/{id}/restore-preview", s.withAuth(model.ScopeOperator, false, s.handleRestorePreview))
 	m.HandleFunc("POST /api/v1/backups/archives/{id}/restore", s.withAuth(model.ScopeOperator, true, s.handleRestoreArchive))
 	m.HandleFunc("DELETE /api/v1/backups/archives/{id}", s.withAuth(model.ScopeOperator, false, s.handleDeleteArchive))
+
+	m.HandleFunc("GET /api/v1/backups/s3", s.withAuth(model.ScopeReadOnly, false, s.handleGetS3Config))
+	m.HandleFunc("PUT /api/v1/backups/s3", s.withAuth(model.ScopeOperator, true, s.handleSaveS3Config))
+	m.HandleFunc("POST /api/v1/backups/s3/test", s.withAuth(model.ScopeOperator, true, s.handleTestS3Connection))
+	m.HandleFunc("GET /api/v1/backups/s3/objects", s.withAuth(model.ScopeReadOnly, false, s.handleListS3Objects))
+	m.HandleFunc("POST /api/v1/backups/s3/upload", s.withAuth(model.ScopeOperator, true, s.handleUploadS3Archive))
+	m.HandleFunc("POST /api/v1/backups/s3/prune", s.withAuth(model.ScopeOperator, true, s.handlePruneS3Archives))
 
 	m.HandleFunc("GET /api/v1/schedules", s.withAuth(model.ScopeReadOnly, false, s.handleListSchedules))
 	m.HandleFunc("GET /api/v1/schedules/preview", s.withAuth(model.ScopeReadOnly, false, s.handleSchedulePreview))

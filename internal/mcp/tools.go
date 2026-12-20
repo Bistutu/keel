@@ -291,10 +291,10 @@ func buildTools() []toolDef {
 			InputSchema: objSchema(map[string]any{
 				"title":            map[string]any{"type": "string"},
 				"rationale":        map[string]any{"type": "string"},
-				"resource_type":    strEnum("Single-step resource type.", "site", "stack", "service", "firewall", "catalog", "rollback", "file", "adopt_drift"),
+				"resource_type":    strEnum("Single-step resource type.", "site", "stack", "service", "firewall", "catalog", "rollback", "file", "adopt_drift", "alert_rule", "schedule", "hosts"),
 				"resource_name":    map[string]any{"type": "string"},
 				"action":           strEnum("Action (default: update).", "create", "update", "delete", "rollback", "adopt"),
-				"payload":          map[string]any{"type": "object", "description": "Typed resource object (site: name/domains/upstream/static_root/auto_https/tls_mode/enabled; stack: name/compose_yaml/env/enabled; catalog: template_id/values; service: name/exec_start/working_dir/user/enabled; firewall: enabled/docker_guard/protected_ports/default_inbound/default_outbound/rules)"},
+				"payload":          map[string]any{"type": "object", "description": "Typed resource object (site: name/domains/upstream/static_root/auto_https/tls_mode/enabled; stack: name/compose_yaml/env/enabled; catalog: template_id/values; service: name/exec_start/working_dir/user/enabled; firewall: enabled/docker_guard/protected_ports/default_inbound/default_outbound/rules; alert_rule: id/name/type/target/threshold/for_seconds/cooldown_minutes/severity/channel_ids/quiet_hours/enabled; schedule: id/name/task_type/task_params/cron_expr/command/enabled; hosts: ip/hostnames/comment/enabled)"},
 				"target_path":      map[string]any{"type": "string", "description": "Relative editable path for file/adopt_drift"},
 				"proposed_content": map[string]any{"type": "string", "description": "New content for resource_type=file"},
 				"ttl_seconds":      intRange("Plan expiry TTL seconds (default: 86400).", 60, 604800),
@@ -302,7 +302,7 @@ func buildTools() []toolDef {
 					"type":        "array",
 					"description": "Optional 1..10 ordered steps for atomic batch plan with LIFO rollback on failure",
 					"items": objSchema(map[string]any{
-						"resource_type":    strEnum("Step resource type.", "site", "stack", "service", "firewall", "catalog", "rollback", "file", "adopt_drift"),
+						"resource_type":    strEnum("Step resource type.", "site", "stack", "service", "firewall", "catalog", "rollback", "file", "adopt_drift", "alert_rule", "schedule", "hosts"),
 						"resource_name":    map[string]any{"type": "string"},
 						"action":           strEnum("Step action.", "create", "update", "delete", "rollback", "adopt"),
 						"payload":          map[string]any{"type": "object"},

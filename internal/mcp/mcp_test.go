@@ -1293,3 +1293,76 @@ func TestMCPResourcesParityAndRedaction(t *testing.T) {
 		t.Fatalf("expected -32603 on ACME provider error, got %+v", r.Error)
 	}
 }
+
+func TestMCPProposeChangePlansV2(t *testing.T) {
+	srv, _, _, _ := setupTestMCP(t)
+	po := auth.Identity{Kind: "token", TokenName: "agent", Scope: model.ScopeProposeOnly}
+	op := auth.Identity{Kind: "token", TokenName: "admin", Scope: model.ScopeOperator}
+	ro := auth.Identity{Kind: "token", TokenName: "reader", Scope: model.ScopeReadOnly}
+
+	// Tool count & scope counts remain unchanged (20 total, 17/18/18/20).
+	if got := len(allTools()); got != 20 {
+		t.Fatalf("expected 20 tools, got %d", got)
+	}
+
+	// read_only is still denied on Plans v2 proposals.
+	if txt, isErr := callToolJSON(t, srv, ro, "keel_propose_change", `{"title":"deny","resource_type":"alert_rule","action":"create","payload":{"id":"r1","name":"CPU","type":"cpu_high","threshold":80,"enabled":true}}`); !isErr || !strings.Contains(txt, "permission denied") {
+		t.Fatalf("expected read_only denial, got (%v) %q", isErr, txt)
+	}
+
+	// Single-step proposals under propose_only and operator scopes.
+	for _, tc := range []struct {
+		name   string
+		caller auth.Identity
+		args   string
+		wantRT string
+	}{
+		{
+			name:   "alert_rule_propose_only",
+			caller: po,
+			args:   `{"title":"Propose CPU alert","resource_type":"alert_rule","action":"create","payload":{"id":"cpu-1","name":"CPU High","type":"cpu_high","threshold":85,"severity":"warning","enabled":true}}`,
+			wantRT: `"resource_type":"alert_rule"`,
+		},
+		{
+			name:   "schedule_operator",
+			caller: op,
+			args:   `{"title":"Propose backup schedule","resource_type":"schedule","action":"create","payload":{"id":"bak-1","name":"Daily Backup","task_type":"backup_site","cron_expr":"0 3 * * *","enabled":true}}`,
+			wantRT: `"resource_type":"schedule"`,
+		},
+		{
+			name:   "hosts_propose_only",
+			caller: po,
+			args:   `{"title":"Propose host entry","resource_type":"hosts","action":"create","payload":{"ip":"10.0.0.10","hostnames":["internal.local"],"comment":"api","enabled":true}}`,
+			wantRT: `"resource_type":"hosts"`,
+		},
+	} {
+		txt, isErr := callToolJSON(t, srv, tc.caller, "keel_propose_change", tc.args)
+		if isErr {
+			t.Fatalf("%s: unexpected error: %s", tc.name, txt)
+		}
+		if !strings.Contains(txt, tc.wantRT) || !strings.Contains(txt, `"status":"pending"`) {
+			t.Fatalf("%s: expected %s and pending status, got %s", tc.name, tc.wantRT, txt)
+		}
+	}
+
+	// Mixed steps[] batch containing site + alert_rule + schedule + hosts under propose_only.
+	batchArgs := `{"title":"Mixed Plans v2 batch","steps":[` +
+		`{"resource_type":"site","resource_name":"v2site","action":"create","payload":{"name":"v2site","domains":["v2.local"],"static_root":"/var/www","enabled":true}},` +
+		`{"resource_type":"alert_rule","action":"create","payload":{"id":"r-mix","name":"Disk High","type":"disk_high","threshold":90,"enabled":true}},` +
+		`{"resource_type":"schedule","action":"create","payload":{"id":"s-mix","name":"Clean logs","task_type":"clean_logs","cron_expr":"0 4 * * *","enabled":true}},` +
+		`{"resource_type":"hosts","action":"create","payload":{"ip":"10.0.0.20","hostnames":["v2.local"],"enabled":true}}` +
+		`]}`
+	txt, isErr := callToolJSON(t, srv, po, "keel_propose_change", batchArgs)
+	if isErr {
+		t.Fatalf("mixed batch propose failed: %s", txt)
+	}
+	if !strings.Contains(txt, `"resource_type":"batch"`) || !strings.Contains(txt, `"risk":"high"`) ||
+		!strings.Contains(txt, `"alert_rule"`) || !strings.Contains(txt, `"schedule"`) || !strings.Contains(txt, `"hosts"`) {
+		t.Fatalf("unexpected mixed batch plan response: %s", txt)
+	}
+
+	// Invalid Plans v2 payload is rejected cleanly via plans validation.
+	if txt, isErr := callToolJSON(t, srv, po, "keel_propose_change", `{"title":"bad host","resource_type":"hosts","action":"create","payload":{"ip":"not-an-ip","hostnames":["x.local"]}}`); !isErr {
+		t.Fatalf("expected invalid hosts IP rejection, got %s", txt)
+	}
+}

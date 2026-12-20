@@ -128,7 +128,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 
 | Method | Path | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` / `POST` | `/plans` | `read_only` / `propose_only` | List summaries or create single / batched `steps[]` Change Plan (24h TTL) |
+| `GET` / `POST` | `/plans` | `read_only` / `propose_only` | List summaries or create single / batched `steps[]` Change Plan (24h TTL; supports `site`, `stack`, `service`, `catalog`, `firewall`, `file`, `alert_rule`, `schedule`, `hosts`) |
 | `GET` | `/plans/{id}` | `read_only` | Full plan details, diff, validation, risk reasons |
 | `POST` | `/plans/{id}/approve` | `operator` | Requires `confirm_high_risk: true` for high-risk plans |
 | `POST` | `/plans/{id}/reject` | `operator` | Reject with optional `reason` |
@@ -140,6 +140,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `GET` | `/drift` | `read_only` | SHA-256 disk drift vs manifest |
 | `POST` | `/drift/adopt` | `operator` | Adopt manual edit into revision history (`{path}`) |
 | `GET` | `/audit` | `read_only` | Filterable audit log (`?limit=...&action=...`) |
+| `GET` | `/audit/verify` | `read_only` | Verify SHA-256 audit hash chain (`AuditChainReport`; CLI: `keel audit verify [--data] [--json]`, exit `0`/`2`) |
 | `GET` | `/audit/export` | `operator` `[session]` | JSON/CSV export (spreadsheet formula neutralization!) |
 
 ## Alerts, Processes & OS Updates
@@ -154,6 +155,10 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `POST` | `/alerts/channels/{id}/test` | `operator` `[session]` | Send test notification via IP-pinned SSRF guard |
 | `GET` | `/alerts/history` | `read_only` | Firing & resolved alert events |
 | `GET` | `/alerts/state` | `read_only` | Live alert rule evaluation state |
+| `GET` / `POST` | `/probes` | `read_only` / `operator` `[session]` | List probe statuses (`{targets}`) or create/update HTTP/TCP probe (`netguard`-guarded; metadata always blocked) |
+| `DELETE` | `/probes/{id}` | `operator` `[session]` | Remove uptime probe target |
+| `POST` | `/probes/{id}/run` | `operator` | Run single probe immediately & return updated `TargetStatus` |
+| `GET` | `/probes/{id}/history` | `read_only` | Bounded probe run history (`{results}`) |
 | `GET` | `/processes` | `read_only` | Top host processes (`?sort=cpu\|mem&limit=...`) |
 | `POST` | `/processes/{pid}/signal` | `operator` `[session]` | Send allowed OS signal to process |
 | `GET` | `/system/updates` | `read_only` | Read-only pending package counts (`apt`/`dnf`/`apk`) |
@@ -170,6 +175,11 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `POST` | `/backups/archives/{id}/restore-preview` | `operator` | Streaming tar-slip-safe restore preview |
 | `POST` | `/backups/archives/{id}/restore` | `operator` `[session]` | Two-pass restore with pre-restore safety backup |
 | `DELETE` | `/backups/archives/{id}` | `operator` | Delete archive |
+| `GET` / `PUT` | `/backups/s3` | `read_only` / `operator` `[session]` | Read (`{config, has_secret}`, secret never returned) or save S3 config + optional write-only `secret_key` (vault-only; validated before storing) |
+| `POST` | `/backups/s3/test` | `operator` `[session]` | Test S3 bucket connectivity (`HeadBucket`, SigV4) |
+| `GET` | `/backups/s3/objects` | `read_only` | List remote archives (`ListObjectsV2`, paginated) |
+| `POST` | `/backups/s3/upload` | `operator` `[session]` | Stream local archive `{name}` to S3 (traversal names rejected) |
+| `POST` | `/backups/s3/prune` | `operator` `[session]` | Prune remote archives keeping `{keep}` newest (0 = `retention_count`) |
 | `GET` | `/schedules` | `read_only` | Declarative cron tasks + runtime state |
 | `GET` | `/schedules/preview` | `read_only` | Cron validation, human text & next fire times |
 | `POST` / `PUT` / `DELETE` | `/schedules` / `/schedules/{id}` | `operator` | CRUD cron task definitions (`task_type`: `shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, `renew_ssl`) |
@@ -216,10 +226,10 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 | `POST` | `/databases/connections/{id}/users` | `operator` `[session]` | Create DB-scoped user |
 | `POST` | `/databases/connections/{id}/dbs/{db}/dump` | `operator` `[session]` | Create `0600` gzip + SHA-256 dump |
 | `POST` | `/databases/connections/{id}/query` | `operator` | Read-only SQL/Redis workbench by default |
-| `GET` | `/acme/info` | `read_only` | ACME account, provider status & `auto_renew` config/status |
+| `GET` | `/acme/info` | `read_only` | ACME account, `dns_providers`, `has_cloudflare_token`, `has_alidns_credentials`, `has_dnspod_credentials` & `auto_renew` config/status |
 | `PUT` | `/acme/auto-renew` | `operator` `[session]` | Update background ACME auto-renewal (`enabled`, `within_days` `1..90`, `interval_hours` `1..168`; `acme/auto_renew.json`) |
 | `PUT` | `/acme/cloudflare-token` | `operator` `[session]` | Store Cloudflare DNS-01 token in `secrets/` |
-| `GET` / `POST` | `/acme/orders` | `read_only` / `operator` | List or create Let's Encrypt v2 orders |
+| `GET` / `POST` | `/acme/orders` | `read_only` / `operator` | List or create Let's Encrypt v2 orders (DNS-01 providers: `cloudflare`, `alidns`, `dnspod`, `manual`; optional `dns_credential_key`) |
 | `GET` / `DELETE` | `/acme/orders/{id}` | `read_only` / `operator` | Inspect or delete order |
 | `POST` | `/acme/orders/{id}/verify` | `operator` | Trigger HTTP-01 / DNS-01 challenge verification |
 | `POST` | `/acme/renew-due` | `operator` | Renew expiring orders |

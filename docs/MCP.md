@@ -89,7 +89,7 @@ sequenceDiagram
 | `keel_revisions` | `read_only` | `action`: `list \| diff \| drift \| validate`, `target`, `id`, `limit`, `kind`, `content`, `payload` | Unified dry-run validator & SHA-256 drift |
 | `keel_plan` | `read_only` | `action`: `list \| get \| diff`, `status`, `id`, `limit` | Compact plan summaries by default |
 | `keel_get_secret_env` | `read_sensitive` | `name`, `keys?`, `reason?` | Every call audit-logged (`secret.read`, values omitted) |
-| `keel_propose_change` | `propose_only` | `title`, `rationale?`, `resource_type`, `resource_name?`, `action?`, `payload?`, `target_path?`, `proposed_content?`, `ttl_seconds?`, `steps?` | Single or 1..10 ordered `steps[]` w/ LIFO rollback; `.env` vaulted in `secrets/`; blocks protected paths |
+| `keel_propose_change` | `propose_only` | `title`, `rationale?`, `resource_type`, `resource_name?`, `action?`, `payload?`, `target_path?`, `proposed_content?`, `ttl_seconds?`, `steps?` | Single or 1..10 ordered `steps[]` (`site`, `stack`, `service`, `catalog`, `firewall`, `file`, `alert_rule`, `schedule`, `hosts`) w/ LIFO rollback; `.env` vaulted in `secrets/`; blocks protected paths |
 | `keel_decide_plan` | `operator` | `action`: `approve \| reject \| rollback`, `id`, `reason?`, `confirm_high_risk?` | High-risk approve/rollback requires `confirm_high_risk: true` |
 
 ## Resources (10 Static + 6 URI Templates)

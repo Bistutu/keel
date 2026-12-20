@@ -1,6 +1,6 @@
 // View 12: Cron Schedules, Backups & Revisions — cronHumanize, run history drawer, policy CRUD, encrypted verify & dry-run restore.
 
-import { keelAPI } from '../api.js';
+import { api, keelAPI } from '../api.js';
 import {
   esc,
   asArray,
@@ -391,14 +391,41 @@ async function renderCron(body, ctx, reload) {
   );
 }
 
+function renderS3ObjectsTable(objects, lang) {
+  const list = asArray(objects);
+  if (list.length === 0) {
+    return `<div class="text-xs subtle">No remote objects loaded.</div>`;
+  }
+  return `<div class="table-wrap is-cards"><table class="responsive-table">
+    <thead><tr><th>Key</th><th>Size</th><th>Last Modified</th></tr></thead>
+    <tbody>${list
+      .map(
+        (obj) => `<tr>
+          <td class="col-primary mono text-xs">${esc(obj.key || '')}</td>
+          <td class="num text-xs" data-label="Size">${formatBytes(obj.size || 0)}</td>
+          <td class="num text-xs nowrap" data-label="Modified">${obj.last_modified ? esc(formatTime(obj.last_modified, lang)) : '-'}</td>
+        </tr>`
+      )
+      .join('')}</tbody>
+  </table></div>`;
+}
+
 async function renderBackups(body, ctx, reload) {
   const t = ctx.t;
-  const [archivesResp, policiesResp] = await Promise.all([
+  const [archivesResp, policiesResp, s3Resp] = await Promise.all([
     keelAPI.backupArchives(ctx.scope.signal),
     keelAPI.backupPolicies(ctx.scope.signal).catch(() => []),
+    api('/api/v1/backups/s3', { signal: ctx.scope.signal }).catch(() => ({ config: {}, has_secret: false })),
   ]);
   const archives = asArray(archivesResp);
   const policies = asArray(policiesResp);
+  const s3Cfg = s3Resp?.config || {};
+  const s3HasSecret = Boolean(s3Resp?.has_secret);
+  let s3Objects = [];
+  if (s3Cfg.enabled && s3HasSecret) {
+    const objResp = await api('/api/v1/backups/s3/objects', { signal: ctx.scope.signal }).catch(() => ({ objects: [] }));
+    s3Objects = asArray(objResp?.objects);
+  }
 
   body.innerHTML = `
     ${cardHead({
@@ -425,6 +452,7 @@ async function renderBackups(body, ctx, reload) {
                       <td class="mono text-xs" data-label="SHA">${esc(String(a.sha256 || '').slice(0, 12))}</td>
                       <td class="num text-xs nowrap" data-label="Time">${formatTime(a.created_at, ctx.lang())}</td>
                       <td class="col-actions"><div class="table-actions">
+                        <button type="button" class="btn btn-sm" data-s3-upload="${esc(a.filename)}">Upload to S3</button>
                         <button type="button" class="btn btn-sm" data-verify="${esc(a.id)}">${esc(t('verify'))}</button>
                         <button type="button" class="btn btn-sm" data-restore="${esc(a.id)}">${esc(t('restore'))}</button>
                         <a class="btn btn-sm" href="/api/v1/backups/archives/${encodeURIComponent(a.id)}/download" download>${esc(t('download'))}</a>
@@ -437,14 +465,134 @@ async function renderBackups(body, ctx, reload) {
         </tbody>
       </table>
     </div>
-    <div class="card-body">
-      <div class="row-between mb-md">
-        <h3 class="card-title">${esc(t('backupPoliciesTitle', { n: policies.length }))}</h3>
-        <button type="button" class="btn btn-sm" id="bk-pol-edit">${esc(t('edit'))}</button>
+    <div class="card-body stack-v">
+      <div>
+        <div class="row-between mb-md">
+          <h3 class="card-title">${esc(t('backupPoliciesTitle', { n: policies.length }))}</h3>
+          <button type="button" class="btn btn-sm" id="bk-pol-edit">${esc(t('edit'))}</button>
+        </div>
+        <div class="text-xs subtle">${policies.length ? policies.map((p) => `<span class="badge">${esc(p.name)} · ${esc(p.schedule_cron || '-')} · ${p.encrypt ? 'ENC' : 'PLAIN'}</span>`).join(' ') : '-'}</div>
       </div>
-      <div class="text-xs subtle">${policies.length ? policies.map((p) => `<span class="badge">${esc(p.name)} · ${esc(p.schedule_cron || '-')} · ${p.encrypt ? 'ENC' : 'PLAIN'}</span>`).join(' ') : '-'}</div>
+
+      <div class="card">
+        <div class="card-body stack-v">
+          <div class="row-between">
+            <div class="row">
+              <h3 class="card-title">Off-Site S3 Storage</h3>
+              <span class="badge${s3Cfg.enabled ? ' ok' : ''}">${s3Cfg.enabled ? 'enabled' : 'disabled'}</span>
+              <span class="badge${s3HasSecret ? ' ok' : ''}">${s3HasSecret ? 'secret set' : 'secret missing'}</span>
+            </div>
+            <div class="row gap-sm">
+              <button type="button" class="btn btn-sm" id="s3-test">Test Connection</button>
+              <button type="button" class="btn btn-sm" id="s3-refresh">${icon('refresh', 13)}<span>Refresh Objects</span></button>
+              <button type="button" class="btn btn-sm btn-danger" id="s3-prune">Prune</button>
+              <button type="button" class="btn btn-primary btn-sm" id="s3-save">${esc(t('save'))}</button>
+            </div>
+          </div>
+          <div class="form-row-3">
+            <div class="field"><label for="s3-endpoint">Endpoint</label><input class="input mono" id="s3-endpoint" value="${esc(s3Cfg.endpoint || '')}" placeholder="https://s3.amazonaws.com" /></div>
+            <div class="field"><label for="s3-region">Region</label><input class="input mono" id="s3-region" value="${esc(s3Cfg.region || '')}" placeholder="us-east-1" /></div>
+            <div class="field"><label for="s3-bucket">Bucket</label><input class="input mono" id="s3-bucket" value="${esc(s3Cfg.bucket || '')}" placeholder="keel-backups" /></div>
+          </div>
+          <div class="form-row-3">
+            <div class="field"><label for="s3-prefix">Prefix</label><input class="input mono" id="s3-prefix" value="${esc(s3Cfg.prefix || '')}" placeholder="prod/" /></div>
+            <div class="field"><label for="s3-ak">Access Key ID</label><input class="input mono" id="s3-ak" value="${esc(s3Cfg.access_key_id || '')}" autocomplete="off" /></div>
+            <div class="field"><label for="s3-sk-name">Secret Vault Key</label><input class="input mono" id="s3-sk-name" value="${esc(s3Cfg.secret_key_name || 'backup_s3_secret_key')}" /></div>
+          </div>
+          <div class="form-row">
+            <div class="field"><label for="s3-sk">Secret Key (write-only)</label><input class="input mono" type="password" id="s3-sk" placeholder="Leave blank to preserve existing" autocomplete="new-password" /></div>
+            <div class="field"><label for="s3-retention">Retention Count</label><input class="input num" type="number" min="0" id="s3-retention" value="${esc(s3Cfg.retention_count || 0)}" /></div>
+          </div>
+          <div class="row">
+            <label class="checkbox"><input type="checkbox" id="s3-enabled"${s3Cfg.enabled ? ' checked' : ''} /> Enabled</label>
+            <label class="checkbox"><input type="checkbox" id="s3-path-style"${s3Cfg.use_path_style ? ' checked' : ''} /> Use path style</label>
+            <label class="checkbox"><input type="checkbox" id="s3-insecure"${s3Cfg.allow_insecure_http ? ' checked' : ''} /> Allow insecure HTTP</label>
+          </div>
+          <div id="s3-objects-wrap">${renderS3ObjectsTable(s3Objects, ctx.lang())}</div>
+        </div>
+      </div>
     </div>
   `;
+
+  const refreshS3Objects = async () => {
+    const wrap = body.querySelector('#s3-objects-wrap');
+    try {
+      const resp = await api('/api/v1/backups/s3/objects', { signal: ctx.scope.signal });
+      s3Objects = asArray(resp?.objects);
+      if (wrap) wrap.innerHTML = renderS3ObjectsTable(s3Objects, ctx.lang());
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  };
+
+  body.querySelector('#s3-save')?.addEventListener('click', (e) =>
+    withBusy(e.currentTarget, async () => {
+      const payload = {
+        enabled: body.querySelector('#s3-enabled').checked,
+        endpoint: body.querySelector('#s3-endpoint').value.trim(),
+        region: body.querySelector('#s3-region').value.trim(),
+        bucket: body.querySelector('#s3-bucket').value.trim(),
+        prefix: body.querySelector('#s3-prefix').value.trim(),
+        access_key_id: body.querySelector('#s3-ak').value.trim(),
+        secret_key_name: body.querySelector('#s3-sk-name').value.trim(),
+        use_path_style: body.querySelector('#s3-path-style').checked,
+        allow_insecure_http: body.querySelector('#s3-insecure').checked,
+        retention_count: Number(body.querySelector('#s3-retention').value) || 0,
+      };
+      const secretKey = body.querySelector('#s3-sk').value.trim();
+      if (secretKey) payload.secret_key = secretKey;
+      try {
+        await api('/api/v1/backups/s3', { method: 'PUT', body: payload });
+        body.querySelector('#s3-sk').value = '';
+        toast('S3 storage settings saved', 'ok');
+        reload();
+      } catch (err) { toast(err.message, 'error'); }
+    })
+  );
+
+  body.querySelector('#s3-test')?.addEventListener('click', (e) =>
+    withBusy(e.currentTarget, async () => {
+      try {
+        await api('/api/v1/backups/s3/test', { method: 'POST' });
+        toast('S3 connection succeeded', 'ok');
+      } catch (err) { toast(err.message, 'error'); }
+    })
+  );
+
+  body.querySelector('#s3-refresh')?.addEventListener('click', (e) =>
+    withBusy(e.currentTarget, refreshS3Objects)
+  );
+
+  body.querySelector('#s3-prune')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const keep = Number(body.querySelector('#s3-retention').value) || 0;
+    const ok = await confirmDialog({
+      title: 'Prune remote S3 archives',
+      message: keep > 0 ? `Delete older remote archives and keep the newest ${keep}?` : 'Prune remote archives using the saved retention count?',
+      danger: true,
+    });
+    if (!ok) return;
+    withBusy(btn, async () => {
+      try {
+        const res = await api('/api/v1/backups/s3/prune', { method: 'POST', body: { keep } });
+        const count = Array.isArray(res?.deleted) ? res.deleted.length : Number(res?.deleted || 0);
+        toast(`Pruned ${count} remote archive(s)`, 'ok');
+        await refreshS3Objects();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  });
+
+  body.querySelectorAll('[data-s3-upload]').forEach((b) =>
+    b.addEventListener('click', () =>
+      withBusy(b, async () => {
+        try {
+          await api('/api/v1/backups/s3/upload', { method: 'POST', body: { name: b.dataset.s3Upload } });
+          toast(`Uploaded ${b.dataset.s3Upload} to S3`, 'ok');
+          await refreshS3Objects();
+        } catch (err) { toast(err.message, 'error'); }
+      })
+    )
+  );
 
   body.querySelector('#bk-run')?.addEventListener('click', (e) =>
     withBusy(e.currentTarget, async () => {

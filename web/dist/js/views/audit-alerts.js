@@ -1,6 +1,6 @@
 // View 14: Alerts & Audit — 8 alert rule types, multi-channel notifications + test, history, paged audit log + export.
 
-import { keelAPI } from '../api.js';
+import { keelAPI, api } from '../api.js';
 import {
   esc,
   asArray,
@@ -280,6 +280,35 @@ export async function mount(el, ctx) {
     `;
   };
 
+  let auditChainReport = null;
+  let auditChainError = '';
+
+  const renderIntegrityBar = (barEl) => {
+    if (!barEl) return;
+    if (auditChainError) {
+      barEl.innerHTML = `<div class="attention-item"><div class="attention-left"><span class="badge danger">ERROR</span><span class="text-xs muted">${esc(auditChainError)}</span></div></div>`;
+      return;
+    }
+    if (!auditChainReport) {
+      barEl.innerHTML = `<div class="attention-item"><div class="attention-left"><span class="badge">UNVERIFIED</span><span class="text-xs muted">Click Verify Chain to validate SHA-256 audit log integrity.</span></div></div>`;
+      return;
+    }
+    const r = auditChainReport;
+    const total = Number(r.total_events || 0);
+    const chained = Number(r.chained_events || 0);
+    const legacy = Number(r.legacy_unhashed_events || 0);
+    const counts = `total: ${esc(total)} · chained: ${esc(chained)} · legacy: ${esc(legacy)}`;
+    if (r.ok) {
+      const fullHead = String(r.head_hash || '');
+      const shortHead = fullHead ? `${fullHead.slice(0, 12)}...` : '-';
+      barEl.innerHTML = `<div class="attention-item"><div class="attention-left"><span class="badge ok">CHAIN OK</span><span class="text-xs mono muted">${counts} · head: <span title="${esc(fullHead)}">${esc(shortHead)}</span></span></div></div>`;
+    } else {
+      const line = Number(r.first_broken_line || 0);
+      const reason = String(r.reason || 'hash chain mismatch');
+      barEl.innerHTML = `<div class="attention-item"><div class="attention-left"><span class="badge danger">TAMPERED</span><span class="text-xs mono muted">line ${esc(line)}: ${esc(reason)} (${counts})</span></div></div>`;
+    }
+  };
+
   const renderAudit = async (body, ctxRef) => {
     const resp = await keelAPI.audit({ limit: 50, offset: auditOffset, action: auditAction }, ctxRef.scope.signal);
     const items = Array.isArray(resp) ? resp : asArray(resp?.items || resp?.events);
@@ -288,10 +317,12 @@ export async function mount(el, ctx) {
         title: t('tabAuditLog'),
         actionsHTML: `
           <input class="input toolbar-search mono" id="aud-act" value="${esc(auditAction)}" placeholder="action filter..." />
+          <button type="button" class="btn btn-sm" id="aud-verify">${icon('checkCircle', 13)}<span>Verify Chain</span></button>
           <a class="btn btn-sm" href="${esc(keelAPI.auditExportURL('jsonl'))}" download>JSONL</a>
           <a class="btn btn-sm" href="${esc(keelAPI.auditExportURL('csv'))}" download>CSV</a>
         `,
       })}
+      <div id="aud-integrity"></div>
       <div class="table-wrap is-cards"><table class="responsive-table">
         <thead><tr><th>Time</th><th>Status</th><th>Action</th><th>Target</th><th>Actor</th><th>Summary</th></tr></thead>
         <tbody>${
@@ -306,6 +337,24 @@ export async function mount(el, ctx) {
         <button type="button" class="btn btn-sm" id="aud-next"${items.length < 50 ? ' disabled' : ''}>→</button>
       </div>
     `;
+    const barEl = body.querySelector('#aud-integrity');
+    renderIntegrityBar(barEl);
+    body.querySelector('#aud-verify')?.addEventListener('click', (e) =>
+      withBusy(e.currentTarget, async () => {
+        try {
+          auditChainError = '';
+          auditChainReport = await api('/api/v1/audit/verify', { signal: ctxRef.scope.signal });
+          renderIntegrityBar(barEl);
+          if (auditChainReport?.ok) toast('Audit chain verified', 'ok');
+          else toast(`Audit chain broken at line ${auditChainReport?.first_broken_line || '?'}`, 'error');
+        } catch (err) {
+          auditChainReport = null;
+          auditChainError = err?.message || 'Verification failed';
+          renderIntegrityBar(barEl);
+          toast(auditChainError, 'error');
+        }
+      })
+    );
     body.querySelector('#aud-act')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') { auditAction = e.target.value.trim(); auditOffset = 0; renderAudit(body, ctxRef); } });
     body.querySelector('#aud-prev')?.addEventListener('click', () => { auditOffset = Math.max(0, auditOffset - 50); renderAudit(body, ctxRef); });
     body.querySelector('#aud-next')?.addEventListener('click', () => { auditOffset += 50; renderAudit(body, ctxRef); });

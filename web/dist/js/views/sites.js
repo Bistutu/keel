@@ -1,6 +1,6 @@
 // View 5: Sites & SSL/TLS Certificates — Dual-engine proxy CRUD with Diff + TLS cert management.
 
-import { keelAPI } from '../api.js';
+import { api, keelAPI } from '../api.js';
 import {
   esc,
   asArray,
@@ -500,6 +500,29 @@ async function renderACME(body, ctx, reload) {
   const orders = asArray(ordersResp);
   const logs = asArray(logsResp);
 
+  const fallbackProviders = [
+    { id: 'manual', name: 'Manual TXT', auto_renew_safe: false },
+    { id: 'cloudflare', name: 'Cloudflare DNS', vault_key: 'acme_cloudflare_token', auto_renew_safe: true },
+    { id: 'alidns', name: 'Aliyun DNS (alidns)', vault_key: 'acme_alidns_credentials', auto_renew_safe: true },
+    { id: 'dnspod', name: 'Tencent Cloud DNSPod', vault_key: 'acme_dnspod_credentials', auto_renew_safe: true },
+  ];
+  const dnsProviders = asArray(info?.dns_providers).length ? asArray(info.dns_providers) : fallbackProviders;
+  const hasCredFor = (id) => {
+    if (id === 'cloudflare') return Boolean(info?.has_cloudflare_token);
+    if (id === 'alidns') return Boolean(info?.has_alidns_credentials);
+    if (id === 'dnspod') return Boolean(info?.has_dnspod_credentials);
+    return false;
+  };
+  const ar = info?.auto_renew || { enabled: true, within_days: 30, interval_hours: 24, last_run_at: '', last_summary: '' };
+
+  const providerBadges = dnsProviders
+    .filter((p) => p && p.id && p.id !== 'manual')
+    .map((p) => {
+      const configured = hasCredFor(p.id);
+      return `<span class="badge${configured ? ' ok' : ''}">${esc(p.id)}: ${configured ? 'configured' : 'missing'}</span>`;
+    })
+    .join(' ');
+
   body.innerHTML = `
     ${cardHead({
       title: t('acmeTitle'),
@@ -513,12 +536,32 @@ async function renderACME(body, ctx, reload) {
       <div class="card">
         <div class="card-body row-between">
           <div>
-            <div class="row"><strong>${esc(t('acmeCFTitle'))}</strong> ${info?.has_cloudflare_token ? `<span class="badge ok">${esc(t('acmeCFConfigured'))}</span>` : ''}</div>
-            <div class="text-xs subtle mt-sm">${esc(t('acmeCFHint'))}</div>
+            <div class="row"><strong>${esc(t('acmeCFTitle'))}</strong> ${providerBadges}</div>
+            <div class="text-xs subtle mt-sm">${esc(t('acmeCFHint'))} AliDNS/DNSPod use vault keys (acme_alidns_credentials, acme_dnspod_credentials) in id:secret or JSON format.</div>
           </div>
           <div class="toolbar-inline">
             <input class="input mono toolbar-search" id="acme-cf-tok" type="password" placeholder="cf_..." autocomplete="new-password" />
             <button type="button" class="btn btn-sm" id="acme-cf-save">${esc(t('save'))}</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body stack-v">
+          <div class="row-between">
+            <div class="row">
+              <strong>Auto-Renew</strong>
+              <span class="badge${ar.enabled !== false ? ' ok' : ''}">${ar.enabled !== false ? 'enabled' : 'disabled'}</span>
+            </div>
+            <button type="button" class="btn btn-sm btn-primary" id="acme-ar-save">${esc(t('save'))}</button>
+          </div>
+          <div class="form-row-3">
+            <label class="checkbox"><input type="checkbox" id="acme-ar-enabled"${ar.enabled !== false ? ' checked' : ''} /> Enabled</label>
+            <div class="field"><label for="acme-ar-days">Within days (1-90)</label><input class="input num" type="number" min="1" max="90" id="acme-ar-days" value="${esc(ar.within_days || 30)}" /></div>
+            <div class="field"><label for="acme-ar-hours">Interval hours (1-168)</label><input class="input num" type="number" min="1" max="168" id="acme-ar-hours" value="${esc(ar.interval_hours || 24)}" /></div>
+          </div>
+          <div class="text-xs subtle">
+            Last run: ${ar.last_run_at ? esc(formatTime(ar.last_run_at, ctx.lang())) : 'never'}${ar.last_summary ? ` | ${esc(ar.last_summary)}` : ''}
           </div>
         </div>
       </div>
@@ -582,10 +625,34 @@ async function renderACME(body, ctx, reload) {
     })
   );
 
+  body.querySelector('#acme-ar-save')?.addEventListener('click', (e) =>
+    withBusy(e.currentTarget, async () => {
+      const enabled = body.querySelector('#acme-ar-enabled').checked;
+      const withinDays = Number(body.querySelector('#acme-ar-days').value);
+      const intervalHours = Number(body.querySelector('#acme-ar-hours').value);
+      if (!Number.isInteger(withinDays) || withinDays < 1 || withinDays > 90) {
+        toast('Within days must be an integer between 1 and 90', 'error');
+        return;
+      }
+      if (!Number.isInteger(intervalHours) || intervalHours < 1 || intervalHours > 168) {
+        toast('Interval hours must be an integer between 1 and 168', 'error');
+        return;
+      }
+      try {
+        await api('/api/v1/acme/auto-renew', {
+          method: 'PUT',
+          body: { enabled, within_days: withinDays, interval_hours: intervalHours },
+        });
+        toast('Auto-renew updated', 'ok');
+        reload();
+      } catch (err) { toast(err.message, 'error'); }
+    })
+  );
+
   body.querySelector('#acme-renew')?.addEventListener('click', (e) =>
     withBusy(e.currentTarget, async () => {
       try {
-        await keelAPI.acmeRenewDue(30);
+        await keelAPI.acmeRenewDue(ar.within_days || 30);
         toast(t('acmeRenewDue'), 'ok');
         reload();
       } catch (err) { toast(err.message, 'error'); }
@@ -593,6 +660,12 @@ async function renderACME(body, ctx, reload) {
   );
 
   body.querySelector('#acme-new')?.addEventListener('click', () => {
+    const providerOpts = dnsProviders
+      .map((p) => {
+        const suffix = p.id === 'manual' ? '' : hasCredFor(p.id) ? ' - ready' : ' - missing key';
+        return `<option value="dns-01-${esc(p.id)}" data-vault-key="${esc(p.vault_key || '')}">DNS-01 (${esc(p.name || p.id)}${suffix})</option>`;
+      })
+      .join('');
     openModal({
       title: t('acmeNewOrder'),
       size: 'sm',
@@ -601,26 +674,50 @@ async function renderACME(body, ctx, reload) {
         <div class="field"><label for="ao-mail">Email</label><input class="input" id="ao-mail" type="email" placeholder="admin@example.com" /></div>
         <div class="field"><label for="ao-ch">${esc(t('acmeColChallenge'))}</label><select class="select" id="ao-ch">
           <option value="http-01">HTTP-01</option>
-          <option value="dns-01-manual">DNS-01 (manual)</option>
-          <option value="dns-01-cloudflare">DNS-01 (Cloudflare)</option>
+          ${providerOpts}
         </select></div>
+        <div class="field" id="ao-cred-wrap" hidden>
+          <label for="ao-cred-key">DNS Credential Vault Key (optional)</label>
+          <input class="input mono" id="ao-cred-key" placeholder="acme_alidns_credentials" />
+        </div>
         <label class="checkbox"><input type="checkbox" id="ao-stg" checked /> ${esc(t('acmeStaging'))}</label>
       `,
       footerHTML: `<button type="button" class="btn btn-primary" id="ao-go">${esc(t('acmeCreateOrderBtn'))}</button>`,
       onMount: (root, close) => {
+        const chSel = root.querySelector('#ao-ch');
+        const credWrap = root.querySelector('#ao-cred-wrap');
+        const credInput = root.querySelector('#ao-cred-key');
+        const syncCredField = () => {
+          const val = chSel?.value || '';
+          const prov = val.startsWith('dns-01-') ? val.slice('dns-01-'.length) : '';
+          const show = prov === 'alidns' || prov === 'dnspod';
+          if (credWrap) credWrap.hidden = !show;
+          if (show && credInput) {
+            const opt = chSel.selectedOptions?.[0];
+            credInput.placeholder = opt?.dataset?.vaultKey || '';
+          }
+        };
+        chSel?.addEventListener('change', syncCredField);
+        syncCredField();
+
         root.querySelector('#ao-go')?.addEventListener('click', (e) =>
           withBusy(e.currentTarget, async () => {
-            const ch = root.querySelector('#ao-ch').value;
-            const challengeType = ch.startsWith('dns-01') ? 'dns-01' : 'http-01';
-            const dnsProvider = ch === 'dns-01-cloudflare' ? 'cloudflare' : ch === 'dns-01-manual' ? 'manual' : '';
+            const ch = chSel.value;
+            const challengeType = ch.startsWith('dns-01-') ? 'dns-01' : 'http-01';
+            const dnsProvider = ch.startsWith('dns-01-') ? ch.slice('dns-01-'.length) : '';
+            const payload = {
+              domains: root.querySelector('#ao-dom').value.split(',').map((x) => x.trim()).filter(Boolean),
+              email: root.querySelector('#ao-mail').value.trim(),
+              challenge_type: challengeType,
+              dns_provider: dnsProvider,
+              staging: root.querySelector('#ao-stg').checked,
+            };
+            const credKey = credInput?.value.trim() || '';
+            if (credKey && (dnsProvider === 'alidns' || dnsProvider === 'dnspod')) {
+              payload.dns_credential_key = credKey;
+            }
             try {
-              await keelAPI.createACMEOrder({
-                domains: root.querySelector('#ao-dom').value.split(',').map((x) => x.trim()).filter(Boolean),
-                email: root.querySelector('#ao-mail').value.trim(),
-                challenge_type: challengeType,
-                dns_provider: dnsProvider,
-                staging: root.querySelector('#ao-stg').checked,
-              });
+              await keelAPI.createACMEOrder(payload);
               toast(t('acmeNewOrder'), 'ok');
               close();
               reload();
