@@ -117,38 +117,41 @@ export function renderAreaChart({
   timestamps = [],
   min = 0,
   max = null,
-  height = 120,
-  width = 360,
+  height = 128,
+  width = 600,
   compact = false,
   formatValue = (v) => `${Number(v || 0).toFixed(1)}%`,
   ariaLabel = '',
 } = {}) {
-  const padTop = 10;
+  const safeW = Math.max(180, Math.round(Number(width) || 600));
+  const safeH = Math.max(60, Math.round(Number(height) || 128));
+  const padTop = 12;
   const padBottom = compact ? 6 : 16;
   const padLeft = compact ? 0 : 60;
-  const padRight = 6;
+  const padRight = 10;
   const domain = scaleDomain(series, { min, max });
   const maxLen = series.reduce((acc, s) => Math.max(acc, (s.values || []).length), 0);
 
   const gridLines = [0, 0.5, 1]
-    .map((f) => {
-      const y = +(padTop + f * (height - padTop - padBottom)).toFixed(1);
+    .map((f, gIdx) => {
+      const y = +(padTop + f * (safeH - padTop - padBottom)).toFixed(1);
       const tickVal = domain.max - f * (domain.max - domain.min);
-      const tickLabel = compact ? '' : `<text class="chart-axis-text" x="${padLeft - 6}" y="${y + 3}" text-anchor="end">${esc(formatValue(tickVal))}</text>`;
-      return `<line class="chart-grid-line" x1="${padLeft}" y1="${y}" x2="${width - padRight}" y2="${y}" />${tickLabel}`;
+      const tickLabel = compact ? '' : `<text class="chart-axis-text" data-chart-axis="${gIdx}" x="${padLeft - 8}" y="${y + 3.5}" text-anchor="end">${esc(formatValue(tickVal))}</text>`;
+      return `<line class="chart-grid-line" data-chart-grid="${gIdx}" x1="${padLeft}" y1="${y}" x2="${safeW - padRight}" y2="${y}" />${tickLabel}`;
     })
     .join('');
 
   const pathsHTML = series
     .map((s, idx) => {
       const color = s.color || `var(--chart-${(idx % 4) + 1})`;
-      const built = buildSeriesPath(s.values || [], { width, height, padTop, padBottom, padLeft, padRight, min: domain.min, max: domain.max });
-      if (built.coords.length === 0) return '';
-      const last = built.coords[built.coords.length - 1];
-      if (built.coords.length === 1) {
-        return `<circle cx="${last.x}" cy="${last.y}" r="3.2" fill="${esc(color)}" />`;
-      }
-      return `<path d="${built.areaPath}" fill="${esc(color)}" fill-opacity="0.14" /><path d="${built.linePath}" fill="none" stroke="${esc(color)}" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" /><circle data-chart-live="${idx}" cx="${last.x}" cy="${last.y}" r="2.8" fill="${esc(color)}" stroke="var(--surface)" stroke-width="1.2" />`;
+      const built = buildSeriesPath(s.values || [], { width: safeW, height: safeH, padTop, padBottom, padLeft, padRight, min: domain.min, max: domain.max });
+      const hasMulti = built.coords.length >= 2;
+      const last = built.coords.length > 0 ? built.coords[built.coords.length - 1] : null;
+      return `<g data-chart-series="${idx}">
+        <path d="${hasMulti ? built.areaPath : ''}" data-chart-area="${idx}" fill="${esc(color)}" fill-opacity="0.14"${hasMulti ? '' : ' visibility="hidden"'} />
+        <path d="${hasMulti ? built.linePath : ''}" data-chart-line="${idx}" fill="none" stroke="${esc(color)}" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"${hasMulti ? '' : ' visibility="hidden"'} />
+        <circle data-chart-live="${idx}" cx="${last ? last.x : 0}" cy="${last ? last.y : 0}" r="${built.coords.length === 1 ? '3.2' : '2.8'}" fill="${esc(color)}" stroke="var(--surface)" stroke-width="1.2"${last ? '' : ' visibility="hidden"'} />
+      </g>`;
     })
     .join('');
 
@@ -157,7 +160,7 @@ export function renderAreaChart({
       const vals = s.values || [];
       const latest = vals.length > 0 ? vals[vals.length - 1] : 0;
       const cls = idx === 1 ? ' s2' : idx === 2 ? ' s3' : '';
-      return `<span class="chart-legend-item"><span class="chart-swatch${cls}"></span><span>${esc(s.label || '')}</span><strong data-chart-val="${idx}">${esc(formatValue(latest))}</strong></span>`;
+      return `<span class="chart-legend-item" data-chart-legend="${idx}"><span class="chart-swatch${cls}"></span><span>${esc(s.label || '')}</span><strong data-chart-val="${idx}">${esc(formatValue(latest))}</strong></span>`;
     })
     .join('');
 
@@ -173,55 +176,235 @@ export function renderAreaChart({
       </div>
     </div>
     <div class="chart-frame${compact ? ' compact' : ''}">
-      <svg class="chart-svg" viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" tabindex="0" aria-label="${esc(summary)}">
-        ${gridLines}
-        ${pathsHTML}
-        <line class="chart-crosshair" x1="0" y1="${padTop}" x2="0" y2="${height - padBottom}" visibility="hidden" />
-        ${series.map((_, idx) => `<circle data-chart-dot="${idx}" cx="0" cy="0" r="3" fill="var(--chart-${(idx % 4) + 1})" stroke="var(--surface)" stroke-width="1.5" visibility="hidden" />`).join('')}
+      <svg class="chart-svg" viewBox="0 0 ${safeW} ${safeH}" role="img" tabindex="0" aria-label="${esc(summary)}">
+        <g data-chart-grid-layer>${gridLines}</g>
+        <g data-chart-series-layer>${pathsHTML}</g>
+        <line class="chart-crosshair" x1="0" y1="${padTop}" x2="0" y2="${safeH - padBottom}" visibility="hidden" />
+        ${series.map((s, idx) => `<circle data-chart-dot="${idx}" cx="0" cy="0" r="3.2" fill="${esc(s.color || `var(--chart-${(idx % 4) + 1})`)}" stroke="var(--surface)" stroke-width="1.5" visibility="hidden" />`).join('')}
+        <g class="chart-tip" data-chart-tip visibility="hidden" transform="translate(0,0)">
+          <rect data-chart-tip-bg x="0" y="0" width="96" height="20" rx="4" fill="var(--surface-elevated)" stroke="var(--border-strong)" stroke-width="1" />
+          <text data-chart-tip-text x="8" y="13.5" fill="var(--text)" font-size="10.5"></text>
+        </g>
       </svg>
     </div>
   </div>`;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function makeSVGEl(tag, attrs = {}) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    node.setAttribute(k, String(v));
+  }
+  return node;
+}
+
+function measureFrameWidth(frame, svg, fallback) {
+  const cw = frame ? frame.clientWidth : 0;
+  if (cw >= 120) return Math.round(cw);
+  const rectW = svg && typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect().width : 0;
+  if (rectW >= 120) return Math.round(rectW);
+  return Math.max(180, Math.round(Number(fallback) || 600));
+}
+
+function shortTsLabel(raw) {
+  if (!raw) return '';
+  const s = String(raw);
+  if (s.length >= 19 && (s[10] === 'T' || s[10] === ' ')) return s.slice(11, 19);
+  return s;
+}
+
 /**
- * Mounts interactive hover/touch/keyboard crosshair onto a rendered chart card
- * and attaches it to an optional ChartSyncGroup. Returns a cleanup function.
+ * Mounts interactive hover/touch/keyboard crosshair & synced tooltip onto a rendered chart card.
+ * Preserves SVG DOM, hover cursor, and keyboard focus across chart.update(series, labels, nowLabel) calls.
+ * Returns a cleanup function with .update() and .destroy() methods attached for backwards compatibility.
  */
 export function mountAreaChart(container, config, syncGroup = null) {
-  const card = container.querySelector(`[data-chart-id="${config.id}"]`) || container.firstElementChild;
-  if (!card) return () => {};
+  const card =
+    (container?.matches?.(`[data-chart-id="${config.id}"]`) || container?.classList?.contains?.('chart-card') ? container : null) ||
+    container?.querySelector?.(`[data-chart-id="${config.id}"]`) ||
+    container?.firstElementChild;
+  if (!card) {
+    const noop = () => {};
+    noop.update = () => {};
+    noop.destroy = noop;
+    return noop;
+  }
+  const frame = card.querySelector('.chart-frame');
   const svg = card.querySelector('.chart-svg');
   const crosshair = card.querySelector('.chart-crosshair');
-  if (!svg || !crosshair) return () => {};
+  const seriesLayer = card.querySelector('[data-chart-series-layer]');
+  const gridLayer = card.querySelector('[data-chart-grid-layer]');
+  const tipGroup = card.querySelector('[data-chart-tip]');
+  const tipBg = card.querySelector('[data-chart-tip-bg]');
+  const tipText = card.querySelector('[data-chart-tip-text]');
+  const readoutEl = card.querySelector('.chart-readout');
+  if (!svg || !crosshair) {
+    const noop = () => {};
+    noop.update = () => {};
+    noop.destroy = noop;
+    return noop;
+  }
 
-  const width = config.width || 360;
-  const height = config.height || 120;
-  const padTop = 10;
+  const height = Math.max(60, Math.round(Number(config.height) || 128));
+  const padTop = 12;
   const padBottom = config.compact ? 6 : 16;
   const padLeft = config.compact ? 0 : 60;
-  const padRight = 6;
-  const series = config.series || [];
-  const timestamps = config.timestamps || [];
+  const padRight = 10;
   const formatValue = config.formatValue || ((v) => `${Number(v || 0).toFixed(1)}%`);
-  const domain = scaleDomain(series, { min: config.min ?? 0, max: config.max ?? null });
-  const maxLen = series.reduce((acc, s) => Math.max(acc, (s.values || []).length), 0);
 
-  const builtSeries = series.map((s) =>
-    buildSeriesPath(s.values || [], { width, height, padTop, padBottom, padLeft, padRight, min: domain.min, max: domain.max })
-  );
+  let width = measureFrameWidth(frame, svg, config.width || 600);
+  let series = Array.isArray(config.series) ? config.series : [];
+  let timestamps = Array.isArray(config.timestamps) ? config.timestamps : [];
+  let nowLabel = '';
+  let domain = scaleDomain(series, { min: config.min ?? 0, max: config.max ?? null });
+  let maxLen = series.reduce((acc, s) => Math.max(acc, (s.values || []).length), 0);
+  let builtSeries = [];
+  let localIdx = null;
+  let activeIdx = syncGroup ? syncGroup.activeIndex : null;
+
+  const ensureSeriesNodes = () => {
+    if (!seriesLayer) return;
+    // Grow or remove per-series SVG groups cleanly in place without replacing <svg>.
+    series.forEach((s, idx) => {
+      const color = s.color || `var(--chart-${(idx % 4) + 1})`;
+      let g = seriesLayer.querySelector(`[data-chart-series="${idx}"]`);
+      if (!g) {
+        g = makeSVGEl('g', { 'data-chart-series': idx });
+        g.appendChild(makeSVGEl('path', { 'data-chart-area': idx, fill: color, 'fill-opacity': '0.14' }));
+        g.appendChild(makeSVGEl('path', { 'data-chart-line': idx, fill: 'none', stroke: color, 'stroke-width': '1.75', 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+        g.appendChild(makeSVGEl('circle', { 'data-chart-live': idx, cx: 0, cy: 0, r: 2.8, fill: color, stroke: 'var(--surface)', 'stroke-width': '1.2' }));
+        seriesLayer.appendChild(g);
+      } else {
+        const areaEl = g.querySelector(`[data-chart-area="${idx}"]`);
+        const lineEl = g.querySelector(`[data-chart-line="${idx}"]`);
+        const liveEl = g.querySelector(`[data-chart-live="${idx}"]`);
+        if (areaEl) areaEl.setAttribute('fill', color);
+        if (lineEl) lineEl.setAttribute('stroke', color);
+        if (liveEl) liveEl.setAttribute('fill', color);
+      }
+      let dot = svg.querySelector(`[data-chart-dot="${idx}"]`);
+      if (!dot) {
+        dot = makeSVGEl('circle', {
+          'data-chart-dot': idx,
+          cx: 0,
+          cy: 0,
+          r: 3.2,
+          fill: color,
+          stroke: 'var(--surface)',
+          'stroke-width': '1.5',
+          visibility: 'hidden',
+        });
+        if (tipGroup) svg.insertBefore(dot, tipGroup);
+        else svg.appendChild(dot);
+      } else {
+        dot.setAttribute('fill', color);
+      }
+      if (readoutEl && !readoutEl.querySelector(`[data-chart-val="${idx}"]`)) {
+        const tsEl = readoutEl.querySelector('[data-chart-ts]');
+        const item = document.createElement('span');
+        item.className = 'chart-legend-item';
+        item.dataset.chartLegend = String(idx);
+        const cls = idx === 1 ? ' s2' : idx === 2 ? ' s3' : '';
+        item.innerHTML = `<span class="chart-swatch${cls}"></span><span>${esc(s.label || '')}</span><strong data-chart-val="${idx}"></strong>`;
+        if (tsEl) readoutEl.insertBefore(item, tsEl);
+        else readoutEl.appendChild(item);
+      }
+    });
+    seriesLayer.querySelectorAll('[data-chart-series]').forEach((node) => {
+      if (Number(node.getAttribute('data-chart-series')) >= series.length) node.remove();
+    });
+    svg.querySelectorAll('[data-chart-dot]').forEach((node) => {
+      if (Number(node.getAttribute('data-chart-dot')) >= series.length) node.remove();
+    });
+    if (readoutEl) {
+      readoutEl.querySelectorAll('[data-chart-legend]').forEach((node) => {
+        if (Number(node.dataset.chartLegend) >= series.length) node.remove();
+      });
+    }
+  };
+
+  const paintGeometry = () => {
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    crosshair.setAttribute('y1', String(padTop));
+    crosshair.setAttribute('y2', String(height - padBottom));
+
+    domain = scaleDomain(series, { min: config.min ?? 0, max: config.max ?? null });
+    maxLen = series.reduce((acc, s) => Math.max(acc, (s.values || []).length), 0);
+
+    if (gridLayer) {
+      [0, 0.5, 1].forEach((f, gIdx) => {
+        const y = +(padTop + f * (height - padTop - padBottom)).toFixed(1);
+        const line = gridLayer.querySelector(`[data-chart-grid="${gIdx}"]`);
+        if (line) {
+          line.setAttribute('x1', String(padLeft));
+          line.setAttribute('x2', String(width - padRight));
+          line.setAttribute('y1', String(y));
+          line.setAttribute('y2', String(y));
+        }
+        const txt = gridLayer.querySelector(`[data-chart-axis="${gIdx}"]`);
+        if (txt) {
+          const tickVal = domain.max - f * (domain.max - domain.min);
+          txt.setAttribute('x', String(padLeft - 8));
+          txt.setAttribute('y', String(y + 3.5));
+          txt.textContent = formatValue(tickVal);
+        }
+      });
+    }
+
+    ensureSeriesNodes();
+    builtSeries = series.map((s) =>
+      buildSeriesPath(s.values || [], { width, height, padTop, padBottom, padLeft, padRight, min: domain.min, max: domain.max })
+    );
+
+    series.forEach((s, idx) => {
+      const built = builtSeries[idx];
+      const hasMulti = built.coords.length >= 2;
+      const last = built.coords.length > 0 ? built.coords[built.coords.length - 1] : null;
+      const areaEl = svg.querySelector(`[data-chart-area="${idx}"]`);
+      const lineEl = svg.querySelector(`[data-chart-line="${idx}"]`);
+      const liveEl = svg.querySelector(`[data-chart-live="${idx}"]`);
+      if (areaEl) {
+        areaEl.setAttribute('d', hasMulti ? built.areaPath : '');
+        areaEl.setAttribute('visibility', hasMulti ? 'visible' : 'hidden');
+      }
+      if (lineEl) {
+        lineEl.setAttribute('d', hasMulti ? built.linePath : '');
+        lineEl.setAttribute('visibility', hasMulti ? 'visible' : 'hidden');
+      }
+      if (liveEl) {
+        if (last) {
+          liveEl.setAttribute('cx', String(last.x));
+          liveEl.setAttribute('cy', String(last.y));
+          liveEl.setAttribute('r', built.coords.length === 1 ? '3.2' : '2.8');
+          liveEl.setAttribute('visibility', 'visible');
+        } else {
+          liveEl.setAttribute('visibility', 'hidden');
+        }
+      }
+    });
+
+    const summary = config.ariaLabel || `${config.title || ''} chart (${maxLen} samples)`;
+    svg.setAttribute('aria-label', summary.trim());
+  };
 
   const paintIndex = (idx) => {
+    activeIdx = idx;
     const tsEl = card.querySelector('[data-chart-ts]');
     if (idx === null || maxLen === 0) {
       crosshair.setAttribute('visibility', 'hidden');
+      if (tipGroup) tipGroup.setAttribute('visibility', 'hidden');
       series.forEach((s, sIdx) => {
         const vals = s.values || [];
         const valEl = card.querySelector(`[data-chart-val="${sIdx}"]`);
         if (valEl) valEl.textContent = formatValue(vals.length ? vals[vals.length - 1] : 0);
-        const dot = card.querySelector(`[data-chart-dot="${sIdx}"]`);
+        const dot = svg.querySelector(`[data-chart-dot="${sIdx}"]`);
         if (dot) dot.setAttribute('visibility', 'hidden');
       });
-      if (tsEl) tsEl.textContent = timestamps.length ? String(timestamps[timestamps.length - 1]).slice(11, 19) : '';
+      if (tsEl) {
+        tsEl.textContent = nowLabel || (timestamps.length ? shortTsLabel(timestamps[timestamps.length - 1]) : '');
+      }
       return;
     }
 
@@ -232,26 +415,40 @@ export function mountAreaChart(container, config, syncGroup = null) {
       crosshair.setAttribute('x2', String(refCoord.x));
       crosshair.setAttribute('visibility', 'visible');
     }
+    const tipParts = [];
     series.forEach((s, sIdx) => {
       const coord = builtSeries[sIdx]?.coords[clamped];
-      const dot = card.querySelector(`[data-chart-dot="${sIdx}"]`);
+      const dot = svg.querySelector(`[data-chart-dot="${sIdx}"]`);
       const valEl = card.querySelector(`[data-chart-val="${sIdx}"]`);
+      const v = (s.values || [])[clamped];
+      const formatted = formatValue(v !== undefined ? v : 0);
       if (coord && dot) {
         dot.setAttribute('cx', String(coord.x));
         dot.setAttribute('cy', String(coord.y));
         dot.setAttribute('visibility', 'visible');
       }
-      if (valEl) {
-        const v = (s.values || [])[clamped];
-        valEl.textContent = formatValue(v !== undefined ? v : 0);
-      }
+      if (valEl) valEl.textContent = formatted;
+      tipParts.push(s.label ? `${s.label} ${formatted}` : formatted);
     });
-    if (tsEl && timestamps[clamped]) {
-      tsEl.textContent = String(timestamps[clamped]).slice(11, 19);
+    const tsText = timestamps[clamped] ? shortTsLabel(timestamps[clamped]) : '';
+    if (tsEl && tsText) tsEl.textContent = tsText;
+
+    if (tipGroup && tipBg && tipText && refCoord) {
+      const fullTip = tsText ? `${tsText}  ${tipParts.join(' | ')}` : tipParts.join(' | ');
+      tipText.textContent = fullTip;
+      const boxW = Math.max(88, Math.min(width - padRight - 4, Math.round(fullTip.length * 6.4 + 16)));
+      tipBg.setAttribute('width', String(boxW));
+      const preferRight = refCoord.x + 10 + boxW <= width - padRight;
+      const tx = Math.max(padLeft + 2, Math.min(width - padRight - boxW, preferRight ? refCoord.x + 10 : refCoord.x - boxW - 10));
+      const ty = Math.max(2, padTop);
+      tipGroup.setAttribute('transform', `translate(${Math.round(tx)},${Math.round(ty)})`);
+      tipGroup.setAttribute('visibility', 'visible');
     }
   };
 
-  let localIdx = null;
+  paintGeometry();
+  paintIndex(activeIdx);
+
   const onPointerMove = (e) => {
     const rect = svg.getBoundingClientRect();
     if (!rect.width || maxLen === 0) return;
@@ -272,18 +469,31 @@ export function mountAreaChart(container, config, syncGroup = null) {
     if (maxLen === 0) return;
     if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      localIdx = Math.max(0, (localIdx ?? maxLen - 1) - 1);
+      localIdx = Math.max(0, (localIdx ?? activeIdx ?? maxLen - 1) - 1);
       if (syncGroup) syncGroup.setIndex(localIdx);
       else paintIndex(localIdx);
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      localIdx = Math.min(maxLen - 1, (localIdx ?? 0) + 1);
+      localIdx = Math.min(maxLen - 1, (localIdx ?? activeIdx ?? 0) + 1);
       if (syncGroup) syncGroup.setIndex(localIdx);
       else paintIndex(localIdx);
     } else if (e.key === 'Escape') {
       onLeave();
     }
   };
+
+  let resizeObserver = null;
+  if (frame && typeof ResizeObserver !== 'undefined') {
+    resizeObserver = new ResizeObserver((entries) => {
+      const nextW = Math.round(entries?.[0]?.contentRect?.width || measureFrameWidth(frame, svg, width));
+      if (nextW >= 120 && Math.abs(nextW - width) >= 2) {
+        width = nextW;
+        paintGeometry();
+        paintIndex(activeIdx);
+      }
+    });
+    resizeObserver.observe(frame);
+  }
 
   svg.addEventListener('pointermove', onPointerMove);
   svg.addEventListener('pointerleave', onLeave);
@@ -292,12 +502,45 @@ export function mountAreaChart(container, config, syncGroup = null) {
   svg.addEventListener('keydown', onKeyDown);
   const unsub = syncGroup ? syncGroup.subscribe(paintIndex) : () => {};
 
-  return () => {
+  const update = (nextSeries, nextTimestamps, nextNowLabel = '') => {
+    if (Array.isArray(nextSeries)) series = nextSeries;
+    if (Array.isArray(nextTimestamps)) timestamps = nextTimestamps;
+    nowLabel = nextNowLabel ? String(nextNowLabel) : '';
+    const nextW = measureFrameWidth(frame, svg, width);
+    if (nextW >= 120 && Math.abs(nextW - width) >= 2) width = nextW;
+    paintGeometry();
+    paintIndex(syncGroup ? syncGroup.activeIndex : localIdx);
+  };
+
+  const cleanup = () => {
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
     svg.removeEventListener('pointermove', onPointerMove);
     svg.removeEventListener('pointerleave', onLeave);
     svg.removeEventListener('mouseleave', onLeave);
     svg.removeEventListener('blur', onLeave);
     svg.removeEventListener('keydown', onKeyDown);
     unsub();
+  };
+  cleanup.update = update;
+  cleanup.destroy = cleanup;
+  return cleanup;
+}
+
+export function createAreaChart(container, config, syncGroup = null) {
+  const wrap = document.createElement('div');
+  wrap.innerHTML = renderAreaChart(config);
+  const cardEl = wrap.firstElementChild;
+  if (container && cardEl) container.appendChild(cardEl);
+  const handle = mountAreaChart(cardEl, config, syncGroup);
+  return {
+    el: cardEl,
+    update: handle.update,
+    destroy: () => {
+      handle();
+      cardEl?.remove();
+    },
   };
 }

@@ -760,6 +760,8 @@ type DashboardSnapshot struct {
 	DriftCount   int           `json:"drift_count"`
 	CertWarnings int           `json:"cert_warnings"`
 	History      []MetricPoint `json:"history,omitempty"`
+	Topology     any           `json:"topology,omitempty"`
+	ActiveAlerts any           `json:"active_alerts,omitempty"`
 	Capabilities Capabilities  `json:"capabilities"`
 	CollectedAt  time.Time     `json:"collected_at"`
 }

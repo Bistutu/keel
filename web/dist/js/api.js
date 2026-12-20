@@ -21,7 +21,7 @@ function buildQuery(params = {}) {
   return s ? `?${s}` : '';
 }
 
-export async function api(path, options = {}) {
+async function requestJSON(path, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
   const headers = { ...(options.headers || {}) };
   let body = options.body;
@@ -62,31 +62,65 @@ export async function api(path, options = {}) {
     err.status = resp.status;
     throw err;
   }
+  return payload;
+}
+
+export async function api(path, options = {}) {
+  const payload = await requestJSON(path, options);
   return payload.data;
+}
+
+export async function apiWithMeta(path, options = {}) {
+  const payload = await requestJSON(path, options);
+  return { data: payload.data, meta: payload.meta || null };
 }
 
 export async function apiUpload(path, formData, options = {}) {
   return api(path, { ...options, method: 'POST', body: formData });
 }
 
+function parseDownloadFilename(disp, fallbackFilename) {
+  const raw = String(disp || '');
+  const utf8 = raw.match(/filename\*=UTF-8''([^;\s]+)/i);
+  if (utf8) {
+    try {
+      const decoded = decodeURIComponent(utf8[1]);
+      if (decoded) return decoded;
+    } catch { /* fall through */ }
+  }
+  const quoted = raw.match(/filename="([^"]+)"/i);
+  if (quoted && quoted[1]) return quoted[1];
+  const bare = raw.match(/filename=([^;\s]+)/i);
+  if (bare && bare[1]) return bare[1];
+  return fallbackFilename;
+}
+
 export async function apiDownload(path, fallbackFilename = 'download.bin', options = {}) {
   const resp = await fetch(path, {
     method: 'GET',
+    headers: options.headers ? { ...options.headers } : undefined,
     credentials: 'same-origin',
     signal: options.signal,
   });
+  if (resp.status === 401 && !options.skipAuthHook && onUnauthorized) {
+    onUnauthorized();
+  }
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`;
+    let code = 'http_error';
     try {
       const payload = await resp.json();
       msg = payload?.error?.message || msg;
-    } catch { /* ignore */ }
-    throw new Error(msg);
+      code = payload?.error?.code || code;
+    } catch { /* ignore non-JSON error body */ }
+    const err = new Error(msg);
+    err.status = resp.status;
+    err.code = code;
+    throw err;
   }
   const blob = await resp.blob();
   const disp = resp.headers.get('Content-Disposition') || '';
-  const m = disp.match(/filename="?([^"]+)"?/i);
-  const name = m ? m[1] : fallbackFilename;
+  const name = parseDownloadFilename(disp, fallbackFilename);
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -137,6 +171,7 @@ export const keelAPI = {
   search: (q, s) => api(`/api/v1/search${buildQuery({ q })}`, { signal: s }),
   overview: (s) => api('/api/v1/overview', { signal: s }),
   topology: (s) => api('/api/v1/topology', { signal: s }),
+  doctor: (s) => api('/api/v1/meta/doctor', { signal: s }),
   osUpdates: (s) => api('/api/v1/system/updates', { signal: s }),
 
   // Auth, Users, Tokens, Sessions
@@ -170,6 +205,7 @@ export const keelAPI = {
   saveSite: (site, isEdit) => api(isEdit ? `/api/v1/sites/${encodeURIComponent(site.name)}` : '/api/v1/sites', { method: isEdit ? 'PUT' : 'POST', body: site }),
   deleteSite: (name) => api(`/api/v1/sites/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   probeSite: (name) => api(`/api/v1/sites/${encodeURIComponent(name)}/probe`, { method: 'POST' }),
+  siteRevisions: (name, s) => api(`/api/v1/sites/${encodeURIComponent(name)}/revisions`, { signal: s }),
   certs: (s) => api('/api/v1/certs', { signal: s }),
   inspectCert: (body) => api('/api/v1/certs/inspect', { method: 'POST', body }),
   importCert: (body) => api('/api/v1/certs/import', { method: 'POST', body }),
@@ -203,7 +239,7 @@ export const keelAPI = {
   apps: (category = '', q = '', lang = 'zh', s) => api(`/api/v1/apps${buildQuery({ category, q, lang })}`, { signal: s }),
   appDetail: (id, lang = 'zh', s) => api(`/api/v1/apps/${encodeURIComponent(id)}${buildQuery({ lang })}`, { signal: s }),
   appPreview: (id, values, lang = 'zh') => api(`/api/v1/apps/${encodeURIComponent(id)}/preview${buildQuery({ lang })}`, { method: 'POST', body: { values } }),
-  appDeploy: (id, values, mode = 'plan', lang = 'zh') => api(`/api/v1/apps/${encodeURIComponent(id)}/deploy${buildQuery({ lang })}`, { method: 'POST', body: { values, mode } }),
+  appDeploy: (id, values, mode = 'plan', lang = 'zh', startAfter = true) => api(`/api/v1/apps/${encodeURIComponent(id)}/deploy${buildQuery({ lang })}`, { method: 'POST', body: { values, mode, start_after: startAfter === undefined ? true : Boolean(startAfter) } }),
 
   // Native Services
   services: (s) => api('/api/v1/services', { signal: s }),
@@ -247,7 +283,7 @@ export const keelAPI = {
   firewallConfirm: () => api('/api/v1/firewall/confirm', { method: 'POST' }),
   firewallRollback: () => api('/api/v1/firewall/rollback', { method: 'POST' }),
 
-  // Cron, Backups, Revisions
+  // Cron, Backups, S3, Revisions
   schedules: (s) => api('/api/v1/schedules', { signal: s }),
   schedulePreview: (expr, s) => api(`/api/v1/schedules/preview${buildQuery({ expr })}`, { signal: s }),
   saveSchedule: (task, isEdit) => api(isEdit ? `/api/v1/schedules/${encodeURIComponent(task.id)}` : '/api/v1/schedules', { method: isEdit ? 'PUT' : 'POST', body: task }),
@@ -262,6 +298,10 @@ export const keelAPI = {
   restorePreview: (id, passphrase) => api(`/api/v1/backups/archives/${encodeURIComponent(id)}/restore-preview`, { method: 'POST', body: { passphrase } }),
   restoreBackup: (id, passphrase) => api(`/api/v1/backups/archives/${encodeURIComponent(id)}/restore`, { method: 'POST', body: { passphrase } }),
   deleteBackup: (id) => api(`/api/v1/backups/archives/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  s3DownloadURL: (key) => `/api/v1/backups/s3/objects/download${buildQuery({ key })}`,
+  s3Download: (key, fallbackFilename = '', options = {}) => apiDownload(`/api/v1/backups/s3/objects/download${buildQuery({ key })}`, fallbackFilename || String(key || '').split('/').pop() || 'backup.tar.gz', options),
+  s3DeleteObject: (key) => api('/api/v1/backups/s3/objects', { method: 'DELETE', body: { key } }),
+  s3RestoreObject: (key, opts = {}) => api('/api/v1/backups/s3/restore', { method: 'POST', body: { key, dry_run: Boolean(opts.dry_run), confirm: Boolean(opts.confirm) } }),
   revisions: (target = '', limit = 50, s) => api(`/api/v1/revisions${buildQuery({ target, limit })}`, { signal: s }),
   revisionDiff: (id) => api(`/api/v1/revisions/${encodeURIComponent(id)}/diff`),
   rollbackRevision: (id) => api(`/api/v1/revisions/${encodeURIComponent(id)}/rollback`, { method: 'POST' }),
@@ -273,6 +313,11 @@ export const keelAPI = {
   rejectPlan: (id, reason = '') => api(`/api/v1/plans/${encodeURIComponent(id)}/reject`, { method: 'POST', body: { reason } }),
   drift: (s) => api('/api/v1/drift', { signal: s }),
   adoptDrift: (path) => api('/api/v1/drift/adopt', { method: 'POST', body: { path } }),
+  driftRevert: (target) => api('/api/v1/drift/revert', { method: 'POST', body: Array.isArray(target) ? { targets: target } : { target } }),
+
+  // Probes
+  probeUpdate: (id, payload) => api(`/api/v1/probes/${encodeURIComponent(id)}`, { method: 'PUT', body: payload }),
+  probeHistory: (id, limit = 50, s) => api(`/api/v1/probes/${encodeURIComponent(id)}/history${buildQuery({ limit })}`, { signal: s }),
 
   // Alerts & Audit
   alertRules: (s) => api('/api/v1/alerts/rules', { signal: s }),
@@ -285,6 +330,8 @@ export const keelAPI = {
   alertHistory: (limit = 100, s) => api(`/api/v1/alerts/history${buildQuery({ limit })}`, { signal: s }),
   alertState: (s) => api('/api/v1/alerts/state', { signal: s }),
   audit: (params = {}, s) => api(`/api/v1/audit${buildQuery(params)}`, { signal: s }),
+  auditListWithMeta: (params = {}, s) => apiWithMeta(`/api/v1/audit${buildQuery(params)}`, { signal: s }),
+  auditVerify: (s) => api('/api/v1/audit/verify', { signal: s }),
   auditExportURL: (format = 'jsonl') => `/api/v1/audit/export${buildQuery({ format })}`,
 
   // Databases (PR #6 — #108)
@@ -304,6 +351,8 @@ export const keelAPI = {
   // ACME / Let's Encrypt (PR #6 — #108)
   acmeInfo: (s) => api('/api/v1/acme/info', { signal: s }),
   saveACMECloudflareToken: (token) => api('/api/v1/acme/cloudflare-token', { method: 'PUT', body: { token } }),
+  acmeSetDNSCredentials: (provider, payload) => api(`/api/v1/acme/dns-credentials/${encodeURIComponent(provider)}`, { method: 'PUT', body: payload }),
+  acmeDeleteDNSCredentials: (provider, keyName = '') => api(`/api/v1/acme/dns-credentials/${encodeURIComponent(provider)}${buildQuery({ key_name: keyName })}`, { method: 'DELETE' }),
   acmeOrders: (s) => api('/api/v1/acme/orders', { signal: s }),
   createACMEOrder: (body) => api('/api/v1/acme/orders', { method: 'POST', body }),
   verifyACMEOrder: (id) => api(`/api/v1/acme/orders/${encodeURIComponent(id)}/verify`, { method: 'POST' }),

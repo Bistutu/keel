@@ -39,6 +39,9 @@ var staticResources = []resourceDef{
 	{URI: "keel://security", Name: "Security Posture", Description: "SSH config summary, authorized key count/fingerprints, fail2ban jails, and toolbox snapshot.", MimeType: "application/json"},
 	{URI: "keel://alerts", Name: "Alerts", Description: "Enabled alert rules, currently firing alert state, and redacted notification channels.", MimeType: "application/json"},
 	{URI: "keel://acme/orders", Name: "ACME Orders", Description: "ACME certificate orders and recent renewal logs (tokens and account keys omitted).", MimeType: "application/json"},
+	{URI: "keel://probes", Name: "Uptime Probes", Description: "HTTP/TCP uptime probe targets, current state, latency, uptime %, and TLS days left.", MimeType: "application/json"},
+	{URI: "keel://backups/s3", Name: "S3 Off-Site Backups", Description: "S3 off-site backup configuration (credentials masked) and remote archive objects.", MimeType: "application/json"},
+	{URI: "keel://audit/verify", Name: "Audit Hash Chain", Description: "Live SHA-256 tamper-evidence verification report for audit/events.jsonl.", MimeType: "application/json"},
 }
 
 var resourceTemplates = []resourceTemplateDef{
@@ -198,6 +201,52 @@ func (s *Server) handleResourcesRead(ctx context.Context, req rpcRequest, caller
 					"orders":       sanitizeACMEOrders(orders),
 					"renewal_logs": logs,
 				}, MaxToolResponseBytes)
+			}
+		}
+	case uri == "keel://probes":
+		if s.probes == nil {
+			text = encodeCompactLimited(map[string]any{"targets": []any{}}, MaxToolResponseBytes)
+		} else {
+			targets, pErr := s.probes.ListStatuses(ctx)
+			err = pErr
+			if err == nil {
+				text = encodeCompactLimited(map[string]any{"targets": targets}, MaxToolResponseBytes)
+			}
+		}
+	case uri == "keel://backups/s3":
+		if s.s3Backup == nil {
+			text = encodeCompactLimited(map[string]any{
+				"enabled":    false,
+				"has_secret": false,
+				"objects":    []any{},
+			}, MaxToolResponseBytes)
+		} else {
+			status, sErr := s.s3Backup.S3Status(ctx)
+			err = sErr
+			if err == nil {
+				objs, oErr := s.s3Backup.ListS3Objects(ctx)
+				if oErr != nil || objs == nil {
+					objs = []any{}
+				}
+				payload := sanitizeS3Status(status)
+				payload["objects"] = objs
+				text = encodeCompactLimited(payload, MaxToolResponseBytes)
+			}
+		}
+	case uri == "keel://audit/verify":
+		if s.auditVerify == nil {
+			text = encodeCompactLimited(map[string]any{
+				"configured":             false,
+				"ok":                     false,
+				"total_events":           0,
+				"chained_events":         0,
+				"legacy_unhashed_events": 0,
+			}, MaxToolResponseBytes)
+		} else {
+			report, vErr := s.auditVerify.VerifyAuditChain()
+			err = vErr
+			if err == nil {
+				text = encodeCompactLimited(report, MaxToolResponseBytes)
 			}
 		}
 	case strings.HasPrefix(uri, "keel://sites/") && strings.HasSuffix(uri, "/access-stats"):
@@ -445,4 +494,39 @@ func currentlyFiringAlerts(events []model.AlertEvent) []model.AlertEvent {
 		}
 	}
 	return firing
+}
+
+func sanitizeS3Status(raw any) map[string]any {
+	v := toGenericJSON(raw)
+	src, ok := v.(map[string]any)
+	if !ok {
+		return map[string]any{"enabled": false, "has_secret": false}
+	}
+	out := make(map[string]any, len(src))
+	for k, val := range src {
+		lk := strings.ToLower(k)
+		if lk == "secret_key" || lk == "secret_access_key" || lk == "password" ||
+			lk == "token" || lk == "private_key" || (strings.Contains(lk, "secret") && lk != "has_secret" && lk != "secret_key_name") {
+			continue
+		}
+		if lk == "access_key_id" {
+			if s, isStr := val.(string); isStr {
+				out[k] = maskAccessKeyID(s)
+				continue
+			}
+		}
+		out[k] = val
+	}
+	return out
+}
+
+func maskAccessKeyID(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if len(id) <= 4 {
+		return "****"
+	}
+	return id[:4] + "****"
 }

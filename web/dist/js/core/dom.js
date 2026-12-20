@@ -1,6 +1,9 @@
 // Core DOM safety, overlay stack, clipboard registry, busy guard, and formatters.
 // Strict CSP: zero inline styles, zero inline event handlers, strict HTML escaping.
 
+import { createT } from '../i18n.js';
+import { icon } from '../icons.js';
+
 let idSeq = 0;
 export function nextID(prefix = 'k') {
   idSeq += 1;
@@ -90,33 +93,74 @@ let labels = {
   hourAgo: '{n} 小时前',
   dayAgo: '{n} 天前',
 };
+let domTranslator = null;
 
 export function setDOMLabels(next) {
   labels = { ...labels, ...next };
+}
+
+export function setDOMTranslator(fn) {
+  domTranslator = typeof fn === 'function' ? fn : null;
+}
+
+function activeDOMLang() {
+  if (typeof document !== 'undefined') {
+    const htmlLang = String(document.documentElement?.lang || '');
+    if (htmlLang.toLowerCase().startsWith('en')) return 'en';
+    if (htmlLang.toLowerCase().startsWith('zh')) return 'zh';
+  }
+  return 'zh';
+}
+
+function translateDOM(key, fallback) {
+  if (domTranslator) {
+    const out = domTranslator(key);
+    if (out && out !== key) return out;
+  }
+  const t = createT(activeDOMLang());
+  const out = t(key);
+  if (out && out !== key) return out;
+  return fallback;
 }
 
 function interpolate(tpl, vars = {}) {
   return String(tpl || '').replace(/\{(\w+)\}/g, (_, k) => (vars[k] !== undefined ? String(vars[k]) : `{${k}}`));
 }
 
-// === Toast Queue (deduplicated, capped at 4, hover pause, optional action) ===
+// === Platform keyboard shortcut label ===
+export function platformShortcut(key = 'K') {
+  const plat = typeof navigator !== 'undefined'
+    ? String(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || '')
+    : '';
+  const isApple = /mac|iphone|ipad|ipod/i.test(plat);
+  return isApple ? `\u2318${key}` : `Ctrl ${key}`;
+}
+
+// === Toast Queue (deduplicated, capped at 4, manual close button, sticky/8s errors) ===
 const recentToasts = new Map();
 const MAX_TOASTS = 4;
 
-export function toast(message, kind = 'ok', { duration = 3600, action = null } = {}) {
-  if (typeof document === 'undefined') return;
+export function dismissibleToast(message, kind = 'ok', opts = {}) {
+  if (typeof document === 'undefined') return null;
   const root = document.getElementById('toast-root');
-  if (!root) return;
+  if (!root) return null;
+
+  const isError = kind === 'error';
+  const sticky = Boolean(opts.sticky || opts.duration === 0);
+  const defaultDuration = isError ? 8000 : kind === 'warn' ? 5200 : 3600;
+  const duration = Number.isFinite(opts.duration) ? Number(opts.duration) : defaultDuration;
+  const leaveDelay = isError ? 4000 : 1800;
+  const action = opts.action || null;
 
   const text = String(message ?? '');
   const key = `${kind}:${text}`;
   const now = Date.now();
   const prev = recentToasts.get(key) || 0;
-  if (now - prev < 1800) return;
+  if (now - prev < 1800) return null;
   recentToasts.set(key, now);
   if (recentToasts.size > 64) {
-    for (const [k, t] of recentToasts.entries()) {
-      if (now - t > 10000) recentToasts.delete(k);
+    for (const [k, ts] of recentToasts.entries()) {
+      if (now - ts > 10000) recentToasts.delete(k);
     }
   }
 
@@ -125,12 +169,26 @@ export function toast(message, kind = 'ok', { duration = 3600, action = null } =
   }
 
   const node = document.createElement('div');
-  node.className = `toast ${kind}`;
-  node.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+  node.className = `toast ${kind}${sticky ? ' is-sticky' : ''}`;
+  node.setAttribute('role', isError ? 'alert' : 'status');
+  node.setAttribute('aria-live', isError ? 'assertive' : 'polite');
 
   const msgSpan = document.createElement('span');
+  msgSpan.className = 'toast-msg';
   msgSpan.textContent = text;
   node.appendChild(msgSpan);
+
+  let timer = null;
+  const clearTimer = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const dismiss = () => {
+    clearTimer();
+    node.remove();
+  };
 
   if (action && action.label && typeof action.onClick === 'function') {
     const actBtn = document.createElement('button');
@@ -138,18 +196,35 @@ export function toast(message, kind = 'ok', { duration = 3600, action = null } =
     actBtn.className = 'btn btn-sm btn-ghost';
     actBtn.textContent = action.label;
     actBtn.addEventListener('click', () => {
-      node.remove();
+      dismiss();
       action.onClick();
     });
     node.appendChild(actBtn);
   }
 
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'toast-close';
+  closeBtn.setAttribute('aria-label', labels.close);
+  closeBtn.textContent = '\u00d7';
+  closeBtn.addEventListener('click', dismiss);
+  node.appendChild(closeBtn);
+
   root.appendChild(node);
 
-  let timer = setTimeout(() => node.remove(), duration);
-  node.addEventListener('mouseenter', () => { clearTimeout(timer); });
-  node.addEventListener('mouseleave', () => { timer = setTimeout(() => node.remove(), 1800); });
+  if (!sticky && duration > 0) {
+    timer = setTimeout(dismiss, duration);
+    node.addEventListener('mouseenter', clearTimer);
+    node.addEventListener('mouseleave', () => {
+      clearTimer();
+      timer = setTimeout(dismiss, leaveDelay);
+    });
+  }
   return node;
+}
+
+export function toast(message, kind = 'ok', opts = {}) {
+  return dismissibleToast(message, kind, opts);
 }
 
 // === Double-submit button guard ===
@@ -199,6 +274,42 @@ export async function copyText(text) {
   throw new Error('clipboard unavailable');
 }
 
+function flashCopySuccess(btn, labelText) {
+  if (!btn) return;
+  if (btn._copyTimer) clearTimeout(btn._copyTimer);
+  if (btn._origHTML === undefined) btn._origHTML = btn.innerHTML;
+  btn.classList.add('btn-copy-ok');
+  btn.innerHTML = `${icon('check', 13)}${labelText ? `<span>${esc(labelText)}</span>` : ''}`;
+  btn._copyTimer = setTimeout(() => {
+    btn.classList.remove('btn-copy-ok');
+    if (btn._origHTML !== undefined) {
+      btn.innerHTML = btn._origHTML;
+      delete btn._origHTML;
+    }
+    delete btn._copyTimer;
+  }, 1800);
+}
+
+export function copyBtn(getText, label = '') {
+  const textLabel = label || labels.copy;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'btn btn-ghost btn-sm copy-btn';
+  btn.setAttribute('aria-label', textLabel);
+  btn.innerHTML = `${icon('copy', 13)}<span>${esc(textLabel)}</span>`;
+  btn.addEventListener('click', async () => {
+    try {
+      const value = typeof getText === 'function' ? getText() : String(getText ?? '');
+      await copyText(value);
+      flashCopySuccess(btn, translateDOM('common.copied', labels.copied));
+      toast(labels.copied, 'ok');
+    } catch {
+      toast(labels.copyFail, 'error');
+    }
+  });
+  return btn;
+}
+
 export function bindCopyHandlers(scope = document) {
   if (!scope || typeof scope.querySelectorAll !== 'function') return;
   scope.querySelectorAll('[data-copy-ref], [data-copy]').forEach((btn) => {
@@ -208,6 +319,7 @@ export function bindCopyHandlers(scope = document) {
       const text = btn.dataset.copyRef ? getCopyPayload(btn.dataset.copyRef) : btn.dataset.copy || '';
       try {
         await copyText(text);
+        flashCopySuccess(btn, btn.textContent?.trim() ? translateDOM('common.copied', labels.copied) : '');
         toast(labels.copied, 'ok');
       } catch {
         toast(labels.copyFail, 'error');
@@ -216,9 +328,220 @@ export function bindCopyHandlers(scope = document) {
   });
 }
 
+// === Unsaved-changes guard (beforeunload + router check hook) ===
+const unsavedGuards = new Set();
+
+export function hasUnsavedChanges() {
+  for (const fn of unsavedGuards) {
+    try {
+      if (fn()) return true;
+    } catch { /* ignore faulty guard */ }
+  }
+  return false;
+}
+
+export function useUnsavedGuard(isDirtyFn) {
+  const check = () => {
+    try {
+      return Boolean(typeof isDirtyFn === 'function' && isDirtyFn());
+    } catch {
+      return false;
+    }
+  };
+  const onBeforeUnload = (e) => {
+    if (!check()) return;
+    e.preventDefault();
+    e.returnValue = '';
+  };
+  unsavedGuards.add(check);
+  if (typeof window !== 'undefined') {
+    window.addEventListener('beforeunload', onBeforeUnload);
+  }
+  const cleanup = () => {
+    unsavedGuards.delete(check);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    }
+  };
+  return { check, cleanup, dispose: cleanup };
+}
+
+// === Inline form field error helper ===
+export function setFieldError(fieldEl, message = '') {
+  if (!fieldEl) return null;
+  const msg = String(message || '').trim();
+  const container = (typeof fieldEl.closest === 'function' && fieldEl.closest('.field')) || fieldEl.parentElement;
+  let errEl = container ? container.querySelector('.field-error[data-for-field]') : null;
+  if (fieldEl.id && container) {
+    errEl = container.querySelector(`.field-error[data-for-field="${fieldEl.id}"]`) || errEl;
+  }
+
+  if (!msg) {
+    fieldEl.removeAttribute('aria-invalid');
+    if (errEl) {
+      errEl.textContent = '';
+      errEl.hidden = true;
+    }
+    return null;
+  }
+
+  fieldEl.setAttribute('aria-invalid', 'true');
+  if (!errEl && container) {
+    errEl = document.createElement('div');
+    errEl.className = 'field-error';
+    errEl.setAttribute('role', 'alert');
+    errEl.dataset.forField = fieldEl.id || nextID('fe');
+    errEl.id = nextID('ferr');
+    container.appendChild(errEl);
+  }
+  if (errEl) {
+    if (!errEl.id) errEl.id = nextID('ferr');
+    errEl.textContent = msg;
+    errEl.hidden = false;
+    fieldEl.setAttribute('aria-describedby', errEl.id);
+  }
+  if (!fieldEl.dataset.errClearBound) {
+    fieldEl.dataset.errClearBound = '1';
+    const clearSelf = () => {
+      setFieldError(fieldEl, '');
+    };
+    fieldEl.addEventListener('input', clearSelf);
+    fieldEl.addEventListener('change', clearSelf);
+  }
+  return errEl;
+}
+
+// === Client-side sortable table helper (activates th.sortable) ===
+function parseComparable(val, sortType) {
+  if (val === null || val === undefined || val === '') return null;
+  if (sortType === 'number') {
+    const n = Number(String(val).replace(/[^0-9.+-]/g, ''));
+    return Number.isFinite(n) ? n : null;
+  }
+  if (sortType === 'date') {
+    const ts = typeof val === 'number' ? val : Date.parse(String(val));
+    return Number.isFinite(ts) ? ts : null;
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  return String(val).toLowerCase();
+}
+
+export function bindTableSort(tableEl, initialRows, renderRows, { initialKey = '', initialDir = 'asc' } = {}) {
+  if (!tableEl || typeof tableEl.querySelectorAll !== 'function') {
+    return { setRows: () => {}, getState: () => ({ key: initialKey, dir: initialDir }), sort: () => {}, destroy: () => {} };
+  }
+  let rows = Array.isArray(initialRows) ? [...initialRows] : [];
+  let sortKey = initialKey;
+  let sortDir = initialDir === 'desc' ? 'desc' : 'asc';
+  let sortType = '';
+
+  const headers = [...tableEl.querySelectorAll('th.sortable')];
+
+  const updateIndicators = () => {
+    for (const th of headers) {
+      const k = th.dataset.sort || th.dataset.sortKey || '';
+      const active = Boolean(sortKey && k === sortKey);
+      th.classList.toggle('sort-asc', active && sortDir === 'asc');
+      th.classList.toggle('sort-desc', active && sortDir === 'desc');
+      th.setAttribute('aria-sort', active ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
+    }
+  };
+
+  const applySort = () => {
+    if (!sortKey) {
+      renderRows([...rows], { key: '', dir: sortDir });
+      updateIndicators();
+      return;
+    }
+    const mult = sortDir === 'desc' ? -1 : 1;
+    const sorted = [...rows].sort((a, b) => {
+      const av = parseComparable(a?.[sortKey], sortType);
+      const bv = parseComparable(b?.[sortKey], sortType);
+      if (av === null && bv === null) return 0;
+      if (av === null) return 1;
+      if (bv === null) return -1;
+      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * mult;
+      return String(av).localeCompare(String(bv)) * mult;
+    });
+    updateIndicators();
+    renderRows(sorted, { key: sortKey, dir: sortDir });
+  };
+
+  const listeners = [];
+  for (const th of headers) {
+    const k = th.dataset.sort || th.dataset.sortKey || '';
+    if (!k) continue;
+    th.setAttribute('tabindex', '0');
+    th.setAttribute('role', 'button');
+    const trigger = () => {
+      if (sortKey === k) {
+        sortDir = sortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        sortKey = k;
+        sortDir = th.dataset.sortDefaultDir === 'desc' ? 'desc' : 'asc';
+      }
+      sortType = th.dataset.sortType || '';
+      applySort();
+    };
+    const onKey = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        trigger();
+      }
+    };
+    th.addEventListener('click', trigger);
+    th.addEventListener('keydown', onKey);
+    listeners.push([th, trigger, onKey]);
+  }
+
+  updateIndicators();
+
+  return {
+    setRows(nextRows) {
+      rows = Array.isArray(nextRows) ? [...nextRows] : [];
+      applySort();
+    },
+    sort(key, dir = 'asc', type = '') {
+      sortKey = key || '';
+      sortDir = dir === 'desc' ? 'desc' : 'asc';
+      sortType = type || '';
+      applySort();
+    },
+    getState() {
+      return { key: sortKey, dir: sortDir };
+    },
+    destroy() {
+      for (const [th, trigger, onKey] of listeners) {
+        th.removeEventListener('click', trigger);
+        th.removeEventListener('keydown', onKey);
+      }
+    },
+  };
+}
+
 // === Stacking Modal & Slide-Over Drawer Manager with Focus Trap & ARIA ===
 const overlayStack = [];
 const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function isVisibleFocusable(node) {
+  if (!node || node.hidden || node.disabled) return false;
+  if (typeof node.closest === 'function' && node.closest('[hidden], [inert]')) return false;
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const cs = window.getComputedStyle(node);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    if (cs.position === 'fixed') return true;
+  }
+  if (typeof node.getClientRects === 'function') {
+    return node.getClientRects().length > 0;
+  }
+  return node.offsetParent !== null;
+}
+
+function handleOverlayHashChange() {
+  if (overlayStack.length > 0) {
+    closeAllOverlays({ restoreFocus: false });
+  }
+}
 
 function handleGlobalOverlayKey(e) {
   if (overlayStack.length === 0) return;
@@ -230,7 +553,7 @@ function handleGlobalOverlayKey(e) {
     return;
   }
   if (e.key === 'Tab') {
-    const focusables = [...top.dialog.querySelectorAll(FOCUSABLE_SEL)].filter((n) => !n.hidden && n.offsetParent !== null);
+    const focusables = [...top.dialog.querySelectorAll(FOCUSABLE_SEL)].filter(isVisibleFocusable);
     if (focusables.length === 0) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
@@ -256,7 +579,7 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
   backdrop.innerHTML = `<div class="modal${drawer ? ' drawer' : ''} ${sizeCls}" role="dialog" aria-modal="true" aria-labelledby="${titleID}">
     <div class="modal-head">
       <h2 class="modal-title" id="${titleID}">${esc(title)}</h2>
-      <button type="button" class="btn btn-ghost btn-icon sm" data-overlay-close aria-label="${esc(labels.close)}">✕</button>
+      <button type="button" class="btn btn-ghost btn-icon sm" data-overlay-close aria-label="${esc(labels.close)}">\u00d7</button>
     </div>
     <div class="modal-body">${bodyHTML}</div>
     ${footerHTML ? `<div class="modal-foot">${footerHTML}</div>` : ''}
@@ -268,7 +591,7 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
   const entry = {
     backdrop,
     dialog,
-    close() {
+    close({ restoreFocus = true } = {}) {
       if (closed) return;
       closed = true;
       const idx = overlayStack.indexOf(entry);
@@ -277,9 +600,12 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
       if (overlayStack.length === 0) {
         document.body.classList.remove('has-overlay');
         document.removeEventListener('keydown', handleGlobalOverlayKey, true);
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('hashchange', handleOverlayHashChange);
+        }
       }
       if (typeof onClose === 'function') onClose();
-      if (prevFocus && typeof prevFocus.focus === 'function') {
+      if (restoreFocus && prevFocus && typeof prevFocus.focus === 'function') {
         try { prevFocus.focus(); } catch { /* ignore detached focus target */ }
       }
     },
@@ -288,6 +614,9 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
   if (overlayStack.length === 0) {
     document.body.classList.add('has-overlay');
     document.addEventListener('keydown', handleGlobalOverlayKey, true);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('hashchange', handleOverlayHashChange);
+    }
   }
   overlayStack.push(entry);
   root.appendChild(backdrop);
@@ -320,8 +649,104 @@ export function hasOpenOverlay() {
   return overlayStack.length > 0;
 }
 
-export function closeTopOverlay() {
-  if (overlayStack.length > 0) overlayStack[overlayStack.length - 1].close();
+export function closeTopOverlay(opts) {
+  if (overlayStack.length > 0) overlayStack[overlayStack.length - 1].close(opts);
+}
+
+export function closeAllOverlays(opts = { restoreFocus: false }) {
+  const snapshot = [...overlayStack].reverse();
+  for (const entry of snapshot) {
+    entry.close(opts);
+  }
+}
+
+// === Real <form>-backed modal supporting Enter submit, inline field errors, and busy guard ===
+export function formModal({
+  title,
+  body = '',
+  bodyHTML = '',
+  submitLabel,
+  cancelLabel,
+  size = 'md',
+  drawer = false,
+  danger = false,
+  initialFocus = null,
+  onSubmit = null,
+  onOpen = null,
+  onClose = null,
+} = {}) {
+  const content = body !== '' ? body : bodyHTML;
+  const isStringBody = typeof content === 'string';
+  const formID = nextID('fm');
+  const errID = nextID('fm_err');
+  const wrappedBody = `<form id="${formID}" novalidate>
+    <div data-fm-body>${isStringBody ? content : ''}</div>
+    <div class="field-error" id="${errID}" role="alert" hidden></div>
+    <div class="modal-foot form-modal-actions">
+      <button type="button" class="btn" data-fm-cancel>${esc(cancelLabel || labels.cancel)}</button>
+      <button type="submit" class="btn ${danger ? 'btn-danger-solid' : 'btn-primary'}" data-fm-submit>${esc(submitLabel || labels.confirm)}</button>
+    </div>
+  </form>`;
+
+  return openOverlay({
+    title,
+    size,
+    drawer,
+    bodyHTML: wrappedBody,
+    initialFocus,
+    onClose,
+    onMount: (backdrop, close) => {
+      const form = backdrop.querySelector(`#${formID}`);
+      const slot = form?.querySelector('[data-fm-body]');
+      const formErr = form?.querySelector(`#${errID}`);
+      const cancelBtn = form?.querySelector('[data-fm-cancel]');
+      const submitBtn = form?.querySelector('[data-fm-submit]');
+
+      if (slot && !isStringBody && content) {
+        const nodes = Array.isArray(content) ? content : [content];
+        for (const n of nodes) {
+          if (n) slot.appendChild(typeof n === 'string' ? document.createTextNode(n) : n);
+        }
+        bindCopyHandlers(slot);
+      }
+
+      cancelBtn?.addEventListener('click', () => close());
+
+      const clearAllErrors = () => {
+        if (formErr) {
+          formErr.textContent = '';
+          formErr.hidden = true;
+        }
+        form?.querySelectorAll('[aria-invalid="true"]').forEach((n) => setFieldError(n, ''));
+      };
+
+      form?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!submitBtn || typeof onSubmit !== 'function') {
+          close();
+          return;
+        }
+        clearAllErrors();
+        withBusy(submitBtn, async () => {
+          try {
+            const formData = new FormData(form);
+            const values = Object.fromEntries(formData.entries());
+            const res = await onSubmit({ form, formData, values, close, setFieldError });
+            if (res !== false) close();
+          } catch (err) {
+            if (formErr) {
+              formErr.textContent = err?.message || String(err || 'Error');
+              formErr.hidden = false;
+            }
+          }
+        });
+      });
+
+      if (typeof onOpen === 'function') {
+        onOpen({ form, backdrop, close, setFieldError });
+      }
+    },
+  });
 }
 
 export function confirmDialog({
@@ -509,21 +934,28 @@ export function cronHumanize(expr, lang = 'zh') {
 }
 
 export function badgeForRisk(risk) {
-  if (risk === 'high') return '<span class="badge danger">HIGH</span>';
-  if (risk === 'low') return '<span class="badge ok">LOW</span>';
-  return '<span class="badge warn">MEDIUM</span>';
+  const r = String(risk || 'medium').toLowerCase();
+  if (r === 'high') {
+    return `<span class="badge danger">${esc(translateDOM('risk.high', 'HIGH'))}</span>`;
+  }
+  if (r === 'low') {
+    return `<span class="badge ok">${esc(translateDOM('risk.low', 'LOW'))}</span>`;
+  }
+  return `<span class="badge warn">${esc(translateDOM('risk.medium', 'MEDIUM'))}</span>`;
 }
 
 export function badgeForStatus(status) {
-  const s = String(status || '').toLowerCase();
-  if (['applied', 'running', 'active', 'ok', 'healthy', 'enabled', 'valid'].includes(s)) {
-    return `<span class="badge ok">${esc(status)}</span>`;
+  const raw = String(status || '').trim();
+  const s = raw.toLowerCase().replace(/[\s-]+/g, '_');
+  const label = raw ? translateDOM(`status.${s}`, raw) : '-';
+  if (['applied', 'running', 'active', 'ok', 'healthy', 'enabled', 'valid', 'up', 'ready', 'verified', 'approved', 'resolved', 'connected'].includes(s)) {
+    return `<span class="badge ok">${esc(label)}</span>`;
   }
-  if (['pending', 'declared', 'warning', 'warn', 'expiring', 'drifted'].includes(s)) {
-    return `<span class="badge warn">${esc(status)}</span>`;
+  if (['pending', 'declared', 'warning', 'warn', 'expiring', 'drifted', 'issuing', 'restarting', 'paused', 'reconnecting'].includes(s)) {
+    return `<span class="badge warn">${esc(label)}</span>`;
   }
-  if (['failed', 'error', 'denied', 'unhealthy', 'critical', 'expired'].includes(s)) {
-    return `<span class="badge danger">${esc(status)}</span>`;
+  if (['failed', 'error', 'denied', 'unhealthy', 'critical', 'expired', 'firing', 'down', 'tampered', 'dead', 'rejected'].includes(s)) {
+    return `<span class="badge danger">${esc(label)}</span>`;
   }
-  return `<span class="badge">${esc(status || '-')}</span>`;
+  return `<span class="badge">${esc(label)}</span>`;
 }

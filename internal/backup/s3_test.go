@@ -447,3 +447,203 @@ type errRoundTripper struct{ err error }
 func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, e.err
 }
+
+func TestS3RoundTripRestoreAndErrors(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+
+	// 1. ErrS3NotConfigured when disabled / missing config / missing secret.
+	if err := m.TestS3Connection(context.Background(), nil); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("expected ErrS3NotConfigured when unconfigured, got %v", err)
+	}
+	if _, err := m.ListS3Archives(context.Background(), nil); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("expected ErrS3NotConfigured on list when unconfigured, got %v", err)
+	}
+
+	var mu sync.Mutex
+	objs := map[string][]byte{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/rt-bucket/")
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.Method {
+		case http.MethodPut:
+			b, _ := io.ReadAll(r.Body)
+			objs[key] = b
+			w.Header().Set("ETag", `"rt-etag"`)
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			data, ok := objs[key]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`<Error><Code>NoSuchKey</Code><Message>not found</Message></Error>`))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+		case http.MethodDelete:
+			delete(objs, key)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := S3Config{
+		Endpoint:          srv.URL,
+		Region:            "us-east-1",
+		Bucket:            "rt-bucket",
+		Prefix:            "keel/rt",
+		AccessKeyID:       "AKIA_RT",
+		SecretKeyName:     "s3_rt_secret",
+		UsePathStyle:      true,
+		Enabled:           true,
+		AutoUploadS3:      true,
+		AllowInsecureHTTP: true,
+	}
+	if _, err := m.SaveS3Config(cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Missing vault secret yields ErrS3NotConfigured.
+	if _, _, _, _, err := m.DownloadS3ArchiveToFile(context.Background(), "keel/rt/a.tar.gz", srv.Client()); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("expected ErrS3NotConfigured for missing secret, got %v", err)
+	}
+
+	if err := st.SetSecret("s3_rt_secret", "RT_SECRET_KEY"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Disabled config yields ErrS3NotConfigured even with secret present.
+	disabledCfg := cfg
+	disabledCfg.Enabled = false
+	if _, err := m.SaveS3Config(disabledCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteS3Object(context.Background(), "keel/rt/a.tar.gz", srv.Client()); !errors.Is(err, ErrS3NotConfigured) {
+		t.Fatalf("expected ErrS3NotConfigured when disabled, got %v", err)
+	}
+	if _, err := m.SaveS3Config(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. GetObject & DeleteObject key validation (prefix, traversal, backslash).
+	cl, err := NewS3Client(cfg, "RT_SECRET_KEY", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", "other/prefix.tar.gz", "keel/rt/../secret", `keel/rt\bad`, "/keel/rt/abs.tar.gz", "keel/rt/"} {
+		var buf bytes.Buffer
+		if _, err := cl.GetObject(context.Background(), bad, &buf, 1024); !errors.Is(err, ErrInvalidS3Key) {
+			t.Fatalf("GetObject(%q): expected ErrInvalidS3Key, got %v", bad, err)
+		}
+		if err := cl.DeleteObject(context.Background(), bad); !errors.Is(err, ErrInvalidS3Key) {
+			t.Fatalf("DeleteObject(%q): expected ErrInvalidS3Key, got %v", bad, err)
+		}
+	}
+
+	// 3. Seed site, run plaintext backup, upload to S3, test GetObject + maxBytes.
+	if _, err := st.AtomicWrite("sites/alpha.json", `{"name":"alpha","domains":["alpha.example.com"]}`, store.WriteMeta{Target: "sites/alpha.json"}); err != nil {
+		t.Fatal(err)
+	}
+	plainCfg := cfg
+	plainCfg.AutoUploadS3 = false
+	_, _ = m.SaveS3Config(plainCfg)
+	arch, err := m.RunBackup("", "pol-default", "tester", "unit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uploaded, err := m.UploadArchiveToS3(context.Background(), arch.ID, srv.Client())
+	if err != nil {
+		t.Fatalf("UploadArchiveToS3: %v", err)
+	}
+
+	var outBuf bytes.Buffer
+	gotN, err := m.DownloadS3Archive(context.Background(), uploaded.Key, &outBuf, 0, srv.Client())
+	if err != nil || gotN != uploaded.Size {
+		t.Fatalf("DownloadS3Archive: n=%d want=%d err=%v", gotN, uploaded.Size, err)
+	}
+	outBuf.Reset()
+	if _, err := cl.GetObject(context.Background(), uploaded.Key, &outBuf, 4); err == nil {
+		t.Fatal("expected maxBytes error on GetObject")
+	}
+
+	// 4. RestoreFromS3WithOptions: dry-run does not restore mutated file; live restore restores it.
+	if _, err := st.AtomicWrite("sites/alpha.json", `{"name":"alpha","domains":["mutated.example.com"]}`, store.WriteMeta{Target: "sites/alpha.json"}); err != nil {
+		t.Fatal(err)
+	}
+	dryRes, err := m.RestoreFromS3WithOptions(context.Background(), uploaded.Key, "", true, "tester", "unit", srv.Client())
+	if err != nil || !dryRes.DryRun || dryRes.FileCount == 0 || dryRes.SafetyArchive != nil {
+		t.Fatalf("dry-run restore unexpected: res=%+v err=%v", dryRes, err)
+	}
+	mutated, _ := st.ReadFile("sites/alpha.json")
+	if !strings.Contains(mutated, "mutated.example.com") {
+		t.Fatal("dry-run restore must not modify disk")
+	}
+
+	liveRes, err := m.RestoreFromS3WithOptions(context.Background(), uploaded.Key, "", false, "tester", "unit", srv.Client())
+	if err != nil || liveRes.DryRun || liveRes.Restored == 0 || liveRes.SafetyArchive == nil {
+		t.Fatalf("live restore unexpected: res=%+v err=%v", liveRes, err)
+	}
+	restored, _ := st.ReadFile("sites/alpha.json")
+	if !strings.Contains(restored, "alpha.example.com") {
+		t.Fatalf("expected restored site config, got %s", restored)
+	}
+
+	// 5. Encrypted KEELENC2 archive round-trip via S3.
+	encArch, err := m.RunBackup("Pass!2026", "pol-default", "tester", "unit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encObj, err := m.UploadArchiveToS3(context.Background(), encArch.ID, srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	encRes, err := m.RestoreFromS3WithOptions(context.Background(), encObj.Key, "Pass!2026", true, "tester", "unit", srv.Client())
+	if err != nil || !encRes.Encrypted || encRes.FileCount == 0 {
+		t.Fatalf("encrypted S3 dry-run restore failed: res=%+v err=%v", encRes, err)
+	}
+
+	// 6. DeleteS3Object removes remote key cleanly.
+	if err := m.DeleteS3Object(context.Background(), uploaded.Key, srv.Client()); err != nil {
+		t.Fatalf("DeleteS3Object: %v", err)
+	}
+	if _, err := m.DownloadS3Archive(context.Background(), uploaded.Key, io.Discard, 0, srv.Client()); err == nil {
+		t.Fatal("expected 404 after DeleteS3Object")
+	}
+
+	// 7. Reject corrupt/unsupported remote archive format and ensure no .s3-dl-*.tmp leak.
+	mu.Lock()
+	objs["keel/rt/corrupt.tar.gz"] = []byte("not-a-gzip")
+	mu.Unlock()
+	if _, err := m.RestoreFromS3WithOptions(context.Background(), "keel/rt/corrupt.tar.gz", "", true, "tester", "unit", srv.Client()); err == nil {
+		t.Fatal("expected error on unsupported S3 archive format")
+	}
+	archDir, _ := st.SafePath("backups/archives")
+	entries, _ := os.ReadDir(archDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".s3-dl-") {
+			t.Fatalf("temp file leaked: %s", e.Name())
+		}
+	}
+
+	// 8. AutoUploadS3 enabled + unreachable endpoint does NOT fail local RunBackup.
+	badAutoCfg := cfg
+	badAutoCfg.Endpoint = "http://127.0.0.1:1"
+	badAutoCfg.AutoUploadS3 = true
+	if _, err := m.SaveS3Config(badAutoCfg); err != nil {
+		t.Fatal(err)
+	}
+	localArch, err := m.RunBackup("", "pol-default", "tester", "unit")
+	if err != nil || localArch.ID == "" {
+		t.Fatalf("RunBackup must succeed even when best-effort AutoUploadS3 fails: arch=%+v err=%v", localArch, err)
+	}
+	events, _ := st.ListAudit(10, "backup.s3_auto_upload")
+	if len(events) == 0 || events[0].Status != "error" {
+		t.Fatalf("expected backup.s3_auto_upload error audit event, got %+v", events)
+	}
+}

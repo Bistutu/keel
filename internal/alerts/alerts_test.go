@@ -506,3 +506,79 @@ func TestNewAlertChannelsPayloadsSignaturesAndErrors(t *testing.T) {
 		t.Fatalf("expected secret and sign redacted, got %q", res.Error)
 	}
 }
+
+func TestProbeDownRuleAndIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+	eng, err := New(Options{
+		DataDir: t.TempDir(),
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rules := []Rule{
+		{ID: "p-any", Name: "Any Probe Down", Type: TypeProbeDown, Severity: "critical", Enabled: true},
+		{ID: "p-star", Name: "Star Probe Down", Type: TypeProbeDown, Target: "*", Severity: "warning", Enabled: true},
+		{ID: "p-api", Name: "API Probe Down", Type: TypeProbeDown, Target: "prb-api", Severity: "critical", Enabled: true},
+		{ID: "p-db", Name: "DB Probe Down", Type: TypeProbeDown, Target: "prb-db", Severity: "warning", Enabled: true},
+		{ID: "cpu-hi", Name: "High CPU", Type: TypeCPUHigh, Threshold: 80, Severity: "warning", Enabled: true},
+		{ID: "bk-fail", Name: "Backup Failed", Type: TypeBackupFailed, Severity: "critical", Enabled: true},
+	}
+	for _, r := range rules {
+		if _, err := eng.SaveRule(r); err != nil {
+			t.Fatalf("SaveRule(%s): %v", r.ID, err)
+		}
+	}
+
+	ctx := context.Background()
+	// Fire cpu_high and backup_failed first.
+	if _, err := eng.EvaluateTypes(ctx, Snapshot{CPU: 95}, map[string]bool{TypeCPUHigh: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.EvaluateTypes(ctx, Snapshot{BackupFailed: true}, map[string]bool{TypeBackupFailed: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Probe prb-api goes down: p-any, p-star, p-api fire; p-db stays clear; cpu-hi and bk-fail remain firing.
+	evs, err := eng.EvaluateTypes(ctx, Snapshot{DownProbes: []string{"prb-api"}}, map[string]bool{TypeProbeDown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := make(map[string]Event, len(evs))
+	for _, ev := range evs {
+		fired[ev.RuleID] = ev
+	}
+	for _, id := range []string{"p-any", "p-star", "p-api"} {
+		ev, ok := fired[id]
+		if !ok || ev.Status != "firing" || !strings.Contains(ev.Message, "prb-api") {
+			t.Fatalf("expected %s firing mentioning prb-api, got %+v ok=%v", id, ev, ok)
+		}
+	}
+	if _, ok := fired["p-db"]; ok {
+		t.Fatalf("expected p-db not to fire, got %+v", fired["p-db"])
+	}
+	st := eng.State()
+	if !st["cpu-hi"].Firing || !st["bk-fail"].Firing {
+		t.Fatalf("expected cpu-hi and bk-fail to remain firing, got %+v", st)
+	}
+
+	// Recovery resolves p-any, p-star, p-api without touching cpu-hi or bk-fail.
+	evs, err = eng.EvaluateTypes(ctx, Snapshot{DownProbes: nil}, map[string]bool{TypeProbeDown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved := make(map[string]Event, len(evs))
+	for _, ev := range evs {
+		resolved[ev.RuleID] = ev
+	}
+	for _, id := range []string{"p-any", "p-star", "p-api"} {
+		if ev, ok := resolved[id]; !ok || ev.Status != "resolved" {
+			t.Fatalf("expected %s resolved, got %+v ok=%v", id, ev, ok)
+		}
+	}
+	st = eng.State()
+	if !st["cpu-hi"].Firing || !st["bk-fail"].Firing {
+		t.Fatalf("expected cpu-hi and bk-fail still firing after probe recovery, got %+v", st)
+	}
+}

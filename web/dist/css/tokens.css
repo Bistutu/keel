@@ -1,4 +1,4 @@
-/* Keel v1.0.1 Design Tokens — Minimalist Zinc + Crisp Teal (WCAG AA) */
+/* Keel v1.3.0 Design Tokens — Minimalist Zinc + Crisp Teal (WCAG AA) */
 /* Strict CSP: zero external fonts/CDNs, zero inline styles required. */
 
 :root {
@@ -15,28 +15,35 @@
   /* Hairline Borders */
   --border: rgba(15, 23, 42, 0.07);
   --border-strong: rgba(15, 23, 42, 0.13);
-  --border-focus: #0d9488;
+  --border-focus: #0f766e;
 
-  /* Typography Contrast (>= 4.5:1 on --surface and --surface-2) */
+  /* Typography Contrast (>= 4.5:1 on --surface, --surface-2, and --surface-3) */
   --text: #09090b;
   --text-muted: #52525b;
   --text-subtle: #63636e;
 
-  /* Brand Accent (Crisp Teal) */
-  --accent: #0d9488;
-  --accent-text: #0f766e;
-  --accent-hover: #0f766e;
-  --accent-soft: rgba(13, 148, 136, 0.10);
+  /* Brand Accent (Crisp Teal — WCAG AA 5.47:1 with white text) */
+  --accent: #0f766e;
+  --accent-text: #115e59;
+  --accent-hover: #115e59;
+  --accent-soft: rgba(15, 118, 110, 0.10);
   --accent-fg: #ffffff;
+  --btn-primary-spinner-track: rgba(255, 255, 255, 0.35);
+  --shadow-accent: 0 1px 2px rgba(15, 118, 110, 0.25);
+  --shadow-accent-hover: 0 3px 8px rgba(15, 118, 110, 0.30);
 
   /* Semantic Status Colors (WCAG AA foreground contrast) */
   --ok: #047857;
   --ok-soft: rgba(4, 120, 87, 0.10);
-  --warn: #b45309;
-  --warn-soft: rgba(180, 83, 9, 0.11);
+  --warn: #92400e;
+  --warn-soft: rgba(146, 64, 14, 0.11);
   --danger: #b91c1c;
+  --danger-solid: #b91c1c;
+  --danger-solid-hover: #991b1b;
+  --danger-fg: #ffffff;
   --danger-soft: rgba(185, 28, 28, 0.10);
   --danger-border: rgba(185, 28, 28, 0.35);
+  --danger-track: rgba(185, 28, 28, 0.16);
   --info: #1d4ed8;
   --info-soft: rgba(29, 78, 216, 0.10);
 
@@ -49,11 +56,17 @@
   --diff-hunk-fg: #1d4ed8;
   --diff-fold-bg: #f4f4f5;
 
+  /* QR Surface (must remain high-contrast white for scanners) */
+  --qr-bg: #ffffff;
+
   /* Terminal Surface (intentionally dark across both themes) */
   --term-bg: #0c0c0f;
   --term-fg: #e4e4e7;
-  --term-muted: #8a8a93;
+  --term-muted: #9ca3af;
   --term-border: rgba(255, 255, 255, 0.10);
+  --term-line-border: rgba(255, 255, 255, 0.04);
+  --log-mark-bg: rgba(251, 191, 36, 0.28);
+  --log-mark-fg: #fef3c7;
   --ansi-black: #52525b;
   --ansi-red: #f87171;
   --ansi-green: #34d399;
@@ -62,9 +75,17 @@
   --ansi-magenta: #c084fc;
   --ansi-cyan: #2dd4bf;
   --ansi-white: #f4f4f5;
+  --ansi-bg-black: rgba(82, 82, 91, 0.45);
+  --ansi-bg-red: rgba(248, 113, 113, 0.25);
+  --ansi-bg-green: rgba(52, 211, 153, 0.22);
+  --ansi-bg-yellow: rgba(251, 191, 36, 0.22);
+  --ansi-bg-blue: rgba(96, 165, 250, 0.24);
+  --ansi-bg-magenta: rgba(192, 132, 252, 0.24);
+  --ansi-bg-cyan: rgba(45, 212, 191, 0.22);
+  --ansi-bg-white: rgba(244, 244, 245, 0.22);
 
   /* Chart Series */
-  --chart-1: #0d9488;
+  --chart-1: #0f766e;
   --chart-2: #2563eb;
   --chart-3: #d97706;
   --chart-4: #dc2626;
@@ -86,15 +107,15 @@
   --space-4: 16px;
   --space-5: 20px;
   --space-6: 24px;
-  --topbar-h: 52px;
-  --sidebar-w: 244px;
-  --sidebar-rail-w: 58px;
+  --topbar-h: 50px;
+  --sidebar-w: 236px;
+  --sidebar-rail-w: 56px;
   --content-max: 1280px;
 
   /* Radii */
   --radius-xs: 6px;
   --radius-sm: 8px;
-  --radius: 14px;
+  --radius: 12px;
   --radius-lg: 16px;
   --radius-pill: 999px;
 
@@ -106,6 +127,7 @@
   /* Z-index Scale */
   --z-topbar: 20;
   --z-sidebar: 30;
+  --z-popover: 60;
   --z-scrim: 70;
   --z-drawer-nav: 80;
   --z-overlay: 90;
@@ -137,13 +159,13 @@
 
   /* Hairline Borders */
   --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.15);
+  --border-strong: rgba(255, 255, 255, 0.16);
   --border-focus: #14b8a6;
 
-  /* Typography Contrast (>= 4.5:1 on --surface and --surface-2) */
+  /* Typography Contrast (>= 5.7:1 on --surface-3) */
   --text: #f4f4f5;
-  --text-muted: #a1a1aa;
-  --text-subtle: #8b8b95;
+  --text-muted: #d4d4d8;
+  --text-subtle: #9ca3af;
 
   /* Brand Accent (Crisp Teal — dark tuned) */
   --accent: #14b8a6;
@@ -151,15 +173,22 @@
   --accent-hover: #2dd4bf;
   --accent-soft: rgba(20, 184, 166, 0.14);
   --accent-fg: #04201c;
+  --btn-primary-spinner-track: rgba(4, 32, 28, 0.30);
+  --shadow-accent: 0 1px 2px rgba(20, 184, 166, 0.25);
+  --shadow-accent-hover: 0 3px 10px rgba(20, 184, 166, 0.35);
 
-  /* Semantic Status Colors */
+  /* Semantic Status Colors (solid danger keeps 4.83:1 with #fff; text tokens stay bright) */
   --ok: #34d399;
   --ok-soft: rgba(52, 211, 153, 0.13);
   --warn: #fbbf24;
   --warn-soft: rgba(251, 191, 36, 0.14);
   --danger: #f87171;
-  --danger-soft: rgba(248, 113, 113, 0.13);
-  --danger-border: rgba(248, 113, 113, 0.42);
+  --danger-solid: #dc2626;
+  --danger-solid-hover: #b91c1c;
+  --danger-fg: #ffffff;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.45);
+  --danger-track: rgba(248, 113, 113, 0.20);
   --info: #60a5fa;
   --info-soft: rgba(96, 165, 250, 0.13);
 

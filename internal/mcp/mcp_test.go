@@ -1164,14 +1164,14 @@ func TestMCPResourcesParityAndRedaction(t *testing.T) {
 	srv, _, pr, rt := setupTestMCP(t)
 	ro := auth.Identity{Scope: model.ScopeReadOnly}
 
-	// Verify exact counts: 10 static resources, 6 URI templates.
+	// Verify exact counts: 13 static resources, 6 URI templates.
 	rl, _ := srv.Dispatch([]byte(`{"jsonrpc":"2.0","id":1,"method":"resources/list"}`), ro)
 	if rl.Error != nil {
 		t.Fatalf("resources/list error: %+v", rl.Error)
 	}
 	resList := rl.Result.(map[string]any)["resources"].([]resourceDef)
-	if len(resList) != 10 {
-		t.Fatalf("resources/list count = %d, want 10", len(resList))
+	if len(resList) != 13 {
+		t.Fatalf("resources/list count = %d, want 13", len(resList))
 	}
 
 	tl, _ := srv.Dispatch([]byte(`{"jsonrpc":"2.0","id":2,"method":"resources/templates/list"}`), ro)
@@ -1364,5 +1364,136 @@ func TestMCPProposeChangePlansV2(t *testing.T) {
 	// Invalid Plans v2 payload is rejected cleanly via plans validation.
 	if txt, isErr := callToolJSON(t, srv, po, "keel_propose_change", `{"title":"bad host","resource_type":"hosts","action":"create","payload":{"ip":"not-an-ip","hostnames":["x.local"]}}`); !isErr {
 		t.Fatalf("expected invalid hosts IP rejection, got %s", txt)
+	}
+}
+
+type mockProbesProvider struct{ fail bool }
+
+func (m mockProbesProvider) ListStatuses(context.Context) (any, error) {
+	if m.fail {
+		return nil, errors.New("probes unavailable")
+	}
+	return []map[string]any{{
+		"target":      map[string]any{"id": "p1", "name": "API", "type": "http"},
+		"state":       "up",
+		"uptime_pct":  99.5,
+		"last_result": map[string]any{"latency_ms": 18, "tls_days_left": 45},
+	}}, nil
+}
+
+type mockAuditVerifyProvider struct{ fail bool }
+
+func (m mockAuditVerifyProvider) VerifyAuditChain() (any, error) {
+	if m.fail {
+		return nil, errors.New("verify failed")
+	}
+	return map[string]any{
+		"ok":                     true,
+		"total_events":           12,
+		"chained_events":         10,
+		"legacy_unhashed_events": 2,
+		"head_hash":              "abcdef123456",
+	}, nil
+}
+
+type mockS3BackupProvider struct{ fail bool }
+
+func (m mockS3BackupProvider) S3Status(context.Context) (any, error) {
+	if m.fail {
+		return nil, errors.New("s3 status failed")
+	}
+	return map[string]any{
+		"enabled":         true,
+		"auto_upload_s3":  true,
+		"bucket":          "keel-backups",
+		"region":          "us-west-2",
+		"access_key_id":   "AKIA1234567890EXAMPLE",
+		"secret_key_name": "s3_secret_key",
+		"secret_key":      "RAW-SECRET-DO-NOT-LEAK",
+		"has_secret":      true,
+	}, nil
+}
+
+func (m mockS3BackupProvider) ListS3Objects(context.Context) (any, error) {
+	if m.fail {
+		return nil, errors.New("s3 list failed")
+	}
+	return []map[string]any{{"key": "keel/daily.tar.gz", "size": 2048}}, nil
+}
+
+func TestMCPWave1ProbesS3AndAuditVerify(t *testing.T) {
+	srv, _, _, _ := setupTestMCP(t)
+	ro := auth.Identity{Scope: model.ScopeReadOnly}
+
+	readRes := func(uri string, caller auth.Identity) (rpcResponse, string) {
+		req := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":%q}}`, uri)
+		r, _ := srv.Dispatch([]byte(req), caller)
+		if r.Error != nil {
+			return r, ""
+		}
+		contents := r.Result.(map[string]any)["contents"].([]map[string]any)
+		return r, contents[0]["text"].(string)
+	}
+
+	// Enforce read_only scope on all 3 new resources.
+	for _, uri := range []string{"keel://probes", "keel://backups/s3", "keel://audit/verify"} {
+		if r, _ := readRes(uri, auth.Identity{Scope: ""}); r.Error == nil || r.Error.Code != -32001 {
+			t.Errorf("empty scope on %s: expected -32001, got %+v", uri, r.Error)
+		}
+	}
+
+	// Nil-safe empty JSON fallbacks.
+	for _, tc := range []struct {
+		uri  string
+		want string
+	}{
+		{"keel://probes", `"targets":[]`},
+		{"keel://backups/s3", `"enabled":false`},
+		{"keel://audit/verify", `"configured":false`},
+	} {
+		r, txt := readRes(tc.uri, ro)
+		if r.Error != nil || !strings.Contains(txt, tc.want) {
+			t.Fatalf("nil fallback %s: err=%+v txt=%s want=%q", tc.uri, r.Error, txt, tc.want)
+		}
+	}
+
+	// Attach mocks and assert content + credential masking.
+	srv.SetProbes(mockProbesProvider{})
+	srv.SetAuditVerify(mockAuditVerifyProvider{})
+	srv.SetS3Backup(mockS3BackupProvider{})
+
+	for _, tc := range []struct {
+		uri       string
+		mustHave  []string
+		mustAvoid []string
+	}{
+		{"keel://probes", []string{`"p1"`, `"API"`, `"up"`, `"uptime_pct":99.5`, `"tls_days_left":45`}, nil},
+		{"keel://backups/s3", []string{`"enabled":true`, `"auto_upload_s3":true`, `"keel-backups"`, `"AKIA****"`, `"s3_secret_key"`, `"has_secret":true`, `"keel/daily.tar.gz"`}, []string{"AKIA1234567890EXAMPLE", "RAW-SECRET-DO-NOT-LEAK"}},
+		{"keel://audit/verify", []string{`"ok":true`, `"total_events":12`, `"chained_events":10`, `"head_hash":"abcdef123456"`}, nil},
+	} {
+		r, txt := readRes(tc.uri, ro)
+		if r.Error != nil {
+			t.Fatalf("%s failed: %+v", tc.uri, r.Error)
+		}
+		for _, want := range tc.mustHave {
+			if !strings.Contains(txt, want) {
+				t.Errorf("%s missing %q in %s", tc.uri, want, txt)
+			}
+		}
+		for _, bad := range tc.mustAvoid {
+			if strings.Contains(txt, bad) {
+				t.Errorf("%s leaked %q in %s", tc.uri, bad, txt)
+			}
+		}
+	}
+
+	// Provider error paths return -32603.
+	srv.SetProbes(mockProbesProvider{fail: true})
+	srv.SetAuditVerify(mockAuditVerifyProvider{fail: true})
+	srv.SetS3Backup(mockS3BackupProvider{fail: true})
+	for _, uri := range []string{"keel://probes", "keel://backups/s3", "keel://audit/verify"} {
+		if r, _ := readRes(uri, ro); r.Error == nil || r.Error.Code != -32603 {
+			t.Errorf("error path %s: expected -32603, got %+v", uri, r.Error)
+		}
 	}
 }

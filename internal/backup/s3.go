@@ -24,15 +24,21 @@ import (
 )
 
 const (
-	s3ConfigRelPath    = "backup/s3.json"
-	s3DefaultRegion    = "us-east-1"
-	s3EmptyPayloadHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-	s3MaxListPages     = 50
-	s3MaxXMLBytes      = 4 << 20 // 4 MiB
-	s3MaxErrBodyBytes  = 4096
+	s3ConfigRelPath           = "backup/s3.json"
+	s3DefaultRegion           = "us-east-1"
+	s3EmptyPayloadHash        = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	s3MaxListPages            = 50
+	s3MaxXMLBytes             = 4 << 20 // 4 MiB
+	s3MaxErrBodyBytes         = 4096
+	s3DefaultMaxDownloadBytes = 512 << 20 // 512 MiB
 )
 
 var (
+	// ErrS3NotConfigured indicates S3 is disabled, incomplete, or missing its vault secret (HTTP 400).
+	ErrS3NotConfigured = errors.New("S3 backup is not configured")
+	// ErrInvalidS3Key indicates a rejected object key outside the configured prefix or with traversal segments (HTTP 400).
+	ErrInvalidS3Key = errors.New("invalid S3 object key")
+
 	s3BucketRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{1,62}$`)
 	s3SignatureRe   = regexp.MustCompile(`(Signature=)[0-9a-fA-F]+`)
 	s3CredentialRe  = regexp.MustCompile(`(Credential=)[^,\s"]+`)
@@ -52,6 +58,7 @@ type S3Config struct {
 	SecretKeyName     string `json:"secret_key_name"`
 	UsePathStyle      bool   `json:"use_path_style"`
 	Enabled           bool   `json:"enabled"`
+	AutoUploadS3      bool   `json:"auto_upload_s3,omitempty"`
 	RetentionCount    int    `json:"retention_count,omitempty"`
 	AllowInsecureHTTP bool   `json:"allow_insecure_http,omitempty"`
 }
@@ -427,11 +434,67 @@ func (c *S3Client) ListObjectsV2(ctx context.Context, prefix string) ([]S3Object
 	return out, nil
 }
 
+// validateObjectKey rejects traversal/backslash/control characters and enforces
+// that key resides under the normalized cfg.Prefix when a prefix is configured.
+func (c *S3Client) validateObjectKey(key string) (string, error) {
+	k := strings.TrimSpace(key)
+	if k == "" || strings.HasPrefix(k, "/") || strings.HasSuffix(k, "/") {
+		return "", fmt.Errorf("%w: %q", ErrInvalidS3Key, key)
+	}
+	if strings.ContainsAny(k, "\\\r\n\x00") || strings.Contains(k, "..") {
+		return "", fmt.Errorf("%w: %q", ErrInvalidS3Key, key)
+	}
+	if c.cfg.Prefix != "" && !strings.HasPrefix(k, c.cfg.Prefix+"/") {
+		return "", fmt.Errorf("%w: %q must start with prefix %q", ErrInvalidS3Key, key, c.cfg.Prefix+"/")
+	}
+	return k, nil
+}
+
+// GetObject streams key from the configured bucket into dst using AWS SigV4.
+// If maxBytes <= 0, s3DefaultMaxDownloadBytes (512 MiB) is enforced.
+func (c *S3Client) GetObject(ctx context.Context, key string, dst io.Writer, maxBytes int64) (int64, error) {
+	objKey, err := c.validateObjectKey(key)
+	if err != nil {
+		return 0, err
+	}
+	if dst == nil {
+		return 0, errors.New("S3 GetObject destination writer is required")
+	}
+	if maxBytes <= 0 {
+		maxBytes = s3DefaultMaxDownloadBytes
+	}
+	target := c.buildURL(objKey, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return 0, c.redactErr(err)
+	}
+	if err := SignS3Request(req, c.cfg.AccessKeyID, c.secret, c.cfg.Region, s3EmptyPayloadHash, c.now()); err != nil {
+		return 0, c.redactErr(err)
+	}
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return 0, c.redactErr(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, s3MaxErrBodyBytes))
+		return 0, c.httpError("GetObject", resp.StatusCode, body)
+	}
+	written, copyErr := io.Copy(dst, io.LimitReader(resp.Body, maxBytes+1))
+	if copyErr != nil {
+		return written, c.redactErr(copyErr)
+	}
+	if written > maxBytes {
+		return written, fmt.Errorf("S3 GetObject exceeded maximum download limit (%d bytes)", maxBytes)
+	}
+	return written, nil
+}
+
 // DeleteObject removes key from the configured bucket.
 func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
-	objKey := strings.TrimLeft(strings.TrimSpace(key), "/")
-	if objKey == "" || strings.Contains(objKey, "..") {
-		return fmt.Errorf("invalid S3 object key %q", key)
+	objKey, err := c.validateObjectKey(key)
+	if err != nil {
+		return err
 	}
 	target := c.buildURL(objKey, nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, target, nil)

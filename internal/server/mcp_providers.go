@@ -11,6 +11,7 @@ import (
 	"github.com/Bistutu/keel/internal/backup"
 	"github.com/Bistutu/keel/internal/dbmgr"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/probes"
 	"github.com/Bistutu/keel/internal/proxy"
 	kruntime "github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
@@ -37,6 +38,11 @@ func (s *Server) wireMCPProviders() {
 		s.mcp.SetACME(mcpACMEAdapter{mgr: s.acme})
 	}
 	s.mcp.SetAccessStats(mcpAccessStatsAdapter{pr: s.proxy})
+	if s.probes != nil {
+		s.mcp.SetProbes(mcpProbesAdapter{mgr: s.probes})
+	}
+	s.mcp.SetAuditVerify(mcpAuditVerifyAdapter{st: s.store})
+	s.mcp.SetS3Backup(mcpS3BackupAdapter{bm: s.backup, st: s.store})
 }
 
 type mcpMetricsAdapter struct {
@@ -304,4 +310,55 @@ func (a mcpAccessStatsAdapter) SiteAccessStats(siteName string) (any, error) {
 		return nil, err
 	}
 	return stats, nil
+}
+
+type mcpProbesAdapter struct {
+	mgr *probes.Engine
+}
+
+func (a mcpProbesAdapter) ListStatuses(context.Context) (any, error) {
+	return a.mgr.ListStatuses(), nil
+}
+
+type mcpAuditVerifyAdapter struct {
+	st *store.Store
+}
+
+func (a mcpAuditVerifyAdapter) VerifyAuditChain() (any, error) {
+	return a.st.VerifyAuditChain()
+}
+
+type mcpS3BackupAdapter struct {
+	bm *backup.Manager
+	st *store.Store
+}
+
+func (a mcpS3BackupAdapter) S3Status(context.Context) (any, error) {
+	cfg, err := a.bm.LoadS3Config()
+	if err != nil {
+		return map[string]any{"enabled": false, "has_secret": false}, nil
+	}
+	hasSecret := cfg.SecretKeyName != "" && a.st.HasSecret(cfg.SecretKeyName)
+	return map[string]any{
+		"enabled":             cfg.Enabled,
+		"auto_upload_s3":      cfg.AutoUploadS3,
+		"endpoint":            cfg.Endpoint,
+		"region":              cfg.Region,
+		"bucket":              cfg.Bucket,
+		"prefix":              cfg.Prefix,
+		"access_key_id":       cfg.AccessKeyID,
+		"secret_key_name":     cfg.SecretKeyName,
+		"has_secret":          hasSecret,
+		"use_path_style":      cfg.UsePathStyle,
+		"allow_insecure_http": cfg.AllowInsecureHTTP,
+		"retention_count":     cfg.RetentionCount,
+	}, nil
+}
+
+func (a mcpS3BackupAdapter) ListS3Objects(ctx context.Context) (any, error) {
+	cfg, err := a.bm.LoadS3Config()
+	if err != nil || !cfg.Enabled || cfg.SecretKeyName == "" || !a.st.HasSecret(cfg.SecretKeyName) {
+		return []any{}, nil
+	}
+	return a.bm.ListS3Archives(ctx, nil)
 }

@@ -133,6 +133,19 @@ type AccessStatsProvider interface {
 	SiteAccessStats(siteName string) (any, error)
 }
 
+type ProbesProvider interface {
+	ListStatuses(ctx context.Context) (any, error)
+}
+
+type AuditVerifyProvider interface {
+	VerifyAuditChain() (any, error)
+}
+
+type S3BackupProvider interface {
+	S3Status(ctx context.Context) (any, error)
+	ListS3Objects(ctx context.Context) (any, error)
+}
+
 // Runtime adapter interfaces handle either v1.0.0 or v1.0.1 TailLogs signatures.
 type logTailerSince interface {
 	TailLogsSince(source, target string, lines int, query, level, since string) ([]runtime.LogEntry, error)
@@ -160,6 +173,9 @@ type Server struct {
 	security    SecurityProvider
 	acme        ACMEProvider
 	accessStats AccessStatsProvider
+	probes      ProbesProvider
+	auditVerify AuditVerifyProvider
+	s3Backup    S3BackupProvider
 	version     string
 	bindAddr    string
 }
@@ -191,6 +207,9 @@ func (s *Server) SetDatabase(p DatabaseProvider)       { s.database = p }
 func (s *Server) SetSecurity(p SecurityProvider)       { s.security = p }
 func (s *Server) SetACME(p ACMEProvider)               { s.acme = p }
 func (s *Server) SetAccessStats(p AccessStatsProvider) { s.accessStats = p }
+func (s *Server) SetProbes(p ProbesProvider)           { s.probes = p }
+func (s *Server) SetAuditVerify(p AuditVerifyProvider) { s.auditVerify = p }
+func (s *Server) SetS3Backup(p S3BackupProvider)       { s.s3Backup = p }
 func (s *Server) SetBindAddr(addr string)              { s.bindAddr = addr }
 
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer, caller auth.Identity) error {

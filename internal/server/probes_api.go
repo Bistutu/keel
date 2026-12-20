@@ -53,6 +53,37 @@ func (s *Server) handleSaveProbe(w http.ResponseWriter, r *http.Request, id auth
 	writeOK(w, http.StatusCreated, saved)
 }
 
+func (s *Server) handleUpdateProbe(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	if s.probes == nil {
+		writeErr(w, http.StatusServiceUnavailable, "probes_unavailable", "probe engine is not initialized")
+		return
+	}
+	pid := r.PathValue("id")
+	if _, err := s.probes.GetTarget(pid); err != nil {
+		writeProbeErr(w, err)
+		return
+	}
+	var req probes.Target
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	req.ID = pid
+	saved, err := s.probes.SaveTarget(req)
+	if err != nil {
+		writeProbeErr(w, err)
+		return
+	}
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "probe.update",
+		Target:  saved.ID,
+		Status:  "ok",
+		Summary: fmt.Sprintf("updated %s probe %s (%s)", saved.Type, saved.Name, saved.URLOrAddr),
+	})
+	writeOK(w, http.StatusOK, saved)
+}
+
 func (s *Server) handleDeleteProbe(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	if s.probes == nil {
 		writeErr(w, http.StatusServiceUnavailable, "probes_unavailable", "probe engine is not initialized")

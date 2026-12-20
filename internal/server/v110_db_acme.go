@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -394,6 +395,130 @@ func (s *Server) handleACMESetCloudflareToken(w http.ResponseWriter, r *http.Req
 		Actor: actorOf(id), Source: id.Kind, Action: "acme.cf_token.set", Target: "cloudflare", Status: "ok", Summary: "updated Cloudflare DNS API token",
 	})
 	writeOK(w, http.StatusOK, map[string]any{"has_cloudflare_token": true})
+}
+
+var acmeVaultKeyRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+func resolveDNSCredentialKey(provider, customKey string) (string, error) {
+	var defaultKey string
+	switch provider {
+	case acme.DNSProviderAliDNS:
+		defaultKey = acme.DefaultAliDNSKeyName
+	case acme.DNSProviderDNSPod:
+		defaultKey = acme.DefaultDNSPodKeyName
+	default:
+		return "", fmt.Errorf("unsupported dns provider %q (expected alidns or dnspod)", provider)
+	}
+	key := strings.TrimSpace(customKey)
+	if key == "" {
+		return defaultKey, nil
+	}
+	if strings.Contains(key, "..") || !acmeVaultKeyRe.MatchString(key) {
+		return "", fmt.Errorf("invalid vault key_name %q", key)
+	}
+	return key, nil
+}
+
+func validateDNSCredentialPair(provider, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("credential is required")
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var m map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+			return "", fmt.Errorf("invalid JSON credential: %w", err)
+		}
+		var idVal, secVal string
+		if provider == acme.DNSProviderAliDNS {
+			idVal = strings.TrimSpace(m["access_key_id"])
+			secVal = strings.TrimSpace(m["access_key_secret"])
+			if idVal == "" || secVal == "" {
+				return "", errors.New("alidns JSON credential requires non-empty access_key_id and access_key_secret")
+			}
+		} else {
+			idVal = strings.TrimSpace(m["secret_id"])
+			secVal = strings.TrimSpace(m["secret_key"])
+			if idVal == "" || secVal == "" {
+				return "", errors.New("dnspod JSON credential requires non-empty secret_id and secret_key")
+			}
+		}
+		if strings.ContainsAny(idVal+secVal, "\r\n") {
+			return "", errors.New("credential fields must not contain newlines")
+		}
+		return trimmed, nil
+	}
+	left, right, ok := strings.Cut(trimmed, ":")
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if !ok || left == "" || right == "" {
+		return "", fmt.Errorf("%s credential must be formatted as id:secret or JSON object", provider)
+	}
+	if strings.ContainsAny(left+right, " \t\r\n") {
+		return "", errors.New("credential id and secret must not contain whitespace")
+	}
+	return left + ":" + right, nil
+}
+
+func (s *Server) handleACMESetDNSCredentials(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	provider := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
+	var req struct {
+		Credential string `json:"credential"`
+		KeyName    string `json:"key_name"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	keyName, err := resolveDNSCredentialKey(provider, req.KeyName)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	cred, err := validateDNSCredentialPair(provider, req.Credential)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	if err := s.store.SetSecret(keyName, cred); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "acme.dns_credentials_updated",
+		Target:  provider + ":" + keyName,
+		Status:  "ok",
+		Summary: fmt.Sprintf("updated %s DNS credentials (%s)", provider, keyName),
+	})
+	writeOK(w, http.StatusOK, map[string]any{
+		"provider":   provider,
+		"key_name":   keyName,
+		"configured": true,
+	})
+}
+
+func (s *Server) handleACMEDeleteDNSCredentials(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	provider := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
+	keyName, err := resolveDNSCredentialKey(provider, r.URL.Query().Get("key_name"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	_ = s.store.DeleteSecret(keyName)
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "acme.dns_credentials_deleted",
+		Target:  provider + ":" + keyName,
+		Status:  "ok",
+		Summary: fmt.Sprintf("removed %s DNS credentials (%s)", provider, keyName),
+	})
+	writeOK(w, http.StatusOK, map[string]any{
+		"provider":   provider,
+		"key_name":   keyName,
+		"configured": false,
+	})
 }
 
 func (s *Server) handleACMEListOrders(w http.ResponseWriter, r *http.Request, id auth.Identity) {

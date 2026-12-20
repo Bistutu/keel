@@ -38,7 +38,7 @@ import (
 
 // Overridden via -ldflags "-X main.version=... -X main.commit=... -X main.buildDate=..."
 var (
-	version   = "1.1.2"
+	version   = "1.3.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )

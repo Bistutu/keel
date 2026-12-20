@@ -110,7 +110,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.DeadmanSeconds = 60
 	}
 	if cfg.Version == "" {
-		cfg.Version = "1.1.2"
+		cfg.Version = "1.3.0"
 	}
 
 	st, err := store.New(cfg.DataDir)
@@ -213,25 +213,13 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
+	var srv *Server
 	prb, err := probes.New(probes.Options{
 		Store: st,
 		OnTransition: func(status probes.TargetStatus, prevState string) {
-			auditStatus := "ok"
-			if status.State == probes.StateDown {
-				auditStatus = "error"
+			if srv != nil {
+				srv.notifyProbeTransition(status, prevState)
 			}
-			summary := fmt.Sprintf("probe %s transitioned %s -> %s", status.Target.Name, prevState, status.State)
-			if status.Latest != nil && status.Latest.Error != "" {
-				summary += ": " + status.Latest.Error
-			}
-			_ = st.AppendAudit(model.AuditEvent{
-				Actor:   "system",
-				Source:  "probes",
-				Action:  "probe.state_changed",
-				Target:  status.Target.ID,
-				Status:  auditStatus,
-				Summary: summary,
-			})
 		},
 	})
 	if err != nil {
@@ -265,6 +253,7 @@ func New(cfg Config) (*Server, error) {
 	s.registerRoutes()
 	s.startAlertsLoop()
 	s.startACMELoop()
+	srv = s
 	s.probes.Start(context.Background())
 	return s, nil
 }
@@ -533,7 +522,8 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+		// style-src includes 'unsafe-inline' solely for vendored xterm.js dynamic styles; script-src stays strictly 'self'.
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -548,6 +538,13 @@ func (s *Server) registerRoutes() {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": "ok", "version": s.cfg.Version})
+	})
+	m.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0b1020"/><path d="M9 7v18M22 8l-9 8 10 9" stroke="#38bdf8" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>`))
 	})
 	m.HandleFunc("GET /.well-known/acme-challenge/{token}", s.handleACMEHTTP01)
 
@@ -587,6 +584,7 @@ func (s *Server) registerRoutes() {
 
 	// UX Batch, Capabilities, Metrics, Search & Topology
 	m.HandleFunc("GET /api/v1/meta/capabilities", s.withAuth(model.ScopeReadOnly, false, s.handleCapabilities))
+	m.HandleFunc("GET /api/v1/meta/doctor", s.withAuth(model.ScopeReadOnly, false, s.handleMetaDoctor))
 	m.HandleFunc("GET /api/v1/dashboard/snapshot", s.withAuth(model.ScopeReadOnly, false, s.handleDashboardSnapshot))
 	m.HandleFunc("GET /api/v1/metrics/history", s.withAuth(model.ScopeReadOnly, false, s.handleMetricsHistory))
 	m.HandleFunc("GET /api/v1/search", s.withAuth(model.ScopeReadOnly, false, s.handleGlobalSearch))
@@ -678,6 +676,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/revisions/{id}/rollback", s.withAuth(model.ScopeOperator, false, s.handleRollbackRevision))
 	m.HandleFunc("GET /api/v1/drift", s.withAuth(model.ScopeReadOnly, false, s.handleListDrift))
 	m.HandleFunc("POST /api/v1/drift/adopt", s.withAuth(model.ScopeOperator, false, s.handleAdoptDrift))
+	m.HandleFunc("POST /api/v1/drift/revert", s.withAuth(model.ScopeOperator, true, s.handleRevertDrift))
 	m.HandleFunc("GET /api/v1/audit", s.withAuth(model.ScopeReadOnly, false, s.handleListAudit))
 	m.HandleFunc("GET /api/v1/audit/verify", s.withAuth(model.ScopeReadOnly, false, s.handleVerifyAuditChain))
 	m.HandleFunc("GET /api/v1/audit/export", s.withAuth(model.ScopeOperator, true, s.handleExportAudit))
@@ -685,6 +684,7 @@ func (s *Server) registerRoutes() {
 	// Uptime Probes
 	m.HandleFunc("GET /api/v1/probes", s.withAuth(model.ScopeReadOnly, false, s.handleListProbes))
 	m.HandleFunc("POST /api/v1/probes", s.withAuth(model.ScopeOperator, true, s.handleSaveProbe))
+	m.HandleFunc("PUT /api/v1/probes/{id}", s.withAuth(model.ScopeOperator, true, s.handleUpdateProbe))
 	m.HandleFunc("DELETE /api/v1/probes/{id}", s.withAuth(model.ScopeOperator, true, s.handleDeleteProbe))
 	m.HandleFunc("POST /api/v1/probes/{id}/run", s.withAuth(model.ScopeOperator, false, s.handleRunProbe))
 	m.HandleFunc("GET /api/v1/probes/{id}/history", s.withAuth(model.ScopeReadOnly, false, s.handleProbeHistory))
@@ -721,6 +721,9 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("PUT /api/v1/backups/s3", s.withAuth(model.ScopeOperator, true, s.handleSaveS3Config))
 	m.HandleFunc("POST /api/v1/backups/s3/test", s.withAuth(model.ScopeOperator, true, s.handleTestS3Connection))
 	m.HandleFunc("GET /api/v1/backups/s3/objects", s.withAuth(model.ScopeReadOnly, false, s.handleListS3Objects))
+	m.HandleFunc("GET /api/v1/backups/s3/objects/download", s.withAuth(model.ScopeOperator, true, s.handleS3DownloadObject))
+	m.HandleFunc("DELETE /api/v1/backups/s3/objects", s.withAuth(model.ScopeOperator, true, s.handleS3DeleteObject))
+	m.HandleFunc("POST /api/v1/backups/s3/restore", s.withAuth(model.ScopeOperator, true, s.handleS3RestoreObject))
 	m.HandleFunc("POST /api/v1/backups/s3/upload", s.withAuth(model.ScopeOperator, true, s.handleUploadS3Archive))
 	m.HandleFunc("POST /api/v1/backups/s3/prune", s.withAuth(model.ScopeOperator, true, s.handlePruneS3Archives))
 
@@ -782,6 +785,8 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/acme/info", s.withAuth(model.ScopeReadOnly, false, s.handleACMEInfo))
 	m.HandleFunc("PUT /api/v1/acme/auto-renew", s.withAuth(model.ScopeOperator, true, s.handleACMESetAutoRenew))
 	m.HandleFunc("PUT /api/v1/acme/cloudflare-token", s.withAuth(model.ScopeOperator, true, s.handleACMESetCloudflareToken))
+	m.HandleFunc("PUT /api/v1/acme/dns-credentials/{provider}", s.withAuth(model.ScopeOperator, true, s.handleACMESetDNSCredentials))
+	m.HandleFunc("DELETE /api/v1/acme/dns-credentials/{provider}", s.withAuth(model.ScopeOperator, true, s.handleACMEDeleteDNSCredentials))
 	m.HandleFunc("GET /api/v1/acme/orders", s.withAuth(model.ScopeReadOnly, false, s.handleACMEListOrders))
 	m.HandleFunc("POST /api/v1/acme/orders", s.withAuth(model.ScopeOperator, false, s.handleACMECreateOrder))
 	m.HandleFunc("GET /api/v1/acme/orders/{id}", s.withAuth(model.ScopeReadOnly, false, s.handleACMEGetOrder))
@@ -1727,6 +1732,131 @@ func (s *Server) handleAdoptDrift(w http.ResponseWriter, r *http.Request, id aut
 		_ = s.firewall.ReconcileRenderedConfig(actorOf(id), id.Kind)
 	}
 	writeOK(w, http.StatusOK, rev)
+}
+
+func (s *Server) handleRevertDrift(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Target  string   `json:"target"`
+		Targets []string `json:"targets"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	seen := make(map[string]bool)
+	var requested []string
+	addReq := func(v string) bool {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return true
+		}
+		if strings.HasPrefix(v, "/") || strings.Contains(v, "\\") || strings.Contains(v, "..") {
+			writeErr(w, http.StatusBadRequest, "validation_failed", fmt.Sprintf("invalid drift target %q", v))
+			return false
+		}
+		if !seen[v] {
+			seen[v] = true
+			requested = append(requested, v)
+		}
+		return true
+	}
+	if !addReq(req.Target) {
+		return
+	}
+	for _, t := range req.Targets {
+		if !addReq(t) {
+			return
+		}
+	}
+	if len(requested) == 0 {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "target or targets is required")
+		return
+	}
+
+	drifts, err := s.store.DetectDriftFresh()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	matches := make([]model.DriftItem, 0, len(requested))
+	for _, key := range requested {
+		found := false
+		for _, item := range drifts {
+			if item.Path == key || item.Target == key {
+				matches = append(matches, item)
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeErr(w, http.StatusNotFound, "not_found", fmt.Sprintf("drifted managed target %q not found", key))
+			return
+		}
+	}
+
+	reverted := make([]string, 0, len(matches))
+	var lastRev model.Revision
+	for _, item := range matches {
+		revs, rErr := s.store.ListRevisions(item.Target, 20)
+		if rErr != nil {
+			writeStoreErr(w, rErr)
+			return
+		}
+		var chosen *model.Revision
+		for i := range revs {
+			if revs[i].Path == item.Path && revs[i].SHA256 == item.ExpectedSHA256 && revs[i].SHA256 != "" {
+				chosen = &revs[i]
+				break
+			}
+		}
+		if chosen == nil {
+			for i := range revs {
+				if revs[i].Path == item.Path && revs[i].SHA256 != "" {
+					chosen = &revs[i]
+					break
+				}
+			}
+		}
+		if chosen == nil {
+			writeErr(w, http.StatusConflict, "no_snapshot", fmt.Sprintf("no restorable snapshot found for %q", item.Path))
+			return
+		}
+		newRev, rbErr := s.store.RollbackRevision(chosen.ID, actorOf(id), id.Kind)
+		if rbErr != nil {
+			writeStoreErr(w, rbErr)
+			return
+		}
+		switch {
+		case strings.HasPrefix(newRev.Path, "sites/"):
+			_ = s.proxy.ReconcileRenderedConfig(actorOf(id), id.Kind)
+		case strings.HasPrefix(newRev.Path, "firewall/"):
+			_ = s.firewall.ReconcileRenderedConfig(actorOf(id), id.Kind)
+		}
+		_ = s.store.AppendAudit(model.AuditEvent{
+			Actor:   actorOf(id),
+			Source:  id.Kind,
+			Action:  "drift.reverted",
+			Target:  newRev.Path,
+			Status:  "ok",
+			Summary: "reverted external edit to " + newRev.Path,
+		})
+		reverted = append(reverted, newRev.Path)
+		lastRev = newRev
+	}
+
+	if len(reverted) == 1 && len(req.Targets) == 0 {
+		writeOK(w, http.StatusOK, map[string]any{
+			"reverted": true,
+			"target":   reverted[0],
+			"revision": lastRev,
+		})
+		return
+	}
+	writeOK(w, http.StatusOK, map[string]any{
+		"reverted":         true,
+		"target":           reverted[0],
+		"reverted_targets": reverted,
+		"count":            len(reverted),
+	})
 }
 
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request, id auth.Identity) {

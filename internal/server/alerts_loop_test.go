@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,7 +13,9 @@ import (
 	"time"
 
 	"github.com/Bistutu/keel/internal/alerts"
+	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/probes"
 	"github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
 	"github.com/Bistutu/keel/internal/sysinfo"
@@ -44,8 +49,8 @@ func TestAlertsLoopDefaultVersion(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer func() { _ = srv.Close() }()
-	if srv.cfg.Version != "1.1.2" {
-		t.Fatalf("default cfg.Version = %q, want %q", srv.cfg.Version, "1.1.2")
+	if srv.cfg.Version != "1.3.0" {
+		t.Fatalf("default cfg.Version = %q, want %q", srv.cfg.Version, "1.3.0")
 	}
 }
 
@@ -434,4 +439,189 @@ func TestAlertsLoopCloseUnderRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestAlertsLoopProbeDownAndTransition(t *testing.T) {
+	s := newTestAlertsServer(t)
+	prb, err := probes.New(probes.Options{Store: s.store})
+	if err != nil {
+		t.Fatalf("probes.New: %v", err)
+	}
+	t.Cleanup(prb.Close)
+	s.probes = prb
+
+	target, err := prb.SaveTarget(probes.Target{
+		ID:              "prb-api",
+		Name:            "API Health",
+		Type:            probes.TypeHTTP,
+		URLOrAddr:       "https://api.example.com/healthz",
+		TimeoutSeconds:  5,
+		IntervalSeconds: 60,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("SaveTarget: %v", err)
+	}
+
+	for _, r := range []alerts.Rule{
+		{ID: "cpu-hi", Name: "CPU High", Type: alerts.TypeCPUHigh, Threshold: 0, Severity: "warning", Enabled: true},
+		{ID: "prb-any", Name: "Any Probe Down", Type: alerts.TypeProbeDown, Severity: "critical", Enabled: true},
+		{ID: "prb-api-rule", Name: "API Probe Down", Type: alerts.TypeProbeDown, Target: target.ID, Severity: "critical", Enabled: true},
+		{ID: "prb-other", Name: "Other Probe Down", Type: alerts.TypeProbeDown, Target: "prb-other", Severity: "warning", Enabled: true},
+	} {
+		if _, err := s.alerts.SaveRule(r); err != nil {
+			t.Fatalf("SaveRule(%s): %v", r.ID, err)
+		}
+	}
+
+	// Fire cpu_high first via evaluateAlertsOnce.
+	if _, err := s.evaluateAlertsOnce(context.Background()); err != nil {
+		t.Fatalf("evaluateAlertsOnce: %v", err)
+	}
+	if !s.alerts.State()["cpu-hi"].Firing {
+		t.Fatal("expected cpu-hi firing")
+	}
+
+	// notifyProbeTransition down: appends audit event, fires matching probe_down rules, leaves cpu-hi firing.
+	downStatus := probes.TargetStatus{
+		Target: target,
+		State:  probes.StateDown,
+		Latest: &probes.Result{TargetID: target.ID, OK: false, Error: "connection refused"},
+	}
+	s.notifyProbeTransition(downStatus, probes.StateUp)
+
+	st := s.alerts.State()
+	if !st["prb-any"].Firing || !st["prb-api-rule"].Firing {
+		t.Fatalf("expected prb-any and prb-api-rule firing, got %+v", st)
+	}
+	if st["prb-other"].Firing {
+		t.Fatalf("expected prb-other not firing, got %+v", st["prb-other"])
+	}
+	if !st["cpu-hi"].Firing {
+		t.Fatalf("expected cpu-hi to remain firing after notifyProbeTransition, got %+v", st["cpu-hi"])
+	}
+
+	audits, err := s.store.ListAudit(10, "probe.state_changed")
+	if err != nil || len(audits) != 1 || audits[0].Status != "error" || audits[0].Target != target.ID {
+		t.Fatalf("unexpected probe.state_changed audit events: %+v err=%v", audits, err)
+	}
+
+	// notifyProbeTransition recovery: resolves probe_down rules without touching cpu-hi.
+	upStatus := probes.TargetStatus{
+		Target: target,
+		State:  probes.StateUp,
+		Latest: &probes.Result{TargetID: target.ID, OK: true, StatusCode: 200},
+	}
+	s.notifyProbeTransition(upStatus, probes.StateDown)
+
+	st = s.alerts.State()
+	if st["prb-any"].Firing || st["prb-api-rule"].Firing {
+		t.Fatalf("expected probe_down rules resolved, got %+v", st)
+	}
+	if !st["cpu-hi"].Firing {
+		t.Fatalf("expected cpu-hi still firing after probe recovery, got %+v", st["cpu-hi"])
+	}
+
+	// Direct evaluateAlertsOnce with live down probe from s.probes also triggers probe_down.
+	downSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer downSrv.Close()
+	liveTarget, err := prb.SaveTarget(probes.Target{
+		ID:              "prb-live",
+		Name:            "Live Check",
+		Type:            probes.TypeHTTP,
+		URLOrAddr:       downSrv.URL,
+		AllowPrivate:    true,
+		TimeoutSeconds:  5,
+		IntervalSeconds: 60,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("SaveTarget(live): %v", err)
+	}
+	if _, err := prb.ProbeTarget(context.Background(), liveTarget.ID); err != nil {
+		t.Fatalf("ProbeTarget: %v", err)
+	}
+	evs, err := s.evaluateAlertsOnce(context.Background())
+	if err != nil {
+		t.Fatalf("evaluateAlertsOnce live down probe: %v", err)
+	}
+	firedAny := false
+	for _, ev := range evs {
+		if ev.RuleID == "prb-any" && ev.Status == "firing" {
+			firedAny = true
+		}
+	}
+	if !firedAny || !s.alerts.State()["prb-any"].Firing {
+		t.Fatalf("expected prb-any firing from evaluateAlertsOnce, evs=%+v state=%+v", evs, s.alerts.State()["prb-any"])
+	}
+
+	// Nil safety.
+	var nilSrv *Server
+	nilSrv.notifyProbeTransition(downStatus, probes.StateUp)
+}
+
+func TestAlertsLoopUpdateProbe(t *testing.T) {
+	s := newTestAlertsServer(t)
+	prb, err := probes.New(probes.Options{Store: s.store})
+	if err != nil {
+		t.Fatalf("probes.New: %v", err)
+	}
+	t.Cleanup(prb.Close)
+	s.probes = prb
+
+	saved, err := prb.SaveTarget(probes.Target{
+		ID:              "prb-edit",
+		Name:            "Original Name",
+		Type:            probes.TypeHTTP,
+		URLOrAddr:       "https://example.com/health",
+		TimeoutSeconds:  5,
+		IntervalSeconds: 60,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("SaveTarget: %v", err)
+	}
+
+	id := auth.Identity{Username: "admin", Kind: "session", Scope: model.ScopeOperator}
+
+	// Missing probe returns 404.
+	req404 := httptest.NewRequest(http.MethodPut, "/api/v1/probes/nope", bytes.NewBufferString(`{"name":"X","type":"http","url_or_addr":"https://example.com","timeout_seconds":5,"interval_seconds":60,"enabled":true}`))
+	req404.SetPathValue("id", "nope")
+	w404 := httptest.NewRecorder()
+	s.handleUpdateProbe(w404, req404, id)
+	if w404.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing probe, got %d: %s", w404.Code, w404.Body.String())
+	}
+
+	// Unknown JSON field rejected by strict decoder.
+	reqBad := httptest.NewRequest(http.MethodPut, "/api/v1/probes/"+saved.ID, bytes.NewBufferString(`{"bogus":true}`))
+	reqBad.SetPathValue("id", saved.ID)
+	wBad := httptest.NewRecorder()
+	s.handleUpdateProbe(wBad, reqBad, id)
+	if wBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown field, got %d: %s", wBad.Code, wBad.Body.String())
+	}
+
+	// Valid update enforces path ID even if body contains a different id.
+	body := `{"id":"hijack","name":"Updated Name","type":"http","url_or_addr":"https://example.com/ready","method":"HEAD","timeout_seconds":10,"interval_seconds":120,"enabled":false}`
+	reqOK := httptest.NewRequest(http.MethodPut, "/api/v1/probes/"+saved.ID, bytes.NewBufferString(body))
+	reqOK.SetPathValue("id", saved.ID)
+	wOK := httptest.NewRecorder()
+	s.handleUpdateProbe(wOK, reqOK, id)
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid update, got %d: %s", wOK.Code, wOK.Body.String())
+	}
+
+	got, err := prb.GetTarget(saved.ID)
+	if err != nil {
+		t.Fatalf("GetTarget: %v", err)
+	}
+	if got.Name != "Updated Name" || got.URLOrAddr != "https://example.com/ready" || got.Method != "HEAD" || got.IntervalSeconds != 120 || got.Enabled {
+		t.Fatalf("unexpected updated target: %+v", got)
+	}
+	if _, err := prb.GetTarget("hijack"); err == nil {
+		t.Fatal("expected body id not to create hijacked probe")
+	}
 }

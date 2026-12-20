@@ -7,6 +7,7 @@ import (
 
 	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/probes"
 	"github.com/Bistutu/keel/internal/tlsinfo"
 )
 
@@ -99,6 +100,68 @@ func notifyBackupFailedAlert(al *alerts.Engine) {
 	_, _ = al.EvaluateTypes(ctx, alerts.Snapshot{BackupFailed: true}, map[string]bool{alerts.TypeBackupFailed: true})
 }
 
+// notifyProbeTransition records probe.state_changed in the audit log and
+// evaluates only probe_down alert rules with a bounded 5s context.
+func (s *Server) notifyProbeTransition(st probes.TargetStatus, prevState string) {
+	if s == nil {
+		return
+	}
+	if s.store != nil {
+		auditStatus := "ok"
+		if st.State == probes.StateDown {
+			auditStatus = "error"
+		}
+		name := st.Target.Name
+		if name == "" {
+			name = st.Target.ID
+		}
+		summary := "probe " + name + " transitioned " + prevState + " -> " + st.State
+		if st.Latest != nil && st.Latest.Error != "" {
+			summary += ": " + st.Latest.Error
+		}
+		_ = s.store.AppendAudit(model.AuditEvent{
+			Actor:   "system",
+			Source:  "probes",
+			Action:  "probe.state_changed",
+			Target:  st.Target.ID,
+			Status:  auditStatus,
+			Summary: summary,
+		})
+	}
+	if s.alerts == nil {
+		return
+	}
+	downIDs := s.collectDownProbesWithOverride(st)
+	evalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _ = s.alerts.EvaluateTypes(evalCtx, alerts.Snapshot{DownProbes: downIDs}, map[string]bool{alerts.TypeProbeDown: true})
+}
+
+func (s *Server) collectDownProbesWithOverride(override probes.TargetStatus) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if s.probes != nil {
+		for _, ps := range s.probes.ListStatuses() {
+			if ps.Target.ID == override.Target.ID {
+				continue
+			}
+			if ps.Target.Enabled && ps.State == probes.StateDown {
+				add(ps.Target.ID)
+			}
+		}
+	}
+	if override.State == probes.StateDown {
+		add(override.Target.ID)
+	}
+	return out
+}
+
 func enabledContinuousAlertRuleTypes(rules []alerts.Rule) map[string]bool {
 	needed := make(map[string]bool)
 	for _, r := range rules {
@@ -112,7 +175,8 @@ func enabledContinuousAlertRuleTypes(rules []alerts.Rule) map[string]bool {
 			alerts.TypeInodeHigh,
 			alerts.TypeServiceDown,
 			alerts.TypeCertExpiring,
-			alerts.TypeDriftDetected:
+			alerts.TypeDriftDetected,
+			alerts.TypeProbeDown:
 			needed[r.Type] = true
 		}
 	}
@@ -165,6 +229,18 @@ func (s *Server) collectAlertSnapshot(ctx context.Context, needed map[string]boo
 		if checkCtx.Err() == nil {
 			if drifts, err := s.store.DetectDriftFresh(); err == nil {
 				snap.DriftCount = len(drifts)
+			}
+		}
+		cancel()
+	}
+
+	if needed[alerts.TypeProbeDown] && s.probes != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, defaultAlertCheckTimeout)
+		if checkCtx.Err() == nil {
+			for _, ps := range s.probes.ListStatuses() {
+				if ps.Target.Enabled && ps.State == probes.StateDown {
+					snap.DownProbes = append(snap.DownProbes, ps.Target.ID)
+				}
 			}
 		}
 		cancel()

@@ -19,6 +19,7 @@ import (
 	"github.com/Bistutu/keel/internal/mcp"
 	"github.com/Bistutu/keel/internal/model"
 	"github.com/Bistutu/keel/internal/netguard"
+	"github.com/Bistutu/keel/internal/probes"
 	"github.com/Bistutu/keel/internal/proxy"
 	kruntime "github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
@@ -29,9 +30,10 @@ import (
 
 const certsMetaRel = "certs/meta.json"
 
-// wireMCPProviders attaches all 10 optional MCP providers to a stdio MCP server
-// without starting background schedulers (e.g., backup cron) that could race
-// a running keel daemon. The returned cleanup function stops the metrics sampler.
+// wireMCPProviders attaches all optional MCP providers to a stdio MCP server
+// without starting background schedulers (e.g., backup cron or probes loop)
+// that could race a running keel daemon. The returned cleanup function stops
+// the metrics sampler.
 func wireMCPProviders(m *mcp.Server, st *store.Store, rt *kruntime.Manager) func() {
 	sampler := sysinfo.NewSampler()
 	sampler.Start(3 * time.Second)
@@ -75,6 +77,13 @@ func wireMCPProviders(m *mcp.Server, st *store.Store, rt *kruntime.Manager) func
 		fmt.Fprintf(os.Stderr, "keel mcp: acme provider disabled: %v\n", err)
 	}
 	m.SetAccessStats(mcpAccessStatsAdapter{pr: proxy.New(st)})
+	if prb, err := probes.New(probes.Options{Store: st}); err == nil {
+		m.SetProbes(mcpProbesAdapter{mgr: prb})
+	} else {
+		fmt.Fprintf(os.Stderr, "keel mcp: probes provider disabled: %v\n", err)
+	}
+	m.SetAuditVerify(mcpAuditVerifyAdapter{st: st})
+	m.SetS3Backup(mcpS3BackupAdapter{bm: bm, st: st})
 
 	return func() {
 		sampler.Close()
@@ -415,4 +424,55 @@ func (a mcpAccessStatsAdapter) SiteAccessStats(siteName string) (any, error) {
 		return nil, err
 	}
 	return stats, nil
+}
+
+type mcpProbesAdapter struct {
+	mgr *probes.Engine
+}
+
+func (a mcpProbesAdapter) ListStatuses(context.Context) (any, error) {
+	return a.mgr.ListStatuses(), nil
+}
+
+type mcpAuditVerifyAdapter struct {
+	st *store.Store
+}
+
+func (a mcpAuditVerifyAdapter) VerifyAuditChain() (any, error) {
+	return a.st.VerifyAuditChain()
+}
+
+type mcpS3BackupAdapter struct {
+	bm *backup.Manager
+	st *store.Store
+}
+
+func (a mcpS3BackupAdapter) S3Status(context.Context) (any, error) {
+	cfg, err := a.bm.LoadS3Config()
+	if err != nil {
+		return map[string]any{"enabled": false, "has_secret": false}, nil
+	}
+	hasSecret := cfg.SecretKeyName != "" && a.st.HasSecret(cfg.SecretKeyName)
+	return map[string]any{
+		"enabled":             cfg.Enabled,
+		"auto_upload_s3":      cfg.AutoUploadS3,
+		"endpoint":            cfg.Endpoint,
+		"region":              cfg.Region,
+		"bucket":              cfg.Bucket,
+		"prefix":              cfg.Prefix,
+		"access_key_id":       cfg.AccessKeyID,
+		"secret_key_name":     cfg.SecretKeyName,
+		"has_secret":          hasSecret,
+		"use_path_style":      cfg.UsePathStyle,
+		"allow_insecure_http": cfg.AllowInsecureHTTP,
+		"retention_count":     cfg.RetentionCount,
+	}, nil
+}
+
+func (a mcpS3BackupAdapter) ListS3Objects(ctx context.Context) (any, error) {
+	cfg, err := a.bm.LoadS3Config()
+	if err != nil || !cfg.Enabled || cfg.SecretKeyName == "" || !a.st.HasSecret(cfg.SecretKeyName) {
+		return []any{}, nil
+	}
+	return a.bm.ListS3Archives(ctx, nil)
 }

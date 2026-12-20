@@ -294,7 +294,7 @@ func TestSixCronTaskTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("save clean_logs: %v", err)
 	}
-	if out, err := m.RunScheduleNow(ctx, tClean.ID, "admin", "unit"); err != nil || !strings.Contains(out, "cleaned 1 rotated log files") {
+	if out, err := m.RunScheduleNow(ctx, tClean.ID, "admin", "unit"); err != nil || !strings.Contains(out, "Cleaned Keel rotated logs only (*.1, *.gz, *.old): 1 files") {
 		t.Fatalf("run clean_logs: out=%q err=%v", out, err)
 	}
 	if _, err := os.Stat(oldLog); !os.IsNotExist(err) {
@@ -324,5 +324,48 @@ func TestSixCronTaskTypes(t *testing.T) {
 	}
 	if _, err := m.RunScheduleNow(ctx, tSSRF.ID, "admin", "unit"); err == nil {
 		t.Fatal("expected default netguard client to block metadata SSRF URL")
+	}
+}
+
+func TestCanonicalTruthfulTaskTypes(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.AtomicWrite("sites/demo.json", `{"name":"demo","domains":["demo.example.com"]}`, store.WriteMeta{Target: "sites/demo.json"}); err != nil {
+		t.Fatal(err)
+	}
+	oldLogAbs, _ := st.SafePath("logs/old.log.gz")
+	_ = os.MkdirAll(filepath.Dir(oldLogAbs), 0o700)
+	_ = os.WriteFile(oldLogAbs, []byte("gz"), 0o600)
+	oldTime := time.Now().Add(-45 * 24 * time.Hour)
+	_ = os.Chtimes(oldLogAbs, oldTime, oldTime)
+
+	m := New(st)
+	ctx := context.Background()
+
+	tSite, _, err := m.SaveSchedule(model.ScheduleTask{
+		Name: "Backup demo config", TaskType: TaskTypeBackupSiteConfig, CronExpr: "0 2 * * *",
+		TaskParams: map[string]string{"site": "demo"}, Enabled: true,
+	}, "admin", "unit")
+	if err != nil {
+		t.Fatalf("save backup_site_config: %v", err)
+	}
+	out, err := m.RunScheduleNow(ctx, tSite.ID, "admin", "unit")
+	if err != nil || !strings.Contains(out, "webroot/DB not included") {
+		t.Fatalf("expected honest site config summary, got out=%q err=%v", out, err)
+	}
+
+	tClean, _, err := m.SaveSchedule(model.ScheduleTask{
+		Name: "Clean Keel rotated logs", TaskType: TaskTypeCleanKeelLogs, CronExpr: "0 4 * * *",
+		TaskParams: map[string]string{"max_age_days": "30"}, Enabled: true,
+	}, "admin", "unit")
+	if err != nil {
+		t.Fatalf("save clean_keel_logs: %v", err)
+	}
+	out, err = m.RunScheduleNow(ctx, tClean.ID, "admin", "unit")
+	if err != nil || !strings.Contains(out, "Cleaned Keel rotated logs only (*.1, *.gz, *.old): 1 files") {
+		t.Fatalf("expected honest clean_keel_logs summary, got out=%q err=%v", out, err)
 	}
 }

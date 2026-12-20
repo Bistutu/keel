@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Bistutu/keel/internal/acme"
 	"github.com/Bistutu/keel/internal/backup"
+	"github.com/Bistutu/keel/internal/model"
 	"github.com/Bistutu/keel/internal/plans"
 	"github.com/Bistutu/keel/internal/probes"
 	"github.com/Bistutu/keel/internal/store"
@@ -465,5 +467,269 @@ func TestV130PlansV2AppliersPreviewApplyRollback(t *testing.T) {
 	entries, _, err = srv.syssecManager().LoadHosts()
 	if err != nil || len(entries) != 1 || entries[0].Hostnames[0] != "localhost" {
 		t.Fatalf("expected only localhost after rollback, got %+v err=%v", entries, err)
+	}
+}
+
+func TestWave1FaviconAndDefaultVersion(t *testing.T) {
+	srv, err := New(Config{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if srv.cfg.Version != "1.3.0" {
+		t.Fatalf("default Version = %q, want %q", srv.cfg.Version, "1.3.0")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/favicon.ico", nil)
+	w := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /favicon.ico status = %d, want 200", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); ct != "image/svg+xml" {
+		t.Fatalf("favicon Content-Type = %q, want image/svg+xml", ct)
+	}
+	if !strings.Contains(w.Body.String(), "<svg") {
+		t.Fatalf("expected inline SVG body, got %q", w.Body.String())
+	}
+}
+
+func TestWave1ACMEDNSCredentials(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+	sess, csrf := setupAdmin(t, h, "")
+	opTok := createOperatorToken(t, h, sess, csrf)
+
+	// sessionOnly enforced.
+	rec, resp := doJSON(t, h, http.MethodPut, "/api/v1/acme/dns-credentials/alidns", map[string]any{
+		"credential": "ak:sk",
+	}, nil, "", opTok)
+	if rec.Code != http.StatusForbidden || resp.Error.Code != "session_required" {
+		t.Fatalf("expected 403 session_required, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Reject unsupported provider, invalid key_name, and malformed credential.
+	for _, tc := range []struct {
+		provider string
+		body     map[string]any
+	}{
+		{"route53", map[string]any{"credential": "ak:sk"}},
+		{"alidns", map[string]any{"credential": "ak:sk", "key_name": "../escape"}},
+		{"alidns", map[string]any{"credential": "missing-colon"}},
+		{"alidns", map[string]any{"credential": `{"access_key_id":"only-id"}`}},
+		{"dnspod", map[string]any{"credential": `{"secret_id":"only-id"}`}},
+	} {
+		rec, resp = doJSON(t, h, http.MethodPut, "/api/v1/acme/dns-credentials/"+tc.provider, tc.body, sess, csrf, "")
+		if rec.Code != http.StatusBadRequest || resp.Error.Code != "validation_failed" {
+			t.Fatalf("provider=%s body=%v: expected 400 validation_failed, got %d %s", tc.provider, tc.body, rec.Code, rec.Body.String())
+		}
+	}
+
+	// AliDNS id:secret stores default key without echoing secret.
+	const aliSecret = "AliSuperSecret!7711"
+	rec, resp = doJSON(t, h, http.MethodPut, "/api/v1/acme/dns-credentials/alidns", map[string]any{
+		"credential": "LTAI_DEMO:" + aliSecret,
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK || strings.Contains(rec.Body.String(), aliSecret) {
+		t.Fatalf("PUT alidns failed or leaked secret: %d %s", rec.Code, rec.Body.String())
+	}
+	if !srv.Store().HasSecret(acme.DefaultAliDNSKeyName) {
+		t.Fatal("expected alidns secret stored in default vault key")
+	}
+
+	// DNSPod JSON format with custom key_name.
+	const podSecret = "PodSuperSecret!8822"
+	rec, resp = doJSON(t, h, http.MethodPut, "/api/v1/acme/dns-credentials/dnspod", map[string]any{
+		"credential": `{"secret_id":"12345","secret_key":"` + podSecret + `"}`,
+		"key_name":   "custom_dnspod_key",
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK || strings.Contains(rec.Body.String(), podSecret) {
+		t.Fatalf("PUT dnspod failed or leaked secret: %d %s", rec.Code, rec.Body.String())
+	}
+	if !srv.Store().HasSecret("custom_dnspod_key") {
+		t.Fatal("expected dnspod secret stored in custom vault key")
+	}
+
+	// DELETE removes credentials.
+	rec, resp = doJSON(t, h, http.MethodDelete, "/api/v1/acme/dns-credentials/alidns", nil, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("DELETE alidns failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if srv.Store().HasSecret(acme.DefaultAliDNSKeyName) {
+		t.Fatal("expected alidns default secret deleted")
+	}
+	rec, resp = doJSON(t, h, http.MethodDelete, "/api/v1/acme/dns-credentials/dnspod?key_name=custom_dnspod_key", nil, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("DELETE dnspod failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if srv.Store().HasSecret("custom_dnspod_key") {
+		t.Fatal("expected dnspod custom secret deleted")
+	}
+
+	audits, err := srv.Store().ListAudit(20, "acme.dns_credentials_updated")
+	if err != nil || len(audits) != 2 {
+		t.Fatalf("expected 2 acme.dns_credentials_updated audit events, got %+v err=%v", audits, err)
+	}
+}
+
+func TestWave1MetaDoctor(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+	sess, _ := setupAdmin(t, h, "")
+
+	rec, resp := doJSON(t, h, http.MethodGet, "/api/v1/meta/doctor", nil, sess, "", "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("GET /api/v1/meta/doctor failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Checks     []doctorCheck `json:"checks"`
+		ReadyCount int           `json:"ready_count"`
+		TotalCount int           `json:"total_count"`
+	}
+	if err := json.Unmarshal(resp.Data, &out); err != nil {
+		t.Fatalf("unmarshal doctor: %v", err)
+	}
+	if out.TotalCount != len(out.Checks) || out.TotalCount < 10 {
+		t.Fatalf("unexpected doctor counts: %+v", out)
+	}
+	names := make(map[string]bool, len(out.Checks))
+	for _, c := range out.Checks {
+		names[c.Name] = true
+		if c.Status != "ok" && c.Status != "warn" && c.Status != "error" {
+			t.Fatalf("unexpected status for %s: %q", c.Name, c.Status)
+		}
+	}
+	for _, want := range []string{"proxy", "docker", "allow_shell", "backup_passphrase_set", "alert_channel_count", "s3_enabled"} {
+		if !names[want] {
+			t.Fatalf("missing doctor check %q in %+v", want, out.Checks)
+		}
+	}
+}
+
+func TestWave1DriftRevert(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+	sess, csrf := setupAdmin(t, h, "")
+	opTok := createOperatorToken(t, h, sess, csrf)
+
+	const rel = "sites/revert-demo.json"
+	const original = `{"name":"revert-demo","domain":"example.com"}` + "\n"
+	if _, err := srv.Store().AtomicWrite(rel, original, store.WriteMeta{
+		Target:  "site:revert-demo",
+		Author:  "admin",
+		Source:  "test",
+		Summary: "seed site",
+	}); err != nil {
+		t.Fatalf("AtomicWrite: %v", err)
+	}
+
+	// Introduce out-of-band edit directly on disk.
+	abs, err := srv.Store().SafePath(rel)
+	if err != nil {
+		t.Fatalf("SafePath: %v", err)
+	}
+	if err := os.WriteFile(abs, []byte(`{"name":"revert-demo","edited":true}`+"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile drift: %v", err)
+	}
+
+	// sessionOnly enforced.
+	rec, resp := doJSON(t, h, http.MethodPost, "/api/v1/drift/revert", map[string]any{"target": rel}, nil, "", opTok)
+	if rec.Code != http.StatusForbidden || resp.Error.Code != "session_required" {
+		t.Fatalf("expected 403 session_required, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Traversal rejected and unmanaged path returns 404.
+	rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/drift/revert", map[string]any{"target": "../etc/passwd"}, sess, csrf, "")
+	if rec.Code != http.StatusBadRequest || resp.Error.Code != "validation_failed" {
+		t.Fatalf("expected 400 validation_failed, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/drift/revert", map[string]any{"target": "sites/unmanaged.json"}, sess, csrf, "")
+	if rec.Code != http.StatusNotFound || resp.Error.Code != "not_found" {
+		t.Fatalf("expected 404 not_found, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Revert restores original content cleanly and clears drift.
+	rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/drift/revert", map[string]any{"target": rel}, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("POST /api/v1/drift/revert failed: %d %s", rec.Code, rec.Body.String())
+	}
+	restored, err := os.ReadFile(abs)
+	if err != nil {
+		t.Fatalf("ReadFile restored: %v", err)
+	}
+	if string(restored) != original {
+		t.Fatalf("restored content = %q, want %q", string(restored), original)
+	}
+	if drifts, dErr := srv.Store().DetectDriftFresh(); dErr != nil || len(drifts) != 0 {
+		t.Fatalf("expected 0 drifts after revert, got %+v err=%v", drifts, dErr)
+	}
+	audits, err := srv.Store().ListAudit(20, "drift.reverted")
+	if err != nil || len(audits) != 1 || audits[0].Target != rel {
+		t.Fatalf("expected 1 drift.reverted audit event, got %+v err=%v", audits, err)
+	}
+}
+
+func TestWave1SearchDeepLinksAndProbes(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+	sess, _ := setupAdmin(t, h, "")
+
+	if _, err := srv.Store().AtomicWrite("sites/deeplink-site.json", `{"name":"deeplink-site","domains":["deeplink-site.example.com"],"upstream":"http://127.0.0.1:8080"}`+"\n", store.WriteMeta{
+		Target: "site:deeplink-site", Author: "admin", Source: "test", Summary: "seed",
+	}); err != nil {
+		t.Fatalf("seed site: %v", err)
+	}
+	if _, err := srv.probes.SaveTarget(probes.Target{
+		Name:      "deeplink-probe",
+		Type:      probes.TypeHTTP,
+		URLOrAddr: "https://example.com/health",
+		Enabled:   false,
+	}); err != nil {
+		t.Fatalf("seed probe: %v", err)
+	}
+
+	rec, resp := doJSON(t, h, http.MethodGet, "/api/v1/search?q=deeplink", nil, sess, "", "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("GET /api/v1/search failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var hits []model.SearchHit
+	if err := json.Unmarshal(resp.Data, &hits); err != nil {
+		t.Fatalf("unmarshal search hits: %v", err)
+	}
+	routes := make(map[string]string)
+	for _, hit := range hits {
+		routes[hit.Kind] = hit.Route
+	}
+	if routes["site"] != "sites?tab=sites" {
+		t.Fatalf("site route = %q, want sites?tab=sites (hits=%+v)", routes["site"], hits)
+	}
+	if routes["probe"] != "overview" {
+		t.Fatalf("probe route = %q, want overview (hits=%+v)", routes["probe"], hits)
+	}
+}
+
+func TestWave1TerminalResizeValidation(t *testing.T) {
+	cases := []struct {
+		cols int
+		rows int
+		ok   bool
+	}{
+		{80, 24, true},
+		{1, 1, true},
+		{500, 500, true},
+		{0, 24, false},
+		{80, 0, false},
+		{-1, 24, false},
+		{501, 24, false},
+		{80, 501, false},
+	}
+	for _, tc := range cases {
+		c, r, ok := parseTerminalResize(tc.cols, tc.rows)
+		if ok != tc.ok {
+			t.Errorf("parseTerminalResize(%d, %d) ok=%v, want %v", tc.cols, tc.rows, ok, tc.ok)
+		}
+		if ok && (c != tc.cols || r != tc.rows) {
+			t.Errorf("parseTerminalResize(%d, %d) = (%d, %d), want same", tc.cols, tc.rows, c, r)
+		}
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Bistutu/keel/internal/acme"
 	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/backup"
@@ -157,6 +158,144 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 	})
 }
 
+type doctorCheck struct {
+	Name        string `json:"name"`
+	Status      string `json:"status"` // "ok" | "warn" | "error"
+	Detail      string `json:"detail"`
+	InstallHint string `json:"install_hint,omitempty"`
+}
+
+func (s *Server) handleMetaDoctor(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	checks := make([]doctorCheck, 0, 13)
+	add := func(name, status, detail, hint string) {
+		checks = append(checks, doctorCheck{Name: name, Status: status, Detail: detail, InstallHint: hint})
+	}
+	lookAny := func(bins ...string) string {
+		for _, b := range bins {
+			if _, err := exec.LookPath(b); err == nil {
+				return b
+			}
+		}
+		return ""
+	}
+
+	if b := lookAny("caddy", "nginx"); b != "" {
+		add("proxy", "ok", b+" available", "")
+	} else {
+		add("proxy", "warn", "neither caddy nor nginx found in PATH", "apt install caddy || apt install nginx")
+	}
+
+	if acme.CertbotAvailable() {
+		add("certbot", "ok", "certbot available", "")
+	} else {
+		add("certbot", "warn", "certbot not found (built-in RFC 8555 ACME client remains available)", "apt install certbot")
+	}
+
+	dockerBin := lookAny("docker")
+	if dockerBin != "" {
+		add("docker", "ok", "docker CLI available", "")
+	} else {
+		add("docker", "warn", "docker not found in PATH", "curl -fsSL https://get.docker.com | sh")
+	}
+
+	hasCompose := lookAny("docker-compose") != ""
+	if !hasCompose && dockerBin != "" {
+		cCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		if err := exec.CommandContext(cCtx, dockerBin, "compose", "version").Run(); err == nil {
+			hasCompose = true
+		}
+		cancel()
+	}
+	if hasCompose {
+		add("docker_compose", "ok", "docker compose available", "")
+	} else {
+		add("docker_compose", "warn", "docker compose plugin not available", "apt install docker-compose-plugin")
+	}
+
+	if lookAny("git") != "" {
+		add("git", "ok", "git available", "")
+	} else {
+		add("git", "warn", "git not found (config revision git mirror disabled)", "apt install git")
+	}
+
+	if lookAny("systemctl") != "" {
+		add("systemctl", "ok", "systemctl available", "")
+	} else {
+		add("systemctl", "warn", "systemctl not found (native systemd management unavailable)", "systemd host required")
+	}
+
+	if fw := lookAny("nft", "ufw", "iptables"); fw != "" {
+		add("firewall", "ok", fw+" available", "")
+	} else {
+		add("firewall", "warn", "no supported firewall CLI found (dry-run mode)", "apt install nftables")
+	}
+
+	if lookAny("fail2ban-client") != "" {
+		add("fail2ban-client", "ok", "fail2ban-client available", "")
+	} else {
+		add("fail2ban-client", "warn", "fail2ban-client not found", "apt install fail2ban")
+	}
+
+	var dbFound []string
+	for _, bin := range []string{"mysql", "psql", "redis-cli", "sqlite3"} {
+		if lookAny(bin) != "" {
+			dbFound = append(dbFound, bin)
+		}
+	}
+	if len(dbFound) > 0 {
+		add("db_clis", "ok", strings.Join(dbFound, ", "), "")
+	} else {
+		add("db_clis", "warn", "no database client CLIs found in PATH", "apt install mariadb-client postgresql-client redis-tools sqlite3")
+	}
+
+	settings, _ := s.store.LoadSettings()
+	if s.cfg.AllowShell && settings.AllowShell {
+		add("allow_shell", "ok", "interactive shell enabled", "")
+	} else {
+		add("allow_shell", "warn", "interactive shell disabled", "start with --allow-shell and enable settings.allow_shell")
+	}
+
+	if s.store.HasSecret("backup_passphrase") {
+		add("backup_passphrase_set", "ok", "encrypted backup passphrase configured", "")
+	} else {
+		add("backup_passphrase_set", "warn", "backup encryption passphrase not set", "Settings -> Backup Passphrase")
+	}
+
+	chCount := 0
+	if s.alerts != nil {
+		chCount = len(s.alerts.ListChannels())
+	}
+	if chCount > 0 {
+		add("alert_channel_count", "ok", fmt.Sprintf("%d notification channel(s) configured", chCount), "")
+	} else {
+		add("alert_channel_count", "warn", "no alert notification channels configured", "Alerts -> Channels")
+	}
+
+	s3Enabled := false
+	if s.backup != nil {
+		if cfg, err := s.backup.LoadS3Config(); err == nil && cfg.Enabled {
+			s3Enabled = true
+		}
+	}
+	if s3Enabled {
+		add("s3_enabled", "ok", "off-site S3 backup storage enabled", "")
+	} else {
+		add("s3_enabled", "warn", "off-site S3 backup storage disabled", "Automation -> Backups -> Off-Site S3")
+	}
+
+	ready := 0
+	for _, c := range checks {
+		if c.Status == "ok" {
+			ready++
+		}
+	}
+	writeOK(w, http.StatusOK, map[string]any{
+		"checks":      checks,
+		"ready_count": ready,
+		"total_count": len(checks),
+	})
+}
+
 func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	if q == "" {
@@ -172,14 +311,14 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 	if sites, err := s.proxy.ListSites(); err == nil {
 		for _, st := range sites {
 			if strings.Contains(strings.ToLower(st.Name), q) || strings.Contains(strings.ToLower(strings.Join(st.Domains, " ")), q) {
-				add(model.SearchHit{Kind: "site", ID: st.Name, Title: st.Name, Subtitle: strings.Join(st.Domains, ", "), Route: "sites"})
+				add(model.SearchHit{Kind: "site", ID: st.Name, Title: st.Name, Subtitle: strings.Join(st.Domains, ", "), Route: "sites?tab=sites"})
 			}
 		}
 	}
 	if stacks, err := s.runtime.ListStacks(); err == nil {
 		for _, st := range stacks {
 			if strings.Contains(strings.ToLower(st.Name), q) || strings.Contains(strings.ToLower(st.Description), q) {
-				add(model.SearchHit{Kind: "stack", ID: st.Name, Title: st.Name, Subtitle: st.Status, Route: "docker"})
+				add(model.SearchHit{Kind: "stack", ID: st.Name, Title: st.Name, Subtitle: st.Status, Route: "containers?tab=stacks"})
 			}
 		}
 	}
@@ -194,7 +333,7 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 		if cs, err := s.runtime.ListContainers(r.Context(), true); err == nil {
 			for _, c := range cs {
 				if strings.Contains(strings.ToLower(c.Name), q) || strings.Contains(strings.ToLower(c.Image), q) {
-					add(model.SearchHit{Kind: "container", ID: c.ID, Title: c.Name, Subtitle: c.Image, Route: "docker"})
+					add(model.SearchHit{Kind: "container", ID: c.ID, Title: c.Name, Subtitle: c.Image, Route: "containers?tab=containers"})
 				}
 			}
 		}
@@ -202,7 +341,7 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 	if plist, err := s.plans.List(""); err == nil {
 		for _, p := range plist {
 			if strings.Contains(strings.ToLower(p.Title), q) || strings.Contains(strings.ToLower(p.ResourceName), q) {
-				add(model.SearchHit{Kind: "plan", ID: p.ID, Title: p.Title, Subtitle: p.Status, Route: "plans"})
+				add(model.SearchHit{Kind: "plan", ID: p.ID, Title: p.Title, Subtitle: p.Status, Route: "plans?tab=pending"})
 			}
 		}
 	}
@@ -211,7 +350,7 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 	}
 	for _, c := range s.loadCertMeta() {
 		if strings.Contains(strings.ToLower(c.Host), q) || strings.Contains(strings.ToLower(c.Issuer), q) {
-			add(model.SearchHit{Kind: "cert", ID: c.ID, Title: c.Host, Subtitle: fmt.Sprintf("%dd left", c.DaysRemaining), Route: "sites"})
+			add(model.SearchHit{Kind: "cert", ID: c.ID, Title: c.Host, Subtitle: fmt.Sprintf("%dd left", c.DaysRemaining), Route: "sites?tab=certs"})
 		}
 	}
 	if scheds, err := s.backup.ListSchedules(); err == nil {
@@ -308,6 +447,14 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 					}
 					add(model.SearchHit{Kind: "backup", ID: a.ID, Title: a.Filename, Subtitle: sub, Route: "automation?tab=backups"})
 				}
+			}
+		}
+	}
+	if len(hits) < 40 && s.probes != nil {
+		for _, ps := range s.probes.ListStatuses() {
+			hay := strings.ToLower(strings.Join([]string{ps.Target.Name, ps.Target.Type, ps.Target.URLOrAddr, ps.State}, " "))
+			if strings.Contains(hay, q) {
+				add(model.SearchHit{Kind: "probe", ID: ps.Target.ID, Title: ps.Target.Name, Subtitle: fmt.Sprintf("%s · %s", strings.ToUpper(ps.Target.Type), ps.State), Route: "overview"})
 			}
 		}
 	}
@@ -1572,7 +1719,7 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 		})
 	}()
 
-	ready, _ := json.Marshal(map[string]any{"type": "ready", "session_id": sid, "mode": sh.Mode()})
+	ready, _ := json.Marshal(map[string]any{"type": "ready", "session_id": sid, "mode": sh.Mode(), "interactive": true})
 	_ = ws.writeText(ready)
 
 	doneCh := make(chan struct{})
@@ -1648,7 +1795,9 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 			if json.Unmarshal(payload, &ctrl) == nil {
 				switch ctrl.Type {
 				case "resize":
-					_ = sh.Resize(ctrl.Cols, ctrl.Rows)
+					if c, rr, ok := parseTerminalResize(ctrl.Cols, ctrl.Rows); ok {
+						_ = sh.Resize(c, rr)
+					}
 					continue
 				case "ping":
 					continue
@@ -1664,6 +1813,13 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 			}
 		}
 	}
+}
+
+func parseTerminalResize(cols, rows int) (int, int, bool) {
+	if cols < 1 || cols > 500 || rows < 1 || rows > 500 {
+		return 0, 0, false
+	}
+	return cols, rows, true
 }
 
 func sameOriginCheck(r *http.Request) bool {

@@ -43,6 +43,7 @@ const (
 	TypeCertExpiring  = "cert_expiring"
 	TypeDriftDetected = "drift_detected"
 	TypeBackupFailed  = "backup_failed"
+	TypeProbeDown     = "probe_down"
 )
 
 // Supported channel types.
@@ -114,6 +115,7 @@ type Snapshot struct {
 	Disk          float64
 	Inode         float64
 	DownServices  []string
+	DownProbes    []string
 	ExpiringCerts map[string]int // cert target -> days remaining
 	DriftCount    int
 	BackupFailed  bool
@@ -875,6 +877,20 @@ func evalCondition(r Rule, snap Snapshot) (triggered bool, value float64, msg st
 			return true, 1, fmt.Sprintf("%s: 最近一次备份任务失败", r.Name)
 		}
 		return false, 0, ""
+	case TypeProbeDown:
+		target := strings.TrimSpace(r.Target)
+		if target != "" && target != "*" {
+			for _, p := range snap.DownProbes {
+				if p == target {
+					return true, 1, fmt.Sprintf("%s: probe %s is down", r.Name, p)
+				}
+			}
+			return false, 0, ""
+		}
+		if len(snap.DownProbes) > 0 {
+			return true, float64(len(snap.DownProbes)), fmt.Sprintf("%s: %d probe(s) down (%s)", r.Name, len(snap.DownProbes), strings.Join(snap.DownProbes, ", "))
+		}
+		return false, 0, ""
 	default:
 		return false, 0, ""
 	}
@@ -888,7 +904,7 @@ func ValidateRule(r *Rule) error {
 	}
 	switch r.Type {
 	case TypeCPUHigh, TypeMemHigh, TypeDiskHigh, TypeInodeHigh,
-		TypeServiceDown, TypeCertExpiring, TypeDriftDetected, TypeBackupFailed:
+		TypeServiceDown, TypeCertExpiring, TypeDriftDetected, TypeBackupFailed, TypeProbeDown:
 	default:
 		return fmt.Errorf("unsupported rule type %q", r.Type)
 	}

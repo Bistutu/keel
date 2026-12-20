@@ -35,13 +35,16 @@ import (
 )
 
 // Supported scheduled task types (BT & 1Panel parity).
+// TaskTypeBackupSite and TaskTypeCleanLogs remain accepted as backwards-compatible aliases.
 const (
-	TaskTypeShell      = "shell"
-	TaskTypeBackupSite = "backup_site"
-	TaskTypeBackupDB   = "backup_db"
-	TaskTypeURLCurl    = "url_curl"
-	TaskTypeCleanLogs  = "clean_logs"
-	TaskTypeRenewSSL   = "renew_ssl"
+	TaskTypeShell            = "shell"
+	TaskTypeBackupSiteConfig = "backup_site_config"
+	TaskTypeBackupSite       = "backup_site"
+	TaskTypeBackupDB         = "backup_db"
+	TaskTypeURLCurl          = "url_curl"
+	TaskTypeCleanKeelLogs    = "clean_keel_logs"
+	TaskTypeCleanLogs        = "clean_logs"
+	TaskTypeRenewSSL         = "renew_ssl"
 )
 
 const (
@@ -417,6 +420,9 @@ func (m *Manager) RunBackup(passphrase, policyID, author, source string) (model.
 		Status:  "ok",
 		Summary: fmt.Sprintf("created backup %s (encrypted=%v, %d bytes)", filename, encrypted, arch.SizeBytes),
 	})
+	if policyID != "pre-restore" {
+		m.maybeAutoUploadS3(arch)
+	}
 	return arch, nil
 }
 
@@ -514,15 +520,31 @@ func (m *Manager) RestoreArchive(id, passphrase, author, source string) (int, mo
 	}
 
 	// Pass 2b: extract entries safely with streaming bounded reads.
+	restored, err := m.extractTarGzValidated(arch, abs, passphrase, author, source, safety)
+	if err != nil {
+		return restored, safety, err
+	}
+	_ = m.store.AppendAudit(model.AuditEvent{
+		Actor:   author,
+		Source:  source,
+		Action:  "backup.restore",
+		Target:  arch.Filename,
+		Status:  "ok",
+		Summary: fmt.Sprintf("restored %d files (safety backup=%s)", restored, safety.Filename),
+	})
+	return restored, safety, nil
+}
+
+func (m *Manager) extractTarGzValidated(arch model.BackupArchive, abs, passphrase, author, source string, safety model.BackupArchive) (int, error) {
 	r2, close2, err := openArchiveTarGzReader(arch, abs, passphrase)
 	if err != nil {
-		return 0, safety, err
+		return 0, err
 	}
 	defer close2()
 
 	gr, err := gzip.NewReader(r2)
 	if err != nil {
-		return 0, safety, err
+		return 0, err
 	}
 	defer gr.Close()
 
@@ -535,36 +557,36 @@ func (m *Manager) RestoreArchive(id, passphrase, author, source string) (int, mo
 			break
 		}
 		if err != nil {
-			return restored, safety, err
+			return restored, err
 		}
 		if hdr.Typeflag == tar.TypeDir {
 			continue
 		}
 		if hdr.Typeflag != tar.TypeReg {
-			return restored, safety, fmt.Errorf("unsafe tar entry type %d for %q", hdr.Typeflag, hdr.Name)
+			return restored, fmt.Errorf("unsafe tar entry type %d for %q", hdr.Typeflag, hdr.Name)
 		}
 		rel, err := m.validateRestoreEntryPath(hdr.Name)
 		if err != nil {
-			return restored, safety, err
+			return restored, err
 		}
 		if hdr.Size < 0 || hdr.Size > maxRestoreFileBytes {
-			return restored, safety, fmt.Errorf("entry %q exceeds %d MiB per-file limit", rel, maxRestoreFileBytes>>20)
+			return restored, fmt.Errorf("entry %q exceeds %d MiB per-file limit", rel, maxRestoreFileBytes>>20)
 		}
 		limited := io.LimitReader(tr, maxRestoreFileBytes+1)
 		data, err := io.ReadAll(limited)
 		if err != nil {
-			return restored, safety, err
+			return restored, err
 		}
 		if int64(len(data)) > maxRestoreFileBytes {
-			return restored, safety, fmt.Errorf("entry %q exceeded per-file decompression limit", rel)
+			return restored, fmt.Errorf("entry %q exceeded per-file decompression limit", rel)
 		}
 		totalWritten += int64(len(data))
 		if totalWritten > maxRestoreTotalBytes {
-			return restored, safety, fmt.Errorf("archive exceeded %d MiB total restore limit", maxRestoreTotalBytes>>20)
+			return restored, fmt.Errorf("archive exceeded %d MiB total restore limit", maxRestoreTotalBytes>>20)
 		}
 		if store.IsSecretRel(rel) {
 			if err := m.store.WritePrivate(rel, string(data)); err != nil {
-				return restored, safety, err
+				return restored, err
 			}
 		} else {
 			if _, err := m.store.AtomicWrite(rel, string(data), store.WriteMeta{
@@ -573,20 +595,12 @@ func (m *Manager) RestoreArchive(id, passphrase, author, source string) (int, mo
 				Author:  author,
 				Source:  source,
 			}); err != nil {
-				return restored, safety, err
+				return restored, err
 			}
 		}
 		restored++
 	}
-	_ = m.store.AppendAudit(model.AuditEvent{
-		Actor:   author,
-		Source:  source,
-		Action:  "backup.restore",
-		Target:  arch.Filename,
-		Status:  "ok",
-		Summary: fmt.Sprintf("restored %d files (safety backup=%s)", restored, safety.Filename),
-	})
-	return restored, safety, nil
+	return restored, nil
 }
 
 func (m *Manager) validateRestoreEntryPath(name string) (string, error) {
@@ -1389,7 +1403,7 @@ func (m *Manager) RunScheduleNow(ctx context.Context, id, actor, source string) 
 	}
 
 	switch taskType {
-	case TaskTypeBackupSite:
+	case TaskTypeBackupSiteConfig, TaskTypeBackupSite:
 		outStr, runErr = m.execBackupSiteTask(ctx, task, actor, source)
 		if runErr != nil {
 			exitCode = 1
@@ -1404,7 +1418,7 @@ func (m *Manager) RunScheduleNow(ctx context.Context, id, actor, source string) 
 		if runErr != nil {
 			exitCode = 1
 		}
-	case TaskTypeCleanLogs:
+	case TaskTypeCleanKeelLogs, TaskTypeCleanLogs:
 		outStr, runErr = m.execCleanLogsTask(ctx, task)
 		if runErr != nil {
 			exitCode = 1
@@ -1642,13 +1656,13 @@ func ValidateScheduleTask(t *model.ScheduleTask) error {
 		if strings.TrimSpace(t.Command) == "" || strings.ContainsAny(t.Command, "\r\n") {
 			return errors.New("single-line command is required for shell tasks")
 		}
-	case TaskTypeBackupSite:
+	case TaskTypeBackupSiteConfig, TaskTypeBackupSite:
 		site := strings.TrimSpace(t.TaskParams["site"])
 		if err := model.ValidateName(site); err != nil {
-			return fmt.Errorf("backup_site requires valid task_params.site: %w", err)
+			return fmt.Errorf("%s requires valid task_params.site: %w", tt, err)
 		}
 		if strings.TrimSpace(t.Command) == "" {
-			t.Command = "keel cron:backup_site:" + site
+			t.Command = "keel cron:" + tt + ":" + site
 		}
 	case TaskTypeBackupDB:
 		connID := strings.TrimSpace(t.TaskParams["conn_id"])
@@ -1683,15 +1697,15 @@ func ValidateScheduleTask(t *model.ScheduleTask) error {
 			}
 			t.Command = method + " " + u
 		}
-	case TaskTypeCleanLogs:
+	case TaskTypeCleanKeelLogs, TaskTypeCleanLogs:
 		if raw := strings.TrimSpace(t.TaskParams["max_age_days"]); raw != "" {
 			days, err := strconv.Atoi(raw)
 			if err != nil || days < 1 || days > 3650 {
-				return errors.New("clean_logs max_age_days must be between 1 and 3650")
+				return fmt.Errorf("%s max_age_days must be between 1 and 3650", tt)
 			}
 		}
 		if strings.TrimSpace(t.Command) == "" {
-			t.Command = "keel cron:clean_logs"
+			t.Command = "keel cron:" + tt
 		}
 	case TaskTypeRenewSSL:
 		if raw := strings.TrimSpace(t.TaskParams["within_days"]); raw != "" {
@@ -1792,15 +1806,16 @@ func (m *Manager) execBackupSiteTask(ctx context.Context, task *model.ScheduleTa
 	list = append([]model.BackupArchive{arch}, list...)
 	_ = m.saveArchiveIndexLocked(list)
 	m.mu.Unlock()
+	summary := fmt.Sprintf("Backed up site config JSON + proxy conf (webroot/DB not included): %s -> %s (%d bytes)", siteName, filename, arch.SizeBytes)
 	_ = m.store.AppendAudit(model.AuditEvent{
 		Actor:   actor,
 		Source:  source,
 		Action:  "backup.site",
 		Target:  siteName,
 		Status:  "ok",
-		Summary: fmt.Sprintf("archived site %s -> %s (%d bytes)", siteName, filename, arch.SizeBytes),
+		Summary: summary,
 	})
-	return fmt.Sprintf("archived site %s -> %s (%d bytes)", siteName, filename, arch.SizeBytes), nil
+	return summary, nil
 }
 
 func (m *Manager) execBackupDBTask(ctx context.Context, task *model.ScheduleTask) (string, error) {
@@ -1897,7 +1912,7 @@ func (m *Manager) execCleanLogsTask(ctx context.Context, task *model.ScheduleTas
 			}
 		}
 	}
-	return fmt.Sprintf("cleaned %d rotated log files (%d bytes freed, max_age_days=%d)", removed, reclaimed, maxAgeDays), nil
+	return fmt.Sprintf("Cleaned Keel rotated logs only (*.1, *.gz, *.old): %d files (%d bytes freed, max_age_days=%d)", removed, reclaimed, maxAgeDays), nil
 }
 
 func (m *Manager) execRenewSSLTask(ctx context.Context, task *model.ScheduleTask) (string, error) {
@@ -2017,20 +2032,42 @@ func (m *Manager) SaveS3Config(cfg S3Config) (S3Config, error) {
 func (m *Manager) s3Client(httpClient *http.Client) (*S3Client, S3Config, error) {
 	cfg, err := LoadS3Config(m.store)
 	if err != nil {
-		return nil, S3Config{}, err
+		return nil, S3Config{}, fmt.Errorf("%w: %v", ErrS3NotConfigured, err)
+	}
+	if !cfg.Enabled {
+		return nil, S3Config{}, fmt.Errorf("%w: S3 off-site backup is disabled", ErrS3NotConfigured)
 	}
 	if err := ValidateS3Config(&cfg); err != nil {
-		return nil, S3Config{}, err
+		return nil, S3Config{}, fmt.Errorf("%w: %v", ErrS3NotConfigured, err)
 	}
 	secret, err := m.store.GetSecret(cfg.SecretKeyName)
 	if err != nil || strings.TrimSpace(secret) == "" {
-		return nil, S3Config{}, fmt.Errorf("S3 secret vault entry %q is missing", cfg.SecretKeyName)
+		return nil, S3Config{}, fmt.Errorf("%w: secret vault entry %q is missing", ErrS3NotConfigured, cfg.SecretKeyName)
 	}
 	cl, err := NewS3Client(cfg, secret, httpClient)
 	if err != nil {
-		return nil, S3Config{}, err
+		return nil, S3Config{}, fmt.Errorf("%w: %v", ErrS3NotConfigured, err)
 	}
 	return cl, cfg, nil
+}
+
+func (m *Manager) maybeAutoUploadS3(arch model.BackupArchive) {
+	cfg, err := LoadS3Config(m.store)
+	if err != nil || !cfg.Enabled || !cfg.AutoUploadS3 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if _, err := m.UploadArchiveToS3(ctx, arch.ID, nil); err != nil {
+		_ = m.store.AppendAudit(model.AuditEvent{
+			Actor:   "system",
+			Source:  "backup",
+			Action:  "backup.s3_auto_upload",
+			Target:  arch.Filename,
+			Status:  "error",
+			Summary: fmt.Sprintf("auto-upload failed (local archive preserved): %s", err.Error()),
+		})
+	}
 }
 
 // TestS3Connection verifies connectivity and SigV4 credentials via HeadBucket.
@@ -2086,4 +2123,178 @@ func (m *Manager) PruneS3Archives(ctx context.Context, keep int, httpClient *htt
 		keep = cfg.RetentionCount
 	}
 	return cl.PruneRemoteArchives(ctx, keep)
+}
+
+// DownloadS3Archive streams a remote S3 object under the configured prefix into dst.
+func (m *Manager) DownloadS3Archive(ctx context.Context, key string, dst io.Writer, maxBytes int64, httpClient *http.Client) (int64, error) {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return 0, err
+	}
+	return cl.GetObject(ctx, key, dst, maxBytes)
+}
+
+// DownloadS3ArchiveToFile downloads a remote S3 object into a private temp file under
+// backups/archives/ and returns its path, size, SHA-256 hex digest, and cleanup callback.
+func (m *Manager) DownloadS3ArchiveToFile(ctx context.Context, key string, httpClient *http.Client) (string, int64, string, func(), error) {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+	if _, err := cl.validateObjectKey(key); err != nil {
+		return "", 0, "", nil, err
+	}
+	dirAbs, err := m.store.SafePath("backups/archives")
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+	if err := os.MkdirAll(dirAbs, 0o700); err != nil {
+		return "", 0, "", nil, err
+	}
+	tmp, err := os.CreateTemp(dirAbs, ".s3-dl-*.tmp")
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", 0, "", nil, err
+	}
+	h := sha256.New()
+	n, err := cl.GetObject(ctx, key, io.MultiWriter(tmp, h), s3DefaultMaxDownloadBytes)
+	closeErr := tmp.Close()
+	if err != nil || closeErr != nil {
+		cleanup()
+		return "", 0, "", nil, firstNonNil(err, closeErr)
+	}
+	return tmpPath, n, hex.EncodeToString(h.Sum(nil)), cleanup, nil
+}
+
+// DeleteS3Object deletes a remote object under the configured S3 prefix.
+func (m *Manager) DeleteS3Object(ctx context.Context, key string, httpClient *http.Client) error {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return err
+	}
+	return cl.DeleteObject(ctx, key)
+}
+
+// S3RestoreResult describes the outcome of a dry-run or live restore from S3.
+type S3RestoreResult struct {
+	Key           string               `json:"key"`
+	DryRun        bool                 `json:"dry_run"`
+	Encrypted     bool                 `json:"encrypted"`
+	SizeBytes     int64                `json:"size_bytes"`
+	SHA256        string               `json:"sha256"`
+	FileCount     int                  `json:"file_count"`
+	Files         []string             `json:"files,omitempty"`
+	Restored      int                  `json:"restored"`
+	SafetyArchive *model.BackupArchive `json:"safety_archive,omitempty"`
+}
+
+// RestoreFromS3 downloads an archive from S3 into a temporary file, verifies its
+// format and tar entries, and either previews (dryRun=true) or restores it with a
+// pre-restore safety snapshot.
+func (m *Manager) RestoreFromS3(ctx context.Context, key string, dryRun bool) (S3RestoreResult, error) {
+	return m.RestoreFromS3WithOptions(ctx, key, "", dryRun, "system", "s3-restore", nil)
+}
+
+// RestoreFromS3WithOptions is the full form of RestoreFromS3 allowing explicit
+// passphrase, audit attribution, and HTTP client injection for tests.
+func (m *Manager) RestoreFromS3WithOptions(ctx context.Context, key, passphrase string, dryRun bool, author, source string, httpClient *http.Client) (S3RestoreResult, error) {
+	tmpPath, sizeBytes, shaHex, cleanup, err := m.DownloadS3ArchiveToFile(ctx, key, httpClient)
+	if err != nil {
+		return S3RestoreResult{}, err
+	}
+	defer cleanup()
+
+	encrypted, err := detectArchiveFormat(tmpPath)
+	if err != nil {
+		return S3RestoreResult{}, err
+	}
+	effectivePass := strings.TrimSpace(passphrase)
+	if encrypted && effectivePass == "" {
+		effectivePass = m.resolveScheduledPassphrase()
+	}
+	if encrypted && effectivePass == "" {
+		return S3RestoreResult{}, errors.New("encrypted S3 archive requires backup_passphrase secret")
+	}
+
+	base := filepath.Base(key)
+	arch := model.BackupArchive{
+		ID:        "s3:" + base,
+		Filename:  base,
+		SizeBytes: sizeBytes,
+		SHA256:    shaHex,
+		Encrypted: encrypted,
+	}
+
+	// Pass 1: validate every tar entry strictly before modifying disk.
+	r1, close1, err := openArchiveTarGzReader(arch, tmpPath, effectivePass)
+	if err != nil {
+		return S3RestoreResult{}, err
+	}
+	files, valErr := m.validateTarGzStream(r1)
+	close1()
+	if valErr != nil {
+		return S3RestoreResult{}, valErr
+	}
+
+	res := S3RestoreResult{
+		Key:       key,
+		DryRun:    dryRun,
+		Encrypted: encrypted,
+		SizeBytes: sizeBytes,
+		SHA256:    shaHex,
+		FileCount: len(files),
+		Files:     files,
+	}
+	if dryRun {
+		return res, nil
+	}
+
+	// Pass 2a: safety pre-restore backup (preserve encryption when available).
+	safety, err := m.RunBackup(effectivePass, "pre-restore", author, source)
+	if err != nil {
+		return res, fmt.Errorf("create safety pre-restore backup: %w", err)
+	}
+	res.SafetyArchive = &safety
+
+	// Pass 2b: bounded extraction reusing RestoreArchive's validated helper.
+	restored, err := m.extractTarGzValidated(arch, tmpPath, effectivePass, author, source, safety)
+	res.Restored = restored
+	if err != nil {
+		return res, err
+	}
+	_ = m.store.AppendAudit(model.AuditEvent{
+		Actor:   author,
+		Source:  source,
+		Action:  "backup.s3_restore",
+		Target:  key,
+		Status:  "ok",
+		Summary: fmt.Sprintf("restored %d files from S3 %s (safety backup=%s)", restored, key, safety.Filename),
+	})
+	return res, nil
+}
+
+func detectArchiveFormat(absPath string) (encrypted bool, err error) {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var hdr [8]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, errors.New("downloaded S3 archive is empty or unreadable")
+	}
+	if n >= 8 && (string(hdr[:8]) == encMagicV2 || string(hdr[:8]) == encMagicV1) {
+		return true, nil
+	}
+	if n >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b {
+		return false, nil
+	}
+	return false, errors.New("unsupported S3 archive format (expected gzip .tar.gz or KEELENC1/KEELENC2 .kenc)")
 }

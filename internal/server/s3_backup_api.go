@@ -1,9 +1,13 @@
 package server
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/Bistutu/keel/internal/auth"
@@ -34,6 +38,7 @@ func (s *Server) handleSaveS3Config(w http.ResponseWriter, r *http.Request, id a
 		SecretKeyName     string `json:"secret_key_name"`
 		UsePathStyle      bool   `json:"use_path_style"`
 		Enabled           bool   `json:"enabled"`
+		AutoUploadS3      bool   `json:"auto_upload_s3,omitempty"`
 		RetentionCount    int    `json:"retention_count,omitempty"`
 		AllowInsecureHTTP bool   `json:"allow_insecure_http,omitempty"`
 		SecretKey         string `json:"secret_key,omitempty"`
@@ -50,6 +55,7 @@ func (s *Server) handleSaveS3Config(w http.ResponseWriter, r *http.Request, id a
 		SecretKeyName:     req.SecretKeyName,
 		UsePathStyle:      req.UsePathStyle,
 		Enabled:           req.Enabled,
+		AutoUploadS3:      req.AutoUploadS3,
 		RetentionCount:    req.RetentionCount,
 		AllowInsecureHTTP: req.AllowInsecureHTTP,
 	}
@@ -94,7 +100,7 @@ func (s *Server) handleSaveS3Config(w http.ResponseWriter, r *http.Request, id a
 		Action:  "backup.s3_config_save",
 		Target:  saved.Bucket,
 		Status:  "ok",
-		Summary: fmt.Sprintf("enabled=%v bucket=%s prefix=%s", saved.Enabled, saved.Bucket, saved.Prefix),
+		Summary: fmt.Sprintf("enabled=%v auto_upload=%v bucket=%s prefix=%s", saved.Enabled, saved.AutoUploadS3, saved.Bucket, saved.Prefix),
 	})
 	writeOK(w, http.StatusOK, map[string]any{
 		"config":     saved,
@@ -102,9 +108,32 @@ func (s *Server) handleSaveS3Config(w http.ResponseWriter, r *http.Request, id a
 	})
 }
 
+func writeS3Err(w http.ResponseWriter, err error) {
+	if errors.Is(err, backup.ErrS3NotConfigured) || errors.Is(err, backup.ErrInvalidS3Key) {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	writeErr(w, http.StatusBadGateway, "s3_error", err.Error())
+}
+
+func safeS3DownloadFilename(key string) string {
+	base := filepath.Base(strings.TrimSpace(strings.ReplaceAll(key, "\\", "/")))
+	var b strings.Builder
+	for _, r := range base {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	name := strings.Trim(b.String(), ".")
+	if name == "" {
+		return "backup.tar.gz"
+	}
+	return name
+}
+
 func (s *Server) handleTestS3Connection(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	if err := s.backup.TestS3Connection(r.Context(), nil); err != nil {
-		writeErr(w, http.StatusBadGateway, "s3_error", err.Error())
+		writeS3Err(w, err)
 		return
 	}
 	writeOK(w, http.StatusOK, map[string]any{"ok": true})
@@ -113,7 +142,7 @@ func (s *Server) handleTestS3Connection(w http.ResponseWriter, r *http.Request, 
 func (s *Server) handleListS3Objects(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	objs, err := s.backup.ListS3Archives(r.Context(), nil)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "s3_error", err.Error())
+		writeS3Err(w, err)
 		return
 	}
 	if objs == nil {
@@ -152,7 +181,7 @@ func (s *Server) handleUploadS3Archive(w http.ResponseWriter, r *http.Request, i
 	}
 	obj, err := s.backup.UploadArchiveToS3(r.Context(), match.ID, nil)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "s3_error", err.Error())
+		writeS3Err(w, err)
 		return
 	}
 	writeOK(w, http.StatusOK, obj)
@@ -171,7 +200,7 @@ func (s *Server) handlePruneS3Archives(w http.ResponseWriter, r *http.Request, i
 	}
 	deleted, err := s.backup.PruneS3Archives(r.Context(), req.Keep, nil)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "s3_error", err.Error())
+		writeS3Err(w, err)
 		return
 	}
 	if deleted == nil {
@@ -186,4 +215,90 @@ func (s *Server) handlePruneS3Archives(w http.ResponseWriter, r *http.Request, i
 		Summary: fmt.Sprintf("pruned %d remote S3 archive(s) (keep=%d)", len(deleted), req.Keep),
 	})
 	writeOK(w, http.StatusOK, map[string]any{"deleted": deleted})
+}
+
+func (s *Server) handleS3DownloadObject(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if key == "" {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "query parameter \"key\" is required")
+		return
+	}
+	tmpPath, sizeBytes, _, cleanup, err := s.backup.DownloadS3ArchiveToFile(r.Context(), key, nil)
+	if err != nil {
+		writeS3Err(w, err)
+		return
+	}
+	defer cleanup()
+
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "s3_error", err.Error())
+		return
+	}
+	defer f.Close()
+
+	filename := safeS3DownloadFilename(key)
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Length", strconv.FormatInt(sizeBytes, 10))
+	_, _ = io.Copy(w, f)
+}
+
+func (s *Server) handleS3DeleteObject(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Key string `json:"key"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	key := strings.TrimSpace(req.Key)
+	if key == "" {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "key is required")
+		return
+	}
+	if err := s.backup.DeleteS3Object(r.Context(), key, nil); err != nil {
+		writeS3Err(w, err)
+		return
+	}
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "backup.s3_delete",
+		Target:  key,
+		Status:  "ok",
+		Summary: "deleted remote S3 backup object " + key,
+	})
+	writeOK(w, http.StatusOK, map[string]any{"deleted": true, "key": key})
+}
+
+func (s *Server) handleS3RestoreObject(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Key     string `json:"key"`
+		DryRun  bool   `json:"dry_run"`
+		Confirm bool   `json:"confirm"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	key := strings.TrimSpace(req.Key)
+	if key == "" {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "key is required")
+		return
+	}
+	if !req.DryRun && !req.Confirm {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "confirm=true is required for non-dry-run restore")
+		return
+	}
+	res, err := s.backup.RestoreFromS3WithOptions(r.Context(), key, "", req.DryRun, actorOf(id), id.Kind, nil)
+	if err != nil {
+		if errors.Is(err, backup.ErrS3NotConfigured) || errors.Is(err, backup.ErrInvalidS3Key) {
+			writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "s3_error", err.Error())
+		return
+	}
+	writeOK(w, http.StatusOK, res)
 }
