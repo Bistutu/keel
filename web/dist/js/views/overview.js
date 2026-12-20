@@ -2,6 +2,7 @@
 // with in-place SVG chart updates, host readiness checklist, and full uptime probe management.
 
 import { keelAPI, api } from '../api.js';
+import { tp } from '../i18n.js';
 import { createViewScope } from '../core/store.js';
 import { OVERVIEW_TABS, syncTabParam } from '../core/router.js';
 import {
@@ -538,12 +539,13 @@ export async function mount(el, ctx) {
     const svcN = Number(counts.services) || 0;
     const planN = Number(counts.pending_plans) || 0;
     const driftN = Number(counts.drift) || 0;
+    const curLang = typeof ctx.lang === 'function' ? ctx.lang() : ctx.lang;
     el.querySelector('#ov-ss-foot').textContent = [
-      t.p(sitesN, 'overview.siteOne', 'overview.siteMany', { n: sitesN }),
-      t.p(stacksN, 'apps.countOne', 'apps.countMany', { n: stacksN }),
-      t.p(svcN, 'overview.svcOne', 'overview.svcMany', { n: svcN }),
+      tp(sitesN, 'overview.siteOne', 'overview.siteMany', { n: sitesN }, curLang),
+      tp(stacksN, 'apps.countOne', 'apps.countMany', { n: stacksN }, curLang),
+      tp(svcN, 'overview.svcOne', 'overview.svcMany', { n: svcN }, curLang),
       t('overview.pendingCount', { n: planN }),
-      t.p(driftN, 'overview.editOne', 'overview.editMany', { n: driftN }),
+      tp(driftN, 'overview.editOne', 'overview.editMany', { n: driftN }, curLang),
     ].join(' · ');
 
     // In-place chart updates: mount once, then mutate SVG geometry without losing hover/focus.

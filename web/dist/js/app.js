@@ -107,6 +107,7 @@ function safeStorageSet(k, v) {
 function t(key, params) {
   return createT(store.get('lang'))(key, params);
 }
+t.p = (count, oneKey, otherKey, vars = {}) => tp(count, oneKey, otherKey, vars, store.get('lang'));
 
 function formatAuthError(err) {
   const status = Number(err?.status) || 0;

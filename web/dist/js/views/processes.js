@@ -1,6 +1,7 @@
 // View 2: Processes & OS Updates — Non-destructive live sortable process table, kernel-thread filter, guarded signaling.
 
 import { keelAPI } from '../api.js';
+import { tp } from '../i18n.js';
 import {
   esc,
   asArray,
@@ -154,7 +155,8 @@ export async function mount(el, ctx) {
     const manager = updates.manager || '-';
 
     if (subEl) {
-      const countText = t.p(pendingCount, 'updatesCount_one', 'updatesCount_other');
+      const curLang = typeof ctx.lang === 'function' ? ctx.lang() : ctx.lang;
+      const countText = tp(pendingCount, 'updatesCount_one', 'updatesCount_other', { count: pendingCount }, curLang);
       subEl.textContent = `${manager} · ${countText}`;
     }
     if (badgeEl) {
