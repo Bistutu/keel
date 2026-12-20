@@ -320,7 +320,51 @@ func (s *Server) handleACMEInfo(w http.ResponseWriter, r *http.Request, id auth.
 		"certbot_available":    acme.CertbotAvailable(),
 		"default_staging":      true,
 		"has_cloudflare_token": s.store.HasSecret(acme.DefaultCloudflareKeyName),
+		"auto_renew":           s.loadACMEAutoRenewConfig(),
 	})
+}
+
+func (s *Server) handleACMESetAutoRenew(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Enabled       *bool `json:"enabled"`
+		WithinDays    *int  `json:"within_days"`
+		IntervalHours *int  `json:"interval_hours"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	s.acmeCfgMu.Lock()
+	cfg := s.loadACMEAutoRenewConfigLocked()
+	if req.Enabled != nil {
+		cfg.Enabled = *req.Enabled
+	}
+	if req.WithinDays != nil {
+		cfg.WithinDays = *req.WithinDays
+	}
+	if req.IntervalHours != nil {
+		cfg.IntervalHours = *req.IntervalHours
+	}
+	if err := validateACMEAutoRenewConfig(cfg); err != nil {
+		s.acmeCfgMu.Unlock()
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	if err := s.saveACMEAutoRenewConfigLocked(cfg); err != nil {
+		s.acmeCfgMu.Unlock()
+		writeStoreErr(w, err)
+		return
+	}
+	s.acmeCfgMu.Unlock()
+
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "acme.auto_renew_updated",
+		Target:  "auto_renew",
+		Status:  "ok",
+		Summary: fmt.Sprintf("enabled=%v within_days=%d interval_hours=%d", cfg.Enabled, cfg.WithinDays, cfg.IntervalHours),
+	})
+	writeOK(w, http.StatusOK, cfg)
 }
 
 func (s *Server) handleACMESetCloudflareToken(w http.ResponseWriter, r *http.Request, id auth.Identity) {

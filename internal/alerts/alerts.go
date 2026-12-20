@@ -11,12 +11,14 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,6 +51,11 @@ const (
 	ChannelSlack    = "slack"
 	ChannelDiscord  = "discord"
 	ChannelTelegram = "telegram"
+	ChannelDingTalk = "dingtalk"
+	ChannelFeishu   = "feishu"
+	ChannelWeCom    = "wecom"
+	ChannelBark     = "bark"
+	ChannelNtfy     = "ntfy"
 )
 
 var (
@@ -56,6 +63,7 @@ var (
 	ErrNotFound = errors.New("alert resource not found")
 	idRe        = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 	botTokenRe  = regexp.MustCompile(`/bot[^/]+/`)
+	signQueryRe = regexp.MustCompile(`([?&]sign=)[^&\s"]+`)
 )
 
 // SecretResolver fetches a channel secret (webhook HMAC key or Telegram bot token)
@@ -582,7 +590,9 @@ func (e *Engine) send(ctx context.Context, ch Channel, ev Event) DeliveryResult 
 	var targetURL string
 	var body []byte
 	var err error
+	contentType := "application/json"
 	text := formatTextMessage(ev)
+	title := formatTitle(ev)
 
 	switch ch.Type {
 	case ChannelWebhook:
@@ -608,38 +618,100 @@ func (e *Engine) send(ctx context.Context, ch Channel, ev Event) DeliveryResult 
 			"chat_id": ch.ChatID,
 			"text":    text,
 		})
+	case ChannelDingTalk:
+		targetURL = ch.TargetURL
+		if secret != "" {
+			ts := strconv.FormatInt(e.now().UTC().UnixMilli(), 10)
+			targetURL, err = appendDingTalkSign(targetURL, ts, secret)
+		}
+		if err == nil {
+			body, err = json.Marshal(map[string]any{
+				"msgtype": "text",
+				"text":    map[string]string{"content": text},
+			})
+		}
+	case ChannelFeishu:
+		targetURL = ch.TargetURL
+		payload := map[string]any{
+			"msg_type": "text",
+			"content":  map[string]string{"text": text},
+		}
+		if secret != "" {
+			ts := strconv.FormatInt(e.now().UTC().Unix(), 10)
+			payload["timestamp"] = ts
+			payload["sign"] = signFeishu(ts, secret)
+		}
+		body, err = json.Marshal(payload)
+	case ChannelWeCom:
+		targetURL = ch.TargetURL
+		body, err = json.Marshal(map[string]any{
+			"msgtype":  "markdown",
+			"markdown": map[string]string{"content": formatMarkdownMessage(ev)},
+		})
+	case ChannelBark:
+		targetURL = ch.TargetURL
+		msgBody := ev.Message
+		if msgBody == "" {
+			msgBody = text
+		}
+		body, err = json.Marshal(map[string]string{
+			"title": title,
+			"body":  msgBody,
+			"group": "keel",
+			"level": barkLevel(ev),
+		})
+	case ChannelNtfy:
+		targetURL = ch.TargetURL
+		contentType = "text/plain; charset=utf-8"
+		body = []byte(text)
 	default:
 		res.Error = fmt.Sprintf("unsupported channel type %q", ch.Type)
 		return res
 	}
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = redactSecret(err.Error(), secret)
 		return res
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
-		res.Error = redactBotToken(err.Error())
+		res.Error = redactSecret(err.Error(), secret)
 		return res
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("User-Agent", "Keel-Alerts/1.0")
-	if ch.Type == ChannelWebhook {
+	switch ch.Type {
+	case ChannelWebhook:
 		req.Header.Set("X-Keel-Event", "alert")
 		if secret != "" {
 			req.Header.Set("X-Keel-Signature", SignPayload(body, secret))
+		}
+	case ChannelBark:
+		if secret != "" {
+			req.Header.Set("Authorization", "Bearer "+secret)
+		}
+	case ChannelNtfy:
+		req.Header.Set("Title", sanitizeHeaderValue(title))
+		req.Header.Set("Priority", ntfyPriority(ev))
+		req.Header.Set("Tags", ntfyTags(ev))
+		if secret != "" {
+			req.Header.Set("Authorization", "Bearer "+secret)
 		}
 	}
 
 	resp, err := e.client.Do(req)
 	if err != nil {
-		res.Error = redactBotToken(err.Error())
+		res.Error = redactSecret(err.Error(), secret)
 		return res
 	}
 	defer resp.Body.Close()
-	_, _ = io.CopyN(io.Discard, resp.Body, maxResponseBody)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody))
 	res.StatusCode = resp.StatusCode
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if pErr := checkProviderResponse(ch.Type, respBody, secret); pErr != "" {
+			res.Error = pErr
+			return res
+		}
 		res.OK = true
 		return res
 	}
@@ -652,6 +724,70 @@ func SignPayload(body []byte, secret string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+func signDingTalk(timestamp, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(timestamp + "\n" + secret))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func appendDingTalkSign(rawURL, timestamp, secret string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("timestamp", timestamp)
+	q.Set("sign", signDingTalk(timestamp, secret))
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func signFeishu(timestamp, secret string) string {
+	mac := hmac.New(sha256.New, []byte(timestamp+"\n"+secret))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func checkProviderResponse(chType string, body []byte, secret string) string {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	switch chType {
+	case ChannelDingTalk, ChannelWeCom:
+		var r struct {
+			ErrCode int    `json:"errcode"`
+			ErrMsg  string `json:"errmsg"`
+		}
+		if json.Unmarshal(trimmed, &r) == nil && r.ErrCode != 0 {
+			return fmt.Sprintf("%s error %d: %s", chType, r.ErrCode, redactSecret(r.ErrMsg, secret))
+		}
+	case ChannelFeishu:
+		var r struct {
+			Code          int    `json:"code"`
+			Msg           string `json:"msg"`
+			StatusCode    int    `json:"StatusCode"`
+			StatusMessage string `json:"StatusMessage"`
+		}
+		if json.Unmarshal(trimmed, &r) == nil {
+			if r.Code != 0 {
+				return fmt.Sprintf("feishu error %d: %s", r.Code, redactSecret(r.Msg, secret))
+			}
+			if r.StatusCode != 0 {
+				return fmt.Sprintf("feishu error %d: %s", r.StatusCode, redactSecret(r.StatusMessage, secret))
+			}
+		}
+	case ChannelBark:
+		var r struct {
+			Code    *int   `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(trimmed, &r) == nil && r.Code != nil && *r.Code != 0 && (*r.Code < 200 || *r.Code >= 300) {
+			return fmt.Sprintf("bark error %d: %s", *r.Code, redactSecret(r.Message, secret))
+		}
+	}
+	return ""
 }
 
 func (e *Engine) appendEvent(ev Event) {
@@ -785,7 +921,10 @@ func ValidateChannel(c *Channel) error {
 		return errors.New("channel name is required")
 	}
 	switch c.Type {
-	case ChannelWebhook, ChannelSlack, ChannelDiscord:
+	case ChannelWebhook, ChannelSlack, ChannelDiscord,
+		ChannelDingTalk, ChannelFeishu, ChannelWeCom,
+		ChannelBark, ChannelNtfy:
+		c.TargetURL = strings.TrimSpace(c.TargetURL)
 		if !strings.HasPrefix(c.TargetURL, "https://") && !strings.HasPrefix(c.TargetURL, "http://") {
 			return errors.New("channel target_url must start with http:// or https://")
 		}
@@ -863,16 +1002,87 @@ func pickChannels(m map[string]Channel, ids []string) []Channel {
 	return out
 }
 
-func formatTextMessage(ev Event) string {
-	label := "FIRING"
+func statusLabel(ev Event) string {
 	if ev.Status == "resolved" {
-		label = "RESOLVED"
+		return "RESOLVED"
 	}
-	return fmt.Sprintf("[%s][%s] %s — %s", label, strings.ToUpper(ev.Severity), ev.RuleName, ev.Message)
+	return "FIRING"
+}
+
+func formatTitle(ev Event) string {
+	return fmt.Sprintf("[%s][%s] %s", statusLabel(ev), strings.ToUpper(ev.Severity), ev.RuleName)
+}
+
+func formatTextMessage(ev Event) string {
+	return fmt.Sprintf("%s — %s", formatTitle(ev), ev.Message)
+}
+
+func formatMarkdownMessage(ev Event) string {
+	return fmt.Sprintf("**%s**\n%s", formatTitle(ev), ev.Message)
+}
+
+func barkLevel(ev Event) string {
+	if ev.Status == "resolved" {
+		return "passive"
+	}
+	switch ev.Severity {
+	case "critical":
+		return "critical"
+	case "warning":
+		return "timeSensitive"
+	default:
+		return "active"
+	}
+}
+
+func ntfyPriority(ev Event) string {
+	if ev.Status == "resolved" {
+		return "low"
+	}
+	switch ev.Severity {
+	case "critical":
+		return "urgent"
+	case "warning":
+		return "high"
+	default:
+		return "default"
+	}
+}
+
+func ntfyTags(ev Event) string {
+	if ev.Status == "resolved" {
+		return "white_check_mark"
+	}
+	switch ev.Severity {
+	case "critical":
+		return "rotating_light"
+	case "warning":
+		return "warning"
+	default:
+		return "information_source"
+	}
+}
+
+func sanitizeHeaderValue(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
 }
 
 func redactBotToken(s string) string {
 	return botTokenRe.ReplaceAllString(s, "/bot[REDACTED]/")
+}
+
+func redactSecret(s, secret string) string {
+	s = redactBotToken(s)
+	s = signQueryRe.ReplaceAllString(s, `${1}[REDACTED]`)
+	if secret != "" {
+		s = strings.ReplaceAll(s, secret, "[REDACTED]")
+		if esc := url.QueryEscape(secret); esc != "" && esc != secret {
+			s = strings.ReplaceAll(s, esc, "[REDACTED]")
+		}
+	}
+	return s
 }
 
 func randID() string {

@@ -1,6 +1,6 @@
 # Keel MCP Server Guide (v1.1.2)
 
-Keel exposes **20 grouped MCP tools**, **6 static Resources**, **4 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`) on both local **stdio** (`keel mcp`) and **HTTP** (`POST /mcp`).
+Keel exposes **20 grouped MCP tools**, **10 static Resources**, **6 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol negotiation (`2024-11-05`, `2025-03-26`, `2025-06-18`) on both local **stdio** (`keel mcp`) and **HTTP** (`POST /mcp`).
 
 All tool responses are compact JSON capped at **`32 KiB`** (setting `"truncated": true` when trimmed) so AI agent context windows remain clean. Max JSON-RPC request line size is `4 MiB`.
 
@@ -20,7 +20,7 @@ All tool responses are compact JSON capped at **`32 KiB`** (setting `"truncated"
 ```
 
 - All diagnostic logs go to `stderr`; `stdout` emits pure JSON-RPC lines only.
-- `keel mcp` disables competing firewall Deadman recovery (`firewall.NewWithOptions(st, true)`) so it never races a running `keel serve` daemon.
+- `keel mcp` disables competing firewall Deadman recovery (`firewall.NewWithOptions(st, true)`) and skips `bm.StartScheduler()` so it never races a running `keel serve` daemon, while wiring optional providers (`Metrics`, `Docker`, `Certs`, `Alerts`, `Cron`, `Backup`, `Database`, `Security`, `ACME`, `AccessStats`) via `cmd/keel/mcp_wire.go` for parity with HTTP.
 
 ### 2. HTTP (`POST /mcp`)
 
@@ -92,7 +92,7 @@ sequenceDiagram
 | `keel_propose_change` | `propose_only` | `title`, `rationale?`, `resource_type`, `resource_name?`, `action?`, `payload?`, `target_path?`, `proposed_content?`, `ttl_seconds?`, `steps?` | Single or 1..10 ordered `steps[]` w/ LIFO rollback; `.env` vaulted in `secrets/`; blocks protected paths |
 | `keel_decide_plan` | `operator` | `action`: `approve \| reject \| rollback`, `id`, `reason?`, `confirm_high_risk?` | High-risk approve/rollback requires `confirm_high_risk: true` |
 
-## Resources (6 Static + 4 URI Templates)
+## Resources (10 Static + 6 URI Templates)
 
 **Static Resources**:
 - `keel://overview` (`application/json`) — Host summary, engine/docker/git status, deadman state, counts
@@ -101,10 +101,16 @@ sequenceDiagram
 - `keel://plans/pending` (`application/json`) — Compact pending Change Plan queue
 - `keel://audit/recent` (`application/json`) — Last 30 audit events (secrets omitted)
 - `keel://certs` (`application/json`) — Certificate inventory & expiry status
+- `keel://databases` (`application/json`) — DB driver availability & connection metadata (passwords/URIs redacted)
+- `keel://security` (`application/json`) — SSH config summary, key count/fingerprints, fail2ban jails & toolbox snapshot
+- `keel://alerts` (`application/json`) — Enabled alert rules, firing state & redacted notification channels
+- `keel://acme/orders` (`application/json`) — ACME orders & recent renewal logs (tokens/account keys omitted)
 
 **URI Templates**:
 - `keel://sites/{name}` (`application/json`) — Single site configuration
+- `keel://sites/{name}/access-stats` (`application/json`) — Parsed access-log analytics for a single site
 - `keel://stacks/{name}` (`application/json`) — Stack metadata, drift flag & masked env keys
+- `keel://services/{name}` (`application/json`) — Native `systemd` service spec & runtime status (env values masked)
 - `keel://logs/{source}` (`application/json`) — Filtered logs (`audit`, `keel`, `stack:<name>`, `site:<name>`)
 - `keel://revisions/{id}` (`text/x-diff`) — Unified diff for snapshot ID
 

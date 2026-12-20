@@ -2,11 +2,13 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/proxy"
 	"github.com/Bistutu/keel/internal/store"
 	"github.com/Bistutu/keel/internal/sysinfo"
 	"github.com/Bistutu/keel/internal/topology"
@@ -33,11 +35,17 @@ var staticResources = []resourceDef{
 	{URI: "keel://plans/pending", Name: "Pending Change Plans", Description: "Compact summary list of pending Change Plans awaiting human review.", MimeType: "application/json"},
 	{URI: "keel://audit/recent", Name: "Recent Audit Events", Description: "Last 30 security and operations audit events (secret values omitted).", MimeType: "application/json"},
 	{URI: "keel://certs", Name: "TLS Certificates", Description: "Managed, local, and inspected SSL/TLS certificate inventory and expiry status.", MimeType: "application/json"},
+	{URI: "keel://databases", Name: "Databases", Description: "Database driver availability and connection metadata (no passwords or credentialed URIs).", MimeType: "application/json"},
+	{URI: "keel://security", Name: "Security Posture", Description: "SSH config summary, authorized key count/fingerprints, fail2ban jails, and toolbox snapshot.", MimeType: "application/json"},
+	{URI: "keel://alerts", Name: "Alerts", Description: "Enabled alert rules, currently firing alert state, and redacted notification channels.", MimeType: "application/json"},
+	{URI: "keel://acme/orders", Name: "ACME Orders", Description: "ACME certificate orders and recent renewal logs (tokens and account keys omitted).", MimeType: "application/json"},
 }
 
 var resourceTemplates = []resourceTemplateDef{
 	{URITemplate: "keel://sites/{name}", Name: "Site Config", Description: "Single reverse-proxy site configuration by name.", MimeType: "application/json"},
+	{URITemplate: "keel://sites/{name}/access-stats", Name: "Site Access Stats", Description: "Parsed access-log analytics for a single reverse-proxy site.", MimeType: "application/json"},
 	{URITemplate: "keel://stacks/{name}", Name: "Compose Stack", Description: "Single Compose stack metadata, drift flag, and masked env keys (no secret values).", MimeType: "application/json"},
+	{URITemplate: "keel://services/{name}", Name: "Systemd Service", Description: "Single native systemd service spec and runtime status (env values masked).", MimeType: "application/json"},
 	{URITemplate: "keel://logs/{source}", Name: "Recent Logs", Description: "Recent filtered logs for source (audit, keel, stack:<name>, site:<name>).", MimeType: "application/json"},
 	{URITemplate: "keel://revisions/{id}", Name: "Revision Diff", Description: "Unified diff for a specific config revision snapshot ID.", MimeType: "text/x-diff"},
 }
@@ -114,6 +122,99 @@ func (s *Server) handleResourcesRead(ctx context.Context, req rpcRequest, caller
 		} else {
 			text = encodeCompactLimited(s.certs.ListCerts(), MaxToolResponseBytes)
 		}
+	case uri == "keel://databases":
+		if s.database == nil {
+			text = encodeCompactLimited(map[string]any{
+				"drivers":     map[string]bool{},
+				"connections": []any{},
+			}, MaxToolResponseBytes)
+		} else {
+			conns, cErr := s.database.ListConnections()
+			err = cErr
+			if err == nil {
+				text = encodeCompactLimited(map[string]any{
+					"drivers":     s.database.DriverStatus(),
+					"connections": sanitizeDatabaseConnections(conns),
+				}, MaxToolResponseBytes)
+			}
+		}
+	case uri == "keel://security":
+		if s.security == nil {
+			text = encodeCompactLimited(map[string]any{
+				"ssh":      map[string]any{"available": false},
+				"ssh_keys": map[string]any{"count": 0, "fingerprints": []string{}},
+				"fail2ban": map[string]any{},
+				"toolbox":  map[string]any{},
+			}, MaxToolResponseBytes)
+		} else {
+			sshCfg, _ := s.security.SSHStatus(ctx)
+			keys, _ := s.security.SSHKeys()
+			f2b, _ := s.security.Fail2BanStatus(ctx)
+			tb, _ := s.security.ToolboxStatus(ctx)
+			text = encodeCompactLimited(map[string]any{
+				"ssh":      redactSecretsRecursive(sshCfg),
+				"ssh_keys": summarizeSSHKeys(keys),
+				"fail2ban": redactSecretsRecursive(f2b),
+				"toolbox":  redactSecretsRecursive(tb),
+			}, MaxToolResponseBytes)
+		}
+	case uri == "keel://alerts":
+		if s.alerts == nil {
+			text = encodeCompactLimited(map[string]any{
+				"rules":    []model.AlertRule{},
+				"firing":   []model.AlertEvent{},
+				"channels": []model.AlertChannel{},
+			}, MaxToolResponseBytes)
+		} else {
+			allRules := s.alerts.ListRules()
+			enabledRules := make([]model.AlertRule, 0, len(allRules))
+			for _, r := range allRules {
+				if r.Enabled {
+					enabledRules = append(enabledRules, r)
+				}
+			}
+			allEvents := s.alerts.ListEvents(100)
+			text = encodeCompactLimited(map[string]any{
+				"rules":    enabledRules,
+				"firing":   currentlyFiringAlerts(allEvents),
+				"channels": maskAlertChannels(s.alerts.ListChannels()),
+			}, MaxToolResponseBytes)
+		}
+	case uri == "keel://acme/orders":
+		if s.acme == nil {
+			text = encodeCompactLimited(map[string]any{
+				"orders":       []any{},
+				"renewal_logs": []any{},
+			}, MaxToolResponseBytes)
+		} else {
+			orders, oErr := s.acme.ListOrders()
+			err = oErr
+			if err == nil {
+				logs, lErr := s.acme.ListRenewalLogs(20)
+				if lErr != nil {
+					logs = []any{}
+				}
+				text = encodeCompactLimited(map[string]any{
+					"orders":       sanitizeACMEOrders(orders),
+					"renewal_logs": logs,
+				}, MaxToolResponseBytes)
+			}
+		}
+	case strings.HasPrefix(uri, "keel://sites/") && strings.HasSuffix(uri, "/access-stats"):
+		name := strings.TrimSuffix(strings.TrimPrefix(uri, "keel://sites/"), "/access-stats")
+		if err = model.ValidateName(name); err == nil {
+			if s.accessStats != nil {
+				var stats any
+				stats, err = s.accessStats.SiteAccessStats(name)
+				if err == nil {
+					text = encodeCompactLimited(stats, MaxToolResponseBytes)
+				}
+			} else {
+				if _, err = s.proxy.GetSite(name); err == nil {
+					text = encodeCompactLimited(proxy.AccessStats{}, MaxToolResponseBytes)
+				}
+			}
+		}
 	case strings.HasPrefix(uri, "keel://sites/"):
 		name := strings.TrimPrefix(uri, "keel://sites/")
 		if err = model.ValidateName(name); err == nil {
@@ -132,6 +233,16 @@ func (s *Server) handleResourcesRead(ctx context.Context, req rpcRequest, caller
 				st.Env = maskEnv(st.Env)
 				st.EnvMasked = true
 				text = encodeCompactLimited(st, MaxToolResponseBytes)
+			}
+		}
+	case strings.HasPrefix(uri, "keel://services/"):
+		name := strings.TrimPrefix(uri, "keel://services/")
+		if err = model.ValidateName(name); err == nil {
+			var svc model.ServiceSpec
+			svc, err = s.runtime.GetService(name)
+			if err == nil {
+				svc.Env = maskEnv(svc.Env)
+				text = encodeCompactLimited(svc, MaxToolResponseBytes)
 			}
 		}
 	case strings.HasPrefix(uri, "keel://logs/"):
@@ -196,4 +307,142 @@ func scrubAuditEvents(events []model.AuditEvent) []model.AuditEvent {
 		}
 	}
 	return out
+}
+
+func toGenericJSON(raw any) any {
+	if raw == nil {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var out any
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func redactSecretsRecursive(raw any) any {
+	return redactGenericValue(toGenericJSON(raw), nil)
+}
+
+func sanitizeDatabaseConnections(raw any) any {
+	v := toGenericJSON(raw)
+	if v == nil {
+		return []any{}
+	}
+	return redactGenericValue(v, func(lk string) bool {
+		return lk == "uri" || lk == "dsn" || lk == "connection_string"
+	})
+}
+
+func sanitizeACMEOrders(raw any) any {
+	v := toGenericJSON(raw)
+	if v == nil {
+		return []any{}
+	}
+	return stripACMESensitiveFields(v)
+}
+
+func stripACMESensitiveFields(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			lk := strings.ToLower(k)
+			if lk == "cloudflare_token_key" || lk == "key_auth" || lk == "token" ||
+				lk == "dns_value" || lk == "account_key" || lk == "private_key" ||
+				strings.Contains(lk, "secret") || strings.Contains(lk, "token") {
+				continue
+			}
+			out[k] = stripACMESensitiveFields(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = stripACMESensitiveFields(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func redactGenericValue(v any, extraKey func(lowerKey string) bool) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			lk := strings.ToLower(k)
+			if strings.Contains(lk, "password") || strings.Contains(lk, "passwd") ||
+				strings.Contains(lk, "secret") || strings.Contains(lk, "token") ||
+				strings.Contains(lk, "private_key") || (extraKey != nil && extraKey(lk)) {
+				out[k] = "<redacted>"
+				continue
+			}
+			out[k] = redactGenericValue(val, extraKey)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, item := range x {
+			out[i] = redactGenericValue(item, extraKey)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func summarizeSSHKeys(raw any) map[string]any {
+	v := toGenericJSON(raw)
+	fps := make([]string, 0)
+	if items, ok := v.([]any); ok {
+		for _, item := range items {
+			switch entry := item.(type) {
+			case map[string]any:
+				if fp, ok := entry["fingerprint"].(string); ok && strings.TrimSpace(fp) != "" {
+					fps = append(fps, fp)
+				}
+			case string:
+				if strings.TrimSpace(entry) != "" {
+					fps = append(fps, entry)
+				}
+			}
+		}
+		return map[string]any{"count": len(items), "fingerprints": fps}
+	}
+	return map[string]any{"count": 0, "fingerprints": fps}
+}
+
+// currentlyFiringAlerts returns only alerts whose latest event (by CreatedAt,
+// breaking ties in favor of the first/newest entry from ListEvents) is "firing".
+func currentlyFiringAlerts(events []model.AlertEvent) []model.AlertEvent {
+	order := make([]string, 0)
+	latest := make(map[string]model.AlertEvent)
+	for _, ev := range events {
+		key := ev.RuleID
+		if key == "" {
+			key = ev.ID
+		}
+		prev, seen := latest[key]
+		if !seen {
+			order = append(order, key)
+			latest[key] = ev
+			continue
+		}
+		if ev.CreatedAt.After(prev.CreatedAt) {
+			latest[key] = ev
+		}
+	}
+	firing := make([]model.AlertEvent, 0)
+	for _, key := range order {
+		if ev := latest[key]; strings.EqualFold(ev.Status, "firing") {
+			firing = append(firing, ev)
+		}
+	}
+	return firing
 }

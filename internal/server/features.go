@@ -217,7 +217,97 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 	if scheds, err := s.backup.ListSchedules(); err == nil {
 		for _, sc := range scheds {
 			if strings.Contains(strings.ToLower(sc.Name), q) || strings.Contains(strings.ToLower(sc.Command), q) {
-				add(model.SearchHit{Kind: "schedule", ID: sc.ID, Title: sc.Name, Subtitle: sc.CronExpr, Route: "cron-backups"})
+				add(model.SearchHit{Kind: "schedule", ID: sc.ID, Title: sc.Name, Subtitle: sc.CronExpr, Route: "automation?tab=cron"})
+			}
+		}
+	}
+	if len(hits) < 40 && s.dbmgr != nil {
+		if conns, err := s.dbmgr.ListConnections(); err == nil {
+			for _, cn := range conns {
+				hay := strings.ToLower(strings.Join([]string{cn.Name, cn.Engine, cn.Host, cn.Database, cn.Notes}, " "))
+				if strings.Contains(hay, q) {
+					sub := cn.Engine
+					if cn.Host != "" {
+						if cn.Port > 0 {
+							sub = fmt.Sprintf("%s · %s:%d", cn.Engine, cn.Host, cn.Port)
+						} else {
+							sub = fmt.Sprintf("%s · %s", cn.Engine, cn.Host)
+						}
+					} else if cn.FilePath != "" {
+						sub = fmt.Sprintf("%s · %s", cn.Engine, cn.FilePath)
+					}
+					add(model.SearchHit{Kind: "database", ID: cn.ID, Title: cn.Name, Subtitle: sub, Route: "databases"})
+				}
+			}
+		}
+	}
+	if len(hits) < 40 && s.acme != nil {
+		for _, ord := range s.acme.ListOrders() {
+			domains := strings.Join(ord.Domains, ", ")
+			hay := strings.ToLower(strings.Join([]string{domains, ord.ID, ord.Status, ord.ChallengeType, ord.DNSProvider}, " "))
+			if strings.Contains(hay, q) {
+				title := domains
+				if title == "" {
+					title = ord.ID
+				}
+				sub := ord.Status
+				if ord.ChallengeType != "" {
+					sub = fmt.Sprintf("%s · %s", ord.Status, ord.ChallengeType)
+				}
+				add(model.SearchHit{Kind: "acme", ID: ord.ID, Title: title, Subtitle: sub, Route: "sites?tab=acme"})
+			}
+		}
+	}
+	if len(hits) < 40 && s.alerts != nil {
+		for _, rl := range s.alerts.ListRules() {
+			hay := strings.ToLower(strings.Join([]string{rl.Name, rl.Type, rl.Target, rl.Severity}, " "))
+			if strings.Contains(hay, q) {
+				add(model.SearchHit{Kind: "alert", ID: rl.ID, Title: rl.Name, Subtitle: fmt.Sprintf("%s · %s", rl.Severity, rl.Type), Route: "alerts?tab=rules"})
+			}
+		}
+		for _, ch := range s.alerts.ListChannels() {
+			// Intentionally exclude TargetURL, SecretKey, and ChatID to prevent secret leakage.
+			if strings.Contains(strings.ToLower(ch.Name), q) || strings.Contains(strings.ToLower(ch.Type), q) {
+				add(model.SearchHit{Kind: "alert", ID: ch.ID, Title: ch.Name, Subtitle: ch.Type, Route: "alerts?tab=channels"})
+			}
+		}
+	}
+	if len(hits) < 40 && s.firewall != nil {
+		if fwState, err := s.firewall.GetState(); err == nil {
+			for _, rl := range fwState.Rules {
+				hay := strings.ToLower(strings.Join([]string{rl.Comment, rl.Port, rl.Source, rl.Action, rl.Protocol}, " "))
+				if strings.Contains(hay, q) {
+					title := strings.TrimSpace(rl.Comment)
+					if title == "" {
+						title = fmt.Sprintf("%s %s/%s", rl.Action, rl.Protocol, rl.Port)
+					}
+					sub := fmt.Sprintf("%s %s", rl.Action, rl.Direction)
+					if rl.Port != "" {
+						sub += " " + rl.Protocol + "/" + rl.Port
+					}
+					if rl.Source != "" {
+						sub += " from " + rl.Source
+					}
+					add(model.SearchHit{Kind: "firewall", ID: rl.ID, Title: title, Subtitle: sub, Route: "firewall"})
+				}
+			}
+		}
+	}
+	if len(hits) < 40 && s.backup != nil {
+		if archs, err := s.backup.ListArchives(); err == nil {
+			for _, a := range archs {
+				hay := strings.ToLower(strings.Join([]string{a.Filename, a.ID, a.PolicyID}, " "))
+				if strings.Contains(hay, q) {
+					sub := a.PolicyID
+					if a.Encrypted {
+						if sub != "" {
+							sub += " · encrypted"
+						} else {
+							sub = "encrypted"
+						}
+					}
+					add(model.SearchHit{Kind: "backup", ID: a.ID, Title: a.Filename, Subtitle: sub, Route: "automation?tab=backups"})
+				}
 			}
 		}
 	}
@@ -960,12 +1050,6 @@ func (s *Server) handleSaveAlertChannel(w http.ResponseWriter, r *http.Request, 
 			break
 		}
 	}
-	if req.Secret != "" && req.Secret != "********" {
-		if err := s.store.SetSecret(secretKey, req.Secret); err != nil {
-			writeStoreErr(w, err)
-			return
-		}
-	}
 	ch := alerts.Channel{
 		ID:        chID,
 		Name:      req.Name,
@@ -973,11 +1057,34 @@ func (s *Server) handleSaveAlertChannel(w http.ResponseWriter, r *http.Request, 
 		TargetURL: req.TargetURL,
 		SecretKey: secretKey,
 		ChatID:    req.ChatID,
-		HasSecret: s.store.HasSecret(secretKey),
 		Enabled:   req.Enabled,
 	}
+	if err := alerts.ValidateChannel(&ch); err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	writingSecret := req.Secret != "" && req.Secret != "********"
+	hadSecret := s.store.HasSecret(secretKey)
+	prevSecret := ""
+	if writingSecret && hadSecret {
+		prevSecret, _ = s.store.GetSecret(secretKey)
+	}
+	if writingSecret {
+		if err := s.store.SetSecret(secretKey, req.Secret); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
+	ch.HasSecret = writingSecret || hadSecret
 	saved, err := s.alerts.SaveChannel(ch)
 	if err != nil {
+		if writingSecret {
+			if hadSecret {
+				_ = s.store.SetSecret(secretKey, prevSecret)
+			} else {
+				_ = s.store.DeleteSecret(secretKey)
+			}
+		}
 		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
 		return
 	}
@@ -1314,6 +1421,31 @@ func (s *Server) handleLogSources(w http.ResponseWriter, r *http.Request, id aut
 	if svcs, err := s.runtime.ListServices(); err == nil {
 		for _, sv := range svcs {
 			sources = append(sources, map[string]string{"source": "service:" + sv.Name, "target": sv.Name, "label": "Service: " + sv.Name})
+		}
+	}
+	if s.runtime.DockerAvailable() {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		cs, err := s.runtime.ListContainers(ctx, false)
+		cancel()
+		if err == nil {
+			for _, c := range cs {
+				cid := strings.TrimSpace(c.ID)
+				if !validDockerIDRe.MatchString(cid) {
+					cid = strings.TrimSpace(c.Name)
+				}
+				if !validDockerIDRe.MatchString(cid) {
+					continue
+				}
+				label := strings.TrimSpace(c.Name)
+				if label == "" {
+					label = cid
+				}
+				sources = append(sources, map[string]string{
+					"source": "container:" + cid,
+					"target": cid,
+					"label":  "Container: " + label,
+				})
+			}
 		}
 	}
 	writeOK(w, http.StatusOK, sources)

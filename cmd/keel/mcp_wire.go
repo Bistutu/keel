@@ -12,12 +12,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Bistutu/keel/internal/acme"
 	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/backup"
 	"github.com/Bistutu/keel/internal/dbmgr"
 	"github.com/Bistutu/keel/internal/mcp"
 	"github.com/Bistutu/keel/internal/model"
 	"github.com/Bistutu/keel/internal/netguard"
+	"github.com/Bistutu/keel/internal/proxy"
 	kruntime "github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
 	"github.com/Bistutu/keel/internal/sysinfo"
@@ -27,7 +29,7 @@ import (
 
 const certsMetaRel = "certs/meta.json"
 
-// wireMCPProviders attaches all 8 optional MCP providers to a stdio MCP server
+// wireMCPProviders attaches all 10 optional MCP providers to a stdio MCP server
 // without starting background schedulers (e.g., backup cron) that could race
 // a running keel daemon. The returned cleanup function stops the metrics sampler.
 func wireMCPProviders(m *mcp.Server, st *store.Store, rt *kruntime.Manager) func() {
@@ -61,6 +63,18 @@ func wireMCPProviders(m *mcp.Server, st *store.Store, rt *kruntime.Manager) func
 		fmt.Fprintf(os.Stderr, "keel mcp: database provider disabled: %v\n", err)
 	}
 	m.SetSecurity(mcpSecurityAdapter{mgr: syssec.New(syssec.Options{})})
+	if ac, err := acme.New(acme.Options{
+		DataDir:            st.DataDir(),
+		GetSecret:          st.GetSecret,
+		SetSecret:          st.SetSecret,
+		DeleteSecret:       st.DeleteSecret,
+		DefaultStagingMode: true,
+	}); err == nil {
+		m.SetACME(mcpACMEAdapter{mgr: ac})
+	} else {
+		fmt.Fprintf(os.Stderr, "keel mcp: acme provider disabled: %v\n", err)
+	}
+	m.SetAccessStats(mcpAccessStatsAdapter{pr: proxy.New(st)})
 
 	return func() {
 		sampler.Close()
@@ -366,4 +380,39 @@ func defaultAuthorizedKeysPath() (string, error) {
 		return "", errors.New("cannot resolve user home directory for authorized_keys")
 	}
 	return filepath.Join(home, ".ssh", "authorized_keys"), nil
+}
+
+type mcpACMEAdapter struct {
+	mgr *acme.Manager
+}
+
+func (a mcpACMEAdapter) ListOrders() (any, error) {
+	return a.mgr.ListOrders(), nil
+}
+
+func (a mcpACMEAdapter) ListRenewalLogs(limit int) (any, error) {
+	return a.mgr.ListRenewalLogs(limit), nil
+}
+
+type mcpAccessStatsAdapter struct {
+	pr *proxy.Manager
+}
+
+func (a mcpAccessStatsAdapter) SiteAccessStats(siteName string) (any, error) {
+	site, err := a.pr.GetSite(siteName)
+	if err != nil {
+		return nil, err
+	}
+	logPath := strings.TrimSpace(site.AccessLogPath)
+	if logPath == "" {
+		return proxy.AccessStats{}, nil
+	}
+	stats, err := proxy.AnalyzeAccessLogFile(logPath, 2<<20, 10)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return proxy.AccessStats{}, nil
+		}
+		return nil, err
+	}
+	return stats, nil
 }

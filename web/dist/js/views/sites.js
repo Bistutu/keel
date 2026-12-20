@@ -53,6 +53,44 @@ export async function mount(el, ctx) {
   await render();
 }
 
+const SITE_PRESET_SECURITY_HEADERS = {
+  'Strict-Transport-Security': 'max-age=31536000',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+
+const SITE_PRESET_CORS_HEADERS = {
+  'Access-Control-Allow-Origin': 'https://example.com',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Max-Age': '86400',
+};
+
+const SITE_PRESET_SENSITIVE_FILES = {
+  nginx: `# Block sensitive files
+location ~* (\\.(env|git|htaccess|htpasswd|ds_store|bak|sql|swp)$|/\\.git/) {
+    deny all;
+    return 404;
+}`,
+  caddy: `# Block sensitive files
+@keel_sensitive path_regexp (?i)(\\.(env|git|htaccess|htpasswd|ds_store|bak|sql|swp)$|/\\.git/)
+respond @keel_sensitive 404`,
+};
+
+function mergeHeaderPreset(textarea, preset) {
+  const merged = { ...splitHeadersText(textarea.value), ...preset };
+  textarea.value = Object.entries(merged).map(([k, v]) => `${k}: ${v}`).join('\n');
+}
+
+function siteEngineHintText(engine) {
+  if (engine === 'nginx') {
+    return 'Nginx: Basic Auth requires an htpasswd file on disk; RateLimit emits real limit_req_zone / limit_req directives.';
+  }
+  return 'Caddy: Edge RateLimit requires the optional caddy-ratelimit plugin; Basic Auth uses bcrypt hash from the secret vault.';
+}
+
 async function renderSitesList(body, ctx, reload) {
   const t = ctx.t;
   const [sitesResp, certsResp] = await Promise.all([
@@ -126,6 +164,7 @@ async function renderSitesList(body, ctx, reload) {
           <div class="field"><label for="f-name">ID (a-z0-9_-)</label><input class="input mono" id="f-name" value="${esc(s.name)}" ${existing ? 'readonly' : ''} placeholder="blog" /></div>
           <div class="field"><label for="f-engine">Proxy Engine</label><select class="select" id="f-engine"><option value="caddy"${s.proxy_engine !== 'nginx' ? ' selected' : ''}>Caddy</option><option value="nginx"${s.proxy_engine === 'nginx' ? ' selected' : ''}>Nginx</option></select></div>
         </div>
+        <div class="text-xs muted mb-sm" id="site-engine-hint">${esc(siteEngineHintText(s.proxy_engine === 'nginx' ? 'nginx' : 'caddy'))}</div>
         <div class="field"><label for="f-domains">Domains (,)</label><input class="input mono" id="f-domains" value="${esc(asArray(s.domains).join(', '))}" placeholder="blog.example.com" /></div>
         <div class="form-row">
           <div class="field"><label for="f-upstream">Upstream</label><input class="input mono" id="f-upstream" value="${esc(s.upstream || '')}" placeholder="http://127.0.0.1:3000" /></div>
@@ -140,14 +179,23 @@ async function renderSitesList(body, ctx, reload) {
           <div class="field"><label for="f-maxbody">Max Body (MB)</label><input class="input num" type="number" min="0" id="f-maxbody" value="${esc(s.max_body_mb || 0)}" /></div>
           <div class="field"><label for="f-notes">Notes</label><input class="input" id="f-notes" value="${esc(s.notes || '')}" /></div>
         </div>
-        <div class="field"><label for="f-headers">Headers (Key: Value)</label><textarea class="textarea ta-sm" id="f-headers">${esc(headersText)}</textarea></div>
+        <div class="field">
+          <label for="f-headers">Headers (Key: Value)</label>
+          <textarea class="textarea ta-sm" id="f-headers">${esc(headersText)}</textarea>
+          <div class="row gap-sm mt-sm">
+            <span class="text-xs muted">Presets:</span>
+            <button type="button" class="btn btn-sm" data-site-preset="security">${icon('shield', 12)}<span>Security Headers</span></button>
+            <button type="button" class="btn btn-sm" data-site-preset="cors">CORS (API)</button>
+            <button type="button" class="btn btn-sm" data-site-preset="sensitive-files">${icon('lock', 12)}<span>Block Sensitive Files</span></button>
+          </div>
+        </div>
         <div class="row mb-md">
           <label class="checkbox"><input type="checkbox" id="f-forcehttps"${s.force_https ? ' checked' : ''} /> Force HTTPS</label>
           <label class="checkbox"><input type="checkbox" id="f-ws"${s.websocket ? ' checked' : ''} /> WebSocket</label>
           <label class="checkbox"><input type="checkbox" id="f-compress"${s.compress ? ' checked' : ''} /> Compress (gzip/zstd)</label>
           <label class="checkbox"><input type="checkbox" id="f-enabled"${s.enabled ? ' checked' : ''} /> ${esc(t('enabled'))}</label>
         </div>
-        <details class="mb-md">
+        <details class="mb-md" id="site-advanced-details">
           <summary class="summary-btn">${esc(t('siteAdvancedTitle'))}</summary>
           <div class="stack-v mt-sm">
             <div class="field"><label for="f-upstreams">Upstreams (LB, one per line)</label><textarea class="textarea ta-sm" id="f-upstreams">${esc(asArray(s.upstreams).join('\n'))}</textarea></div>
@@ -167,6 +215,36 @@ async function renderSitesList(body, ctx, reload) {
         <button type="button" class="btn btn-primary" id="btn-site-save">${esc(t('apply'))}</button>
       `,
       onMount: (root, close) => {
+        const engineSel = root.querySelector('#f-engine');
+        const engineHint = root.querySelector('#site-engine-hint');
+        const headersEl = root.querySelector('#f-headers');
+        const snipEl = root.querySelector('#f-snip');
+        const advDetails = root.querySelector('#site-advanced-details');
+        engineSel?.addEventListener('change', () => {
+          if (engineHint) engineHint.textContent = siteEngineHintText(engineSel.value);
+        });
+        root.querySelectorAll('[data-site-preset]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const kind = btn.dataset.sitePreset;
+            if (kind === 'security') {
+              mergeHeaderPreset(headersEl, SITE_PRESET_SECURITY_HEADERS);
+              toast('Security Headers preset applied', 'ok');
+            } else if (kind === 'cors') {
+              mergeHeaderPreset(headersEl, SITE_PRESET_CORS_HEADERS);
+              toast('CORS (API) preset applied — update Allow-Origin for your domain', 'ok');
+            } else if (kind === 'sensitive-files') {
+              const eng = engineSel?.value === 'nginx' ? 'nginx' : 'caddy';
+              const snippet = SITE_PRESET_SENSITIVE_FILES[eng];
+              const cur = snipEl.value.trim();
+              if (!cur.includes('# Block sensitive files')) {
+                snipEl.value = cur ? `${cur}\n\n${snippet}` : snippet;
+              }
+              if (advDetails) advDetails.open = true;
+              toast(`Block Sensitive Files (${eng}) snippet added`, 'ok');
+            }
+          });
+        });
+
         const readForm = () => {
           const mode = root.querySelector('#f-tlsmode').value;
           const payload = {

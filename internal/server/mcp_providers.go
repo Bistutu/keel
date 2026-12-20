@@ -2,11 +2,16 @@ package server
 
 import (
 	"context"
+	"errors"
+	"os"
+	"strings"
 
+	"github.com/Bistutu/keel/internal/acme"
 	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/backup"
 	"github.com/Bistutu/keel/internal/dbmgr"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/proxy"
 	kruntime "github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
 	"github.com/Bistutu/keel/internal/sysinfo"
@@ -28,6 +33,10 @@ func (s *Server) wireMCPProviders() {
 		s.mcp.SetDatabase(mcpDatabaseAdapter{dm: s.dbmgr})
 	}
 	s.mcp.SetSecurity(mcpSecurityAdapter{})
+	if s.acme != nil {
+		s.mcp.SetACME(mcpACMEAdapter{mgr: s.acme})
+	}
+	s.mcp.SetAccessStats(mcpAccessStatsAdapter{pr: s.proxy})
 }
 
 type mcpMetricsAdapter struct {
@@ -260,4 +269,39 @@ func (mcpSecurityAdapter) ListHosts() (any, error) {
 		return nil, err
 	}
 	return entries, nil
+}
+
+type mcpACMEAdapter struct {
+	mgr *acme.Manager
+}
+
+func (a mcpACMEAdapter) ListOrders() (any, error) {
+	return a.mgr.ListOrders(), nil
+}
+
+func (a mcpACMEAdapter) ListRenewalLogs(limit int) (any, error) {
+	return a.mgr.ListRenewalLogs(limit), nil
+}
+
+type mcpAccessStatsAdapter struct {
+	pr *proxy.Manager
+}
+
+func (a mcpAccessStatsAdapter) SiteAccessStats(siteName string) (any, error) {
+	site, err := a.pr.GetSite(siteName)
+	if err != nil {
+		return nil, err
+	}
+	logPath := strings.TrimSpace(site.AccessLogPath)
+	if logPath == "" {
+		return proxy.AccessStats{}, nil
+	}
+	stats, err := proxy.AnalyzeAccessLogFile(logPath, 2<<20, 10)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return proxy.AccessStats{}, nil
+		}
+		return nil, err
+	}
+	return stats, nil
 }

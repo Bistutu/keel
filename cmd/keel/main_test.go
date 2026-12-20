@@ -268,7 +268,7 @@ func TestCLIWorkflowAndMCPStdio(t *testing.T) {
 		t.Fatalf("rollback failed: %v (%s)", err, stderr)
 	}
 
-	// 11. MCP stdio scope counts (read_only=17, propose_only=18, operator=20), resources (6), prompts (6), catalog + propose_change
+	// 11. MCP stdio scope counts (read_only=17, propose_only=18, operator=20), resources (10), prompts (6), catalog + propose_change
 	countTools := func(scope string) int {
 		in := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"cli-test","version":"1.0"}}}`,
@@ -323,8 +323,8 @@ func TestCLIWorkflowAndMCPStdio(t *testing.T) {
 		} `json:"result"`
 	}
 	_ = json.Unmarshal([]byte(lines[1]), &resList)
-	if len(resList.Result.Resources) != 6 {
-		t.Fatalf("expected 6 static MCP resources, got %d", len(resList.Result.Resources))
+	if len(resList.Result.Resources) != 10 {
+		t.Fatalf("expected 10 static MCP resources, got %d", len(resList.Result.Resources))
 	}
 	var prList struct {
 		Result struct {

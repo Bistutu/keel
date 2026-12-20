@@ -56,30 +56,37 @@ type Config struct {
 }
 
 type Server struct {
-	cfg           Config
-	setupToken    string
-	store         *store.Store
-	auth          *auth.Manager
-	proxy         *proxy.Manager
-	runtime       *runtime.Manager
-	firewall      *firewall.Manager
-	backup        *backup.Manager
-	alerts        *alerts.Engine
-	dbmgr         *dbmgr.Manager
-	acme          *acme.Manager
-	plans         *plans.Manager
-	mcp           *mcp.Server
-	sampler       *sysinfo.Sampler
-	terminals     *terminalRegistry
-	mux           *http.ServeMux
-	limiter       *auth.LoginGuard
-	assetOnce     sync.Once
-	assetSum      map[string]string
-	alertInterval time.Duration
-	alertCancel   context.CancelFunc
-	alertWG       sync.WaitGroup
-	alertStopOnce sync.Once
-	alertEvalMu   sync.Mutex
+	cfg              Config
+	setupToken       string
+	store            *store.Store
+	auth             *auth.Manager
+	proxy            *proxy.Manager
+	runtime          *runtime.Manager
+	firewall         *firewall.Manager
+	backup           *backup.Manager
+	alerts           *alerts.Engine
+	dbmgr            *dbmgr.Manager
+	acme             *acme.Manager
+	plans            *plans.Manager
+	mcp              *mcp.Server
+	sampler          *sysinfo.Sampler
+	terminals        *terminalRegistry
+	mux              *http.ServeMux
+	limiter          *auth.LoginGuard
+	assetOnce        sync.Once
+	assetSum         map[string]string
+	alertInterval    time.Duration
+	alertCancel      context.CancelFunc
+	alertWG          sync.WaitGroup
+	alertStopOnce    sync.Once
+	alertEvalMu      sync.Mutex
+	acmeTickInterval time.Duration
+	acmeStartDelay   time.Duration
+	acmeCancel       context.CancelFunc
+	acmeWG           sync.WaitGroup
+	acmeStopOnce     sync.Once
+	acmeRunMu        sync.Mutex
+	acmeCfgMu        sync.Mutex
 }
 
 type ctxKey string
@@ -228,6 +235,7 @@ func New(cfg Config) (*Server, error) {
 	s.precomputeAssetETags()
 	s.registerRoutes()
 	s.startAlertsLoop()
+	s.startACMELoop()
 	return s, nil
 }
 
@@ -235,6 +243,7 @@ func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) SetupToken() string  { return s.setupToken }
 
 func (s *Server) Close() error {
+	s.stopACMELoop()
 	s.stopAlertsLoop()
 	if s.terminals != nil {
 		s.terminals.closeAll()
@@ -723,6 +732,7 @@ func (s *Server) registerRoutes() {
 
 	// ACME / Let's Encrypt (PR #6)
 	m.HandleFunc("GET /api/v1/acme/info", s.withAuth(model.ScopeReadOnly, false, s.handleACMEInfo))
+	m.HandleFunc("PUT /api/v1/acme/auto-renew", s.withAuth(model.ScopeOperator, true, s.handleACMESetAutoRenew))
 	m.HandleFunc("PUT /api/v1/acme/cloudflare-token", s.withAuth(model.ScopeOperator, true, s.handleACMESetCloudflareToken))
 	m.HandleFunc("GET /api/v1/acme/orders", s.withAuth(model.ScopeReadOnly, false, s.handleACMEListOrders))
 	m.HandleFunc("POST /api/v1/acme/orders", s.withAuth(model.ScopeOperator, false, s.handleACMECreateOrder))

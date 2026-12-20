@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -157,7 +159,7 @@ func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
 		"@keel_deny remote_ip 203.0.113.9",
 		"@keel_not_allow not remote_ip 10.0.0.0/8",
 		"output file /var/log/keel/api.log",
-		"rate_limit 50 rps",
+		"# rate_limit 50 rps (edge enforcement requires optional caddy-ratelimit plugin)",
 		"basic_auth enabled for user \"ops\"",
 	} {
 		if !strings.Contains(caddy, want) {
@@ -166,7 +168,9 @@ func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
 	}
 
 	ng := RenderNginxSite(site)
+	zone := nginxRateLimitZone(site.Name)
 	for _, want := range []string{
+		"limit_req_zone $binary_remote_addr zone=" + zone + ":10m rate=50r/s;",
 		"upstream keel_api_gw {",
 		"server 127.0.0.1:8081;",
 		"server 127.0.0.1:8082;",
@@ -177,7 +181,7 @@ func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
 		"deny all;",
 		"location = /old { return 301 /new; }",
 		"access_log /var/log/keel/api.log;",
-		"rate_limit 50r/s",
+		"limit_req zone=" + zone + " burst=100 nodelay;",
 	} {
 		if !strings.Contains(ng, want) {
 			t.Errorf("Nginx config missing %q:\n%s", want, ng)
@@ -294,5 +298,125 @@ func TestAccessLogPathSafety(t *testing.T) {
 
 	if _, err := AnalyzeAccessLogFile(filepath.Join(tmp, "missing.log"), 4096, 5); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected os.ErrNotExist for missing file, got %v", err)
+	}
+}
+
+func TestNginxRateLimitZoneAndPresets(t *testing.T) {
+	zoneRe := regexp.MustCompile(`^keel_[a-z0-9_]+$`)
+
+	zDash := nginxRateLimitZone("a-b.com")
+	zUnder := nginxRateLimitZone("a_b.com")
+	if zDash == zUnder {
+		t.Fatalf("expected distinct zone names for a-b.com and a_b.com, both got %q", zDash)
+	}
+	if !zoneRe.MatchString(zDash) || !zoneRe.MatchString(zUnder) {
+		t.Fatalf("zone names must match %s, got %q and %q", zoneRe, zDash, zUnder)
+	}
+
+	// Hostile input cannot inject Nginx syntax or exceed bounded zone length.
+	zEvil := nginxRateLimitZone("evil; }\nlimit_req_zone foo " + strings.Repeat("x", 80))
+	if !zoneRe.MatchString(zEvil) || len(zEvil) > 48 {
+		t.Fatalf("unexpected sanitized zone %q (len=%d)", zEvil, len(zEvil))
+	}
+
+	// Long names sharing a prefix stay distinct.
+	prefix := strings.Repeat("a", 60)
+	if nginxRateLimitZone(prefix+"1") == nginxRateLimitZone(prefix+"2") {
+		t.Fatal("expected distinct zone names for long names sharing a prefix")
+	}
+
+	// Burst math: max(5, rps*2)
+	for _, tc := range []struct{ rps, want int }{
+		{1, 5},
+		{2, 5},
+		{3, 6},
+		{50, 100},
+	} {
+		if got := nginxRateLimitBurst(tc.rps); got != tc.want {
+			t.Fatalf("nginxRateLimitBurst(%d) = %d, want %d", tc.rps, got, tc.want)
+		}
+	}
+
+	// Placement: limit_req_zone outside server {}, limit_req inside location / for upstream and static sites.
+	for _, tc := range []struct {
+		name string
+		site model.Site
+	}{
+		{
+			name: "upstream",
+			site: model.Site{
+				Name:         "app-one",
+				Domains:      []string{"one.example.com"},
+				Upstream:     "http://127.0.0.1:8080",
+				RateLimitRPS: 2,
+				Enabled:      true,
+				TLSMode:      "off",
+			},
+		},
+		{
+			name: "static",
+			site: model.Site{
+				Name:         "docs-site",
+				Domains:      []string{"docs.example.com"},
+				StaticRoot:   "/srv/www/docs",
+				RateLimitRPS: 2,
+				Enabled:      true,
+				TLSMode:      "off",
+			},
+		},
+	} {
+		ng := RenderNginxSite(tc.site)
+		zone := nginxRateLimitZone(tc.site.Name)
+		zoneDecl := "limit_req_zone $binary_remote_addr zone=" + zone + ":10m rate=2r/s;"
+		reqUse := "limit_req zone=" + zone + " burst=5 nodelay;"
+		zoneIdx := strings.Index(ng, zoneDecl)
+		serverIdx := strings.Index(ng, "server {")
+		locIdx := strings.Index(ng, "location / {")
+		reqIdx := strings.Index(ng, reqUse)
+		if zoneIdx < 0 || serverIdx < 0 || zoneIdx >= serverIdx {
+			t.Fatalf("%s: expected limit_req_zone before server {}, got:\n%s", tc.name, ng)
+		}
+		if locIdx < 0 || reqIdx <= locIdx {
+			t.Fatalf("%s: expected limit_req inside location /, got:\n%s", tc.name, ng)
+		}
+		if _, err := exec.LookPath("nginx"); err == nil {
+			tmpFile := filepath.Join(t.TempDir(), tc.site.Name+".conf")
+			if err := os.WriteFile(tmpFile, []byte(ng), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := (nginxDriver{}).Validate(context.Background(), tmpFile); err != nil {
+				t.Fatalf("%s: nginx -t failed: %v\n%s", tc.name, err, ng)
+			}
+		}
+	}
+
+	// Ensure UI preset headers & snippets pass ValidateSite cleanly.
+	presetHeaders := map[string]string{
+		"Strict-Transport-Security":    "max-age=31536000",
+		"X-Content-Type-Options":       "nosniff",
+		"X-Frame-Options":              "DENY",
+		"Referrer-Policy":              "strict-origin-when-cross-origin",
+		"Permissions-Policy":           "camera=(), microphone=(), geolocation=()",
+		"Access-Control-Allow-Origin":  "https://example.com",
+		"Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+		"Access-Control-Allow-Headers": "Content-Type, Authorization",
+		"Access-Control-Max-Age":       "86400",
+	}
+	for _, snip := range []string{
+		"# Block sensitive files\nlocation ~* (\\.(env|git|htaccess|htpasswd|ds_store|bak|sql|swp)$|/\\.git/) {\n    deny all;\n    return 404;\n}",
+		"# Block sensitive files\n@keel_sensitive path_regexp (?i)(\\.(env|git|htaccess|htpasswd|ds_store|bak|sql|swp)$|/\\.git/)\nrespond @keel_sensitive 404",
+	} {
+		s := model.Site{
+			Name:          "preset-check",
+			Domains:       []string{"preset.example.com"},
+			Upstream:      "http://127.0.0.1:8080",
+			Headers:       presetHeaders,
+			CustomSnippet: snip,
+			Enabled:       true,
+			TLSMode:       "off",
+		}
+		if errs := ValidateSite(s); len(errs) != 0 {
+			t.Fatalf("expected presets to pass ValidateSite, got %+v", errs)
+		}
 	}
 }

@@ -1051,3 +1051,245 @@ func TestMCPResourcesPromptsHTTPAndCoreTools(t *testing.T) {
 		t.Fatalf("defaultStr mismatch")
 	}
 }
+
+type mockRichDBProvider struct{}
+
+func (mockRichDBProvider) DriverStatus() map[string]bool { return map[string]bool{"postgres": true} }
+func (mockRichDBProvider) ListConnections() (any, error) {
+	return []map[string]any{{
+		"id":           "db1",
+		"name":         "primary",
+		"engine":       "postgres",
+		"password":     "pg-super-secret",
+		"uri":          "postgres://admin:pg-super-secret@db/app",
+		"dsn":          "host=db password=pg-super-secret",
+		"has_password": true,
+	}}, nil
+}
+func (mockRichDBProvider) Ping(context.Context, string) (any, error)          { return nil, nil }
+func (mockRichDBProvider) ListDatabases(context.Context, string) (any, error) { return nil, nil }
+func (mockRichDBProvider) ListTables(context.Context, string, string) (any, error) {
+	return nil, nil
+}
+func (mockRichDBProvider) QueryReadOnly(context.Context, string, string, string, int) (any, error) {
+	return nil, nil
+}
+
+type mockRichSecProvider struct{}
+
+func (mockRichSecProvider) SSHStatus(context.Context) (any, error) {
+	return map[string]any{"available": true, "port": 2222, "host_private_key": "SECRET-KEY"}, nil
+}
+func (mockRichSecProvider) SSHKeys() (any, error) {
+	return []map[string]any{
+		{"id": "k1", "type": "ssh-ed25519", "key": "AAAAC3Nza-RAW-KEY-BODY", "fingerprint": "SHA256:abc123"},
+		{"id": "k2", "type": "ssh-rsa", "key": "AAAAB3Nza-RAW-KEY-2", "fingerprint": "SHA256:def456"},
+	}, nil
+}
+func (mockRichSecProvider) Fail2BanStatus(context.Context) (any, error) {
+	return map[string]any{"active": true, "jails": []map[string]any{{"name": "sshd", "currently_banned": 1}}}, nil
+}
+func (mockRichSecProvider) ListSessions() (any, error) { return []string{}, nil }
+func (mockRichSecProvider) ToolboxStatus(context.Context) (any, error) {
+	return map[string]any{"timezone": "UTC"}, nil
+}
+func (mockRichSecProvider) ListHosts() (any, error) { return []string{}, nil }
+
+type mockRichAlertProvider struct{}
+
+func (mockRichAlertProvider) ListRules() []model.AlertRule {
+	return []model.AlertRule{
+		{ID: "r1", Name: "Enabled Rule", Type: "cpu_high", Enabled: true},
+		{ID: "r2", Name: "Disabled Rule", Type: "mem_high", Enabled: false},
+	}
+}
+func (mockRichAlertProvider) ListChannels() []model.AlertChannel {
+	return []model.AlertChannel{{ID: "ch1", Name: "Ding", Kind: "dingtalk", URL: "https://oapi.dingtalk.com/robot/send?access_token=ding-secret", HasSecret: true, Enabled: true}}
+}
+func (mockRichAlertProvider) ListEvents(int) []model.AlertEvent {
+	t0 := time.Now().UTC().Add(-10 * time.Minute)
+	t1 := t0.Add(2 * time.Minute)
+	t2 := t1.Add(2 * time.Minute)
+	return []model.AlertEvent{
+		{ID: "e3", RuleID: "r2", Severity: "info", Title: "Resolved Later", Status: "resolved", CreatedAt: t2},
+		{ID: "e2", RuleID: "r2", Severity: "warning", Title: "Was Firing", Status: "firing", CreatedAt: t1},
+		{ID: "e1", RuleID: "r1", Severity: "critical", Title: "CPU Firing", Status: "firing", CreatedAt: t1},
+		{ID: "e0", RuleID: "r1", Severity: "info", Title: "Earlier Resolved", Status: "resolved", CreatedAt: t0},
+	}
+}
+
+type mockACMEProvider struct {
+	fail bool
+}
+
+func (a mockACMEProvider) ListOrders() (any, error) {
+	if a.fail {
+		return nil, errors.New("acme read failed")
+	}
+	return []map[string]any{{
+		"id":                   "ord1",
+		"domains":              []string{"app.example.com"},
+		"status":               "valid",
+		"cloudflare_token_key": "cf_api_token_secret",
+		"account_key":          "PRIVATE-ACCOUNT-KEY",
+		"challenges": []map[string]any{{
+			"domain":    "app.example.com",
+			"type":      "dns-01",
+			"status":    "valid",
+			"token":     "chal-tok-secret",
+			"key_auth":  "key-auth-secret",
+			"dns_value": "dns-val-secret",
+			"dns_name":  "_acme-challenge.app.example.com",
+		}},
+	}}, nil
+}
+
+func (a mockACMEProvider) ListRenewalLogs(limit int) (any, error) {
+	if a.fail {
+		return nil, errors.New("logs failed")
+	}
+	return []map[string]any{{"order_id": "ord1", "action": "renew", "status": "ok", "limit_seen": limit}}, nil
+}
+
+type mockAccessStatsProvider struct{}
+
+func (mockAccessStatsProvider) SiteAccessStats(siteName string) (any, error) {
+	if siteName != "web" {
+		return nil, store.ErrNotFound
+	}
+	return map[string]any{"site": siteName, "total_requests": 42}, nil
+}
+
+func TestMCPResourcesParityAndRedaction(t *testing.T) {
+	srv, _, pr, rt := setupTestMCP(t)
+	ro := auth.Identity{Scope: model.ScopeReadOnly}
+
+	// Verify exact counts: 10 static resources, 6 URI templates.
+	rl, _ := srv.Dispatch([]byte(`{"jsonrpc":"2.0","id":1,"method":"resources/list"}`), ro)
+	if rl.Error != nil {
+		t.Fatalf("resources/list error: %+v", rl.Error)
+	}
+	resList := rl.Result.(map[string]any)["resources"].([]resourceDef)
+	if len(resList) != 10 {
+		t.Fatalf("resources/list count = %d, want 10", len(resList))
+	}
+
+	tl, _ := srv.Dispatch([]byte(`{"jsonrpc":"2.0","id":2,"method":"resources/templates/list"}`), ro)
+	if tl.Error != nil {
+		t.Fatalf("resources/templates/list error: %+v", tl.Error)
+	}
+	tplList := tl.Result.(map[string]any)["resourceTemplates"].([]resourceTemplateDef)
+	if len(tplList) != 6 {
+		t.Fatalf("resources/templates/list count = %d, want 6", len(tplList))
+	}
+
+	// Create one site and one service with secret env.
+	if _, _, _, err := pr.SaveSite(model.Site{
+		Name: "web", Domains: []string{"web.example.com"}, Upstream: "http://127.0.0.1:8080", Enabled: true,
+	}, "admin", "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rt.SaveService(model.ServiceSpec{
+		Name: "worker", ExecStart: "/usr/bin/true", Env: map[string]string{"WORKER_SECRET": "svc-top-secret"}, Enabled: true,
+	}, "admin", "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	readRes := func(uri string, caller auth.Identity) (rpcResponse, string) {
+		req := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":%q}}`, uri)
+		r, _ := srv.Dispatch([]byte(req), caller)
+		if r.Error != nil {
+			return r, ""
+		}
+		contents := r.Result.(map[string]any)["contents"].([]map[string]any)
+		return r, contents[0]["text"].(string)
+	}
+
+	// Scope enforcement: empty scope denied on all new resources.
+	for _, uri := range []string{
+		"keel://databases", "keel://security", "keel://alerts", "keel://acme/orders",
+		"keel://sites/web/access-stats", "keel://services/worker",
+	} {
+		r, _ := readRes(uri, auth.Identity{Scope: ""})
+		if r.Error == nil || r.Error.Code != -32001 {
+			t.Errorf("empty scope on %s: expected -32001, got %+v", uri, r.Error)
+		}
+	}
+
+	// Nil-safe empty JSON fallbacks when providers are unset.
+	for _, tc := range []struct {
+		uri  string
+		want string
+	}{
+		{"keel://databases", `"connections":[]`},
+		{"keel://security", `"count":0`},
+		{"keel://alerts", `"rules":[]`},
+		{"keel://acme/orders", `"orders":[]`},
+		{"keel://sites/web/access-stats", `{`},
+	} {
+		r, txt := readRes(tc.uri, ro)
+		if r.Error != nil {
+			t.Fatalf("nil-provider read %s failed: %+v", tc.uri, r.Error)
+		}
+		if !strings.Contains(txt, tc.want) {
+			t.Errorf("nil-provider read %s: expected %q in %s", tc.uri, tc.want, txt)
+		}
+	}
+	// Unknown site access-stats returns -32002 even without accessStats provider.
+	if r, _ := readRes("keel://sites/missing/access-stats", ro); r.Error == nil || r.Error.Code != -32002 {
+		t.Fatalf("expected -32002 for missing site access-stats (nil provider), got %+v", r.Error)
+	}
+
+	// Attach rich mock providers and verify content + redaction.
+	srv.SetDatabase(mockRichDBProvider{})
+	srv.SetSecurity(mockRichSecProvider{})
+	srv.SetAlerts(mockRichAlertProvider{})
+	srv.SetACME(mockACMEProvider{})
+	srv.SetAccessStats(mockAccessStatsProvider{})
+
+	for _, tc := range []struct {
+		uri       string
+		mustHave  []string
+		mustAvoid []string
+	}{
+		{"keel://databases", []string{`"postgres":true`, `"db1"`, `\u003credacted\u003e`}, []string{"pg-super-secret", "postgres://admin:"}},
+		{"keel://security", []string{`"port":2222`, `"count":2`, "SHA256:abc123", "SHA256:def456", `"sshd"`}, []string{"AAAAC3Nza-RAW-KEY-BODY", "AAAAB3Nza-RAW-KEY-2", "SECRET-KEY"}},
+		{"keel://alerts", []string{"Enabled Rule", "CPU Firing", `\u003credacted\u003e`}, []string{"Disabled Rule", "Was Firing", "Resolved Later", "Earlier Resolved", "ding-secret"}},
+		{"keel://acme/orders", []string{"ord1", "app.example.com", "_acme-challenge.app.example.com", `"limit_seen":20`}, []string{"cf_api_token_secret", "PRIVATE-ACCOUNT-KEY", "chal-tok-secret", "key-auth-secret", "dns-val-secret"}},
+		{"keel://sites/web/access-stats", []string{`"total_requests":42`}, nil},
+		{"keel://services/worker", []string{`"name":"worker"`, `"WORKER_SECRET":"***"`}, []string{"svc-top-secret"}},
+	} {
+		r, txt := readRes(tc.uri, ro)
+		if r.Error != nil {
+			t.Fatalf("resources/read %s failed: %+v", tc.uri, r.Error)
+		}
+		for _, want := range tc.mustHave {
+			if !strings.Contains(txt, want) {
+				t.Errorf("%s missing %q in %s", tc.uri, want, txt)
+			}
+		}
+		for _, bad := range tc.mustAvoid {
+			if strings.Contains(txt, bad) {
+				t.Errorf("%s leaked %q in %s", tc.uri, bad, txt)
+			}
+		}
+	}
+
+	// Unknown names / URIs return -32002.
+	for _, uri := range []string{
+		"keel://sites/does-not-exist/access-stats",
+		"keel://services/does-not-exist",
+		"keel://acme/nonexistent",
+	} {
+		r, _ := readRes(uri, ro)
+		if r.Error == nil || r.Error.Code != -32002 {
+			t.Errorf("expected -32002 for %s, got %+v", uri, r.Error)
+		}
+	}
+
+	// ACME provider error path returns -32603.
+	srv.SetACME(mockACMEProvider{fail: true})
+	if r, _ := readRes("keel://acme/orders", ro); r.Error == nil || r.Error.Code != -32603 {
+		t.Fatalf("expected -32603 on ACME provider error, got %+v", r.Error)
+	}
+}

@@ -2,17 +2,58 @@
 
 import { keelAPI, openLogStream } from '../api.js';
 import { esc, asArray, toast } from '../core/dom.js';
-import { renderAnsiFragment } from '../core/ansi.js';
+import { parseAnsi } from '../core/ansi.js';
 import { icon } from '../icons.js';
 import { cardHead, downloadTextFile } from '../core/widgets.js';
 
 const MAX_LINES = 2000;
+const ERRORS_ONLY_RE = /error|fail|fatal|panic|crit|warn|5\d\d/i;
+const MAX_HIGHLIGHTS_PER_TOKEN = 200;
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function appendHighlightedText(parent, text, highlightRe, doc = document) {
+  if (!highlightRe || !text) {
+    if (text) parent.appendChild(doc.createTextNode(text));
+    return;
+  }
+  highlightRe.lastIndex = 0;
+  let last = 0;
+  let guard = 0;
+  let m;
+  while ((m = highlightRe.exec(text)) !== null && guard < MAX_HIGHLIGHTS_PER_TOKEN) {
+    guard++;
+    if (m[0].length === 0) {
+      if (highlightRe.lastIndex >= text.length) break;
+      highlightRe.lastIndex++;
+      continue;
+    }
+    if (m.index > last) {
+      parent.appendChild(doc.createTextNode(text.slice(last, m.index)));
+    }
+    const mark = doc.createElement('mark');
+    mark.textContent = m[0];
+    parent.appendChild(mark);
+    last = highlightRe.lastIndex;
+  }
+  if (last < text.length) {
+    parent.appendChild(doc.createTextNode(text.slice(last)));
+  }
+}
 
 export async function mount(el, ctx) {
   const t = ctx.t;
   let source = ctx.route.params?.source || 'audit';
   let level = ctx.route.params?.level || 'all';
   let query = ctx.route.params?.q || '';
+  let useRegex = false;
+  let invertMatch = false;
+  let errorsOnly = false;
+  let regexError = '';
+  let activeMatcher = null;
+  let activeHighlightRe = null;
   let follow = true;
   let paused = false;
   let ring = [];
@@ -20,6 +61,7 @@ export async function mount(el, ctx) {
   let seenKeys = new Set();
   let sse = null;
   let lastCursor = '';
+  let connectedServerQ = '';
 
   const entryKey = (e) => `${e?.timestamp || ''}|${e?.level || ''}|${e?.message || ''}`;
 
@@ -66,6 +108,10 @@ export async function mount(el, ctx) {
             </select>
           </div>
           <input class="input toolbar-search" id="log-q" value="${esc(query)}" placeholder="${esc(t('search'))}..." />
+          <button type="button" class="btn btn-sm" id="log-regex" aria-pressed="false" title="Regex filter">.*</button>
+          <button type="button" class="btn btn-sm" id="log-invert" aria-pressed="false" title="Invert match">-v</button>
+          <button type="button" class="btn btn-sm" id="log-errors" aria-pressed="false" title="Errors &amp; warnings only">ERR</button>
+          <span class="badge danger" id="log-regex-err" hidden></span>
           <label class="checkbox"><input type="checkbox" id="log-follow" checked /> ${esc(t('logsFollow'))}</label>
           <button type="button" class="btn btn-sm" id="log-pause">${icon('pause', 13)}<span>${esc(t('logsPause'))}</span></button>
           <button type="button" class="btn btn-sm" id="log-clear">${esc(t('logsClear'))}</button>
@@ -82,12 +128,50 @@ export async function mount(el, ctx) {
   const bufWrap = el.querySelector('#log-buf-pill');
   const flushBtn = el.querySelector('#log-flush');
   const pauseBtn = el.querySelector('#log-pause');
+  const regexBtn = el.querySelector('#log-regex');
+  const invertBtn = el.querySelector('#log-invert');
+  const errorsBtn = el.querySelector('#log-errors');
+  const regexErrEl = el.querySelector('#log-regex-err');
+
+  const recompileQuery = () => {
+    regexError = '';
+    activeMatcher = null;
+    activeHighlightRe = null;
+    if (query) {
+      if (useRegex) {
+        try {
+          activeMatcher = new RegExp(query, 'i');
+          activeHighlightRe = invertMatch ? null : new RegExp(query, 'gi');
+        } catch (err) {
+          regexError = err?.message || 'invalid regex';
+        }
+      } else {
+        const lower = query.toLowerCase();
+        activeMatcher = { test: (s) => s.toLowerCase().includes(lower) };
+        activeHighlightRe = invertMatch ? null : new RegExp(escapeRegExp(query), 'gi');
+      }
+    }
+    if (regexErrEl) {
+      regexErrEl.hidden = !regexError;
+      regexErrEl.textContent = regexError ? `regex: ${regexError}` : '';
+      regexErrEl.title = regexError;
+    }
+  };
+
+  const syncToggleBtn = (btn, active) => {
+    if (!btn) return;
+    btn.classList.toggle('btn-primary', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  };
 
   const matchesFilter = (entry) => {
-    if (level !== 'all' && String(entry.level || '').toLowerCase() !== level) return false;
-    if (query) {
-      const q = query.toLowerCase();
-      if (!String(entry.message || '').toLowerCase().includes(q) && !String(entry.level || '').toLowerCase().includes(q)) return false;
+    const lvlStr = String(entry.level || '').toLowerCase();
+    const msgStr = String(entry.message || '');
+    if (level !== 'all' && lvlStr !== level) return false;
+    if (errorsOnly && !ERRORS_ONLY_RE.test(lvlStr) && !ERRORS_ONLY_RE.test(msgStr)) return false;
+    if (query && !regexError && activeMatcher) {
+      const matched = activeMatcher.test(msgStr) || activeMatcher.test(lvlStr);
+      if (invertMatch ? matched : !matched) return false;
     }
     return true;
   };
@@ -104,12 +188,24 @@ export async function mount(el, ctx) {
     lvl.textContent = lNorm;
     const msg = document.createElement('span');
     msg.className = 'log-msg';
-    msg.appendChild(renderAnsiFragment(String(entry.message || '')));
+    const hl = activeHighlightRe || (errorsOnly && !invertMatch ? ERRORS_ONLY_RE : null);
+    const hlRe = hl === ERRORS_ONLY_RE ? new RegExp(ERRORS_ONLY_RE.source, 'gi') : hl;
+    for (const tok of parseAnsi(String(entry.message || ''))) {
+      if (tok.classes.length > 0) {
+        const span = document.createElement('span');
+        span.className = tok.classes.join(' ');
+        appendHighlightedText(span, tok.text, hlRe);
+        msg.appendChild(span);
+      } else {
+        appendHighlightedText(msg, tok.text, hlRe);
+      }
+    }
     row.append(ts, lvl, msg);
     return row;
   };
 
   const renderAll = () => {
+    recompileQuery();
     const shown = ring.filter(matchesFilter);
     viewEl.replaceChildren();
     if (shown.length === 0) {
@@ -182,13 +278,15 @@ export async function mount(el, ctx) {
     statusEl.className = 'badge warn';
     renderAll();
 
+    const serverQ = useRegex || invertMatch ? '' : query;
+    connectedServerQ = serverQ;
     try {
-      const initial = await keelAPI.logsTail({ source, lines: 200, q: query, level: level === 'all' ? '' : level }, ctx.scope.signal);
+      const initial = await keelAPI.logsTail({ source, lines: 200, q: serverQ, level: level === 'all' ? '' : level }, ctx.scope.signal);
       appendBatch(initial);
     } catch { /* SSE fallback continues below */ }
 
     sse = openLogStream(
-      { source, query, level, since: lastCursor },
+      { source, query: serverQ, level, since: lastCursor },
       (batch) => {
         statusEl.textContent = paused ? 'PAUSED' : 'LIVE';
         statusEl.className = `badge ${paused ? 'warn' : 'ok'}`;
@@ -211,8 +309,31 @@ export async function mount(el, ctx) {
     );
   };
 
+  const refreshFilterMode = () => {
+    if (query && connectedServerQ !== '' && (useRegex || invertMatch)) {
+      connect();
+      return;
+    }
+    renderAll();
+  };
+
   el.querySelector('#log-src')?.addEventListener('change', (e) => { source = e.target.value; connect(); });
   el.querySelector('#log-lvl')?.addEventListener('change', (e) => { level = e.target.value; renderAll(); });
+  regexBtn?.addEventListener('click', () => {
+    useRegex = !useRegex;
+    syncToggleBtn(regexBtn, useRegex);
+    refreshFilterMode();
+  });
+  invertBtn?.addEventListener('click', () => {
+    invertMatch = !invertMatch;
+    syncToggleBtn(invertBtn, invertMatch);
+    refreshFilterMode();
+  });
+  errorsBtn?.addEventListener('click', () => {
+    errorsOnly = !errorsOnly;
+    syncToggleBtn(errorsBtn, errorsOnly);
+    renderAll();
+  });
   let qTimer = null;
   el.querySelector('#log-q')?.addEventListener('input', (e) => {
     query = e.target.value;

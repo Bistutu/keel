@@ -53,13 +53,13 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `GET` | `/host/metrics` | `read_only` | Latest sampled `HostMetrics` |
 | `GET` | `/overview` | `read_only` | Cached host overview, attention queue, counts, recent audit |
 | `GET` | `/topology` | `read_only` | `Domain → Proxy → Upstream → Stack/Container/Service` graph enriched with TLS & probe status |
-| `GET` | `/search` | `read_only` | Unified global search across views, sites, stacks, services, plans, certs |
+| `GET` | `/search` | `read_only` | Unified global search across views, sites, stacks, services, plans, certs, databases, ACME orders, alert rules/channels, firewall rules & backup archives (40-hit cap, secrets redacted; schedule route `automation?tab=cron`) |
 
 ## Sites & Reverse Proxy
 
 | Method | Path | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` / `POST` | `/sites` | `read_only` / `operator` | List or create site (multi-upstream LB, redirects, IP allow/deny, `basic_auth`, `compress`, `rate_limit_rps`, `custom_snippet`; writes JSON + rendered `Caddyfile`/`nginx/*.conf` in single batch) |
+| `GET` / `POST` | `/sites` | `read_only` / `operator` | List or create site (multi-upstream LB, redirects, IP allow/deny, `basic_auth`, `compress`, `rate_limit_rps` → Nginx `limit_req_zone`/`limit_req` w/ `burst=max(5,rps*2) nodelay` or Caddy `caddy-ratelimit` comment, `custom_snippet`; single-batch JSON + rendered config) |
 | `POST` | `/sites/preview` | `read_only` | Validate, domain-conflict check, unified diff, dry-run & equivalent commands |
 | `GET` / `PUT` / `DELETE` | `/sites/{name}` | `read_only` / `operator` | Read, update, or delete site |
 | `POST` | `/sites/{name}/probe` | `read_only` | `netguard`-guarded upstream HTTP probe (metadata/link-local blocked) |
@@ -146,9 +146,9 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 
 | Method | Path | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` / `POST` | `/alerts/rules` | `read_only` / `operator` | 8 rule types, sustain window, cooldown, quiet hours |
+| `GET` / `POST` | `/alerts/rules` | `read_only` / `operator` | 8 rule types (background loop via `EvaluateTypes` isolates continuous rules vs `backup_failed`), sustain window, cooldown, quiet hours |
 | `PUT` / `DELETE` | `/alerts/rules/{id}` | `operator` | Update or delete rule |
-| `GET` | `/alerts/channels` | `read_only` | Redacted `webhook`/`slack`/`discord`/`telegram` channels |
+| `GET` | `/alerts/channels` | `read_only` | Redacted `webhook`/`slack`/`discord`/`telegram`/`dingtalk`/`feishu`/`wecom`/`bark`/`ntfy` channels |
 | `POST` | `/alerts/channels` | `operator` `[session]` | Save channel (secret stored in `secrets/`) |
 | `DELETE` | `/alerts/channels/{id}` | `operator` `[session]` | Delete channel |
 | `POST` | `/alerts/channels/{id}/test` | `operator` `[session]` | Send test notification via IP-pinned SSRF guard |
@@ -216,7 +216,8 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 | `POST` | `/databases/connections/{id}/users` | `operator` `[session]` | Create DB-scoped user |
 | `POST` | `/databases/connections/{id}/dbs/{db}/dump` | `operator` `[session]` | Create `0600` gzip + SHA-256 dump |
 | `POST` | `/databases/connections/{id}/query` | `operator` | Read-only SQL/Redis workbench by default |
-| `GET` | `/acme/info` | `read_only` | ACME account & provider status |
+| `GET` | `/acme/info` | `read_only` | ACME account, provider status & `auto_renew` config/status |
+| `PUT` | `/acme/auto-renew` | `operator` `[session]` | Update background ACME auto-renewal (`enabled`, `within_days` `1..90`, `interval_hours` `1..168`; `acme/auto_renew.json`) |
 | `PUT` | `/acme/cloudflare-token` | `operator` `[session]` | Store Cloudflare DNS-01 token in `secrets/` |
 | `GET` / `POST` | `/acme/orders` | `read_only` / `operator` | List or create Let's Encrypt v2 orders |
 | `GET` / `DELETE` | `/acme/orders/{id}` | `read_only` / `operator` | Inspect or delete order |
@@ -243,7 +244,7 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 
 | Method | Path | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/logs/sources` | `read_only` | Available log sources (`audit`, `keel`, `stack:*`, `site:*`, `service:*`, `cron:*`) |
+| `GET` | `/logs/sources` | `read_only` | Available log sources (`audit`, `keel`, `stack:*`, `site:*`, `service:*`, `cron:*`, and running Docker `container:<id>`) |
 | `GET` | `/logs/tail` | `read_only` | Tail/filter (`?source=...&lines=...&q=...&level=...&since=...`) |
 | `GET` | `/logs/stream` | `read_only` | Delta SSE (`text/event-stream`, pre-header source check, 15s `: keepalive`) |
 | `GET` | `/logs/download` | `operator` | Download filtered log snapshot |

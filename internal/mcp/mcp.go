@@ -124,6 +124,15 @@ type SecurityProvider interface {
 	ListHosts() (any, error)
 }
 
+type ACMEProvider interface {
+	ListOrders() (any, error)
+	ListRenewalLogs(limit int) (any, error)
+}
+
+type AccessStatsProvider interface {
+	SiteAccessStats(siteName string) (any, error)
+}
+
 // Runtime adapter interfaces handle either v1.0.0 or v1.0.1 TailLogs signatures.
 type logTailerSince interface {
 	TailLogsSince(source, target string, lines int, query, level, since string) ([]runtime.LogEntry, error)
@@ -136,21 +145,23 @@ type siteProber interface {
 }
 
 type Server struct {
-	store    *store.Store
-	proxy    *proxy.Manager
-	runtime  *runtime.Manager
-	firewall *firewall.Manager
-	plans    *plans.Manager
-	metrics  MetricsProvider
-	docker   DockerProvider
-	certs    CertProvider
-	alerts   AlertProvider
-	cron     CronProvider
-	backup   BackupProvider
-	database DatabaseProvider
-	security SecurityProvider
-	version  string
-	bindAddr string
+	store       *store.Store
+	proxy       *proxy.Manager
+	runtime     *runtime.Manager
+	firewall    *firewall.Manager
+	plans       *plans.Manager
+	metrics     MetricsProvider
+	docker      DockerProvider
+	certs       CertProvider
+	alerts      AlertProvider
+	cron        CronProvider
+	backup      BackupProvider
+	database    DatabaseProvider
+	security    SecurityProvider
+	acme        ACMEProvider
+	accessStats AccessStatsProvider
+	version     string
+	bindAddr    string
 }
 
 func New(st *store.Store, pr *proxy.Manager, rt *runtime.Manager, fw *firewall.Manager, pm *plans.Manager, version, bindAddr string) *Server {
@@ -170,15 +181,17 @@ func New(st *store.Store, pr *proxy.Manager, rt *runtime.Manager, fw *firewall.M
 	}
 }
 
-func (s *Server) SetMetrics(p MetricsProvider)   { s.metrics = p }
-func (s *Server) SetDocker(p DockerProvider)     { s.docker = p }
-func (s *Server) SetCerts(p CertProvider)        { s.certs = p }
-func (s *Server) SetAlerts(p AlertProvider)      { s.alerts = p }
-func (s *Server) SetCron(p CronProvider)         { s.cron = p }
-func (s *Server) SetBackup(p BackupProvider)     { s.backup = p }
-func (s *Server) SetDatabase(p DatabaseProvider) { s.database = p }
-func (s *Server) SetSecurity(p SecurityProvider) { s.security = p }
-func (s *Server) SetBindAddr(addr string)        { s.bindAddr = addr }
+func (s *Server) SetMetrics(p MetricsProvider)         { s.metrics = p }
+func (s *Server) SetDocker(p DockerProvider)           { s.docker = p }
+func (s *Server) SetCerts(p CertProvider)              { s.certs = p }
+func (s *Server) SetAlerts(p AlertProvider)            { s.alerts = p }
+func (s *Server) SetCron(p CronProvider)               { s.cron = p }
+func (s *Server) SetBackup(p BackupProvider)           { s.backup = p }
+func (s *Server) SetDatabase(p DatabaseProvider)       { s.database = p }
+func (s *Server) SetSecurity(p SecurityProvider)       { s.security = p }
+func (s *Server) SetACME(p ACMEProvider)               { s.acme = p }
+func (s *Server) SetAccessStats(p AccessStatsProvider) { s.accessStats = p }
+func (s *Server) SetBindAddr(addr string)              { s.bindAddr = addr }
 
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer, caller auth.Identity) error {
 	reader := bufio.NewReaderSize(r, 64*1024)

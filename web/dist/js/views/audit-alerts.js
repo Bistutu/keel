@@ -130,55 +130,70 @@ export async function mount(el, ctx) {
 
   const renderChannels = async (body, ctxRef) => {
     const list = asArray(await keelAPI.alertChannels(ctxRef.scope.signal).catch(() => []));
-    body.innerHTML = `
-      ${cardHead({
-        title: 'Notification Channels',
-        actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="ch-new">${icon('plus', 13)}<span>${esc(t('create'))}</span></button>`,
-      })}
-      <div class="table-wrap is-cards"><table class="responsive-table">
-        <thead><tr><th>Name</th><th>Type</th><th>Secret</th><th></th></tr></thead>
-        <tbody>
-          ${
-            list.length === 0
-              ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'external', title: t('noResults') })}</td></tr>`
-              : list
-                  .map(
-                    (c) => `<tr>
-                      <td class="col-primary fw-500">${esc(c.name)}</td>
-                      <td data-label="Type"><span class="badge info">${esc(c.type)}</span></td>
-                      <td data-label="Secret">${c.has_secret ? '<span class="badge ok">configured</span>' : '<span class="badge">-</span>'}</td>
-                      <td class="col-actions"><div class="table-actions">
-                        <button type="button" class="btn btn-sm" data-ch-test="${esc(c.id)}">${esc(t('alertTestSend'))}</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-ch-del="${esc(c.id)}" data-ch-name="${esc(c.name)}">${esc(t('delete'))}</button>
-                      </div></td>
-                    </tr>`
-                  )
-                  .join('')
-          }
-        </tbody>
-      </table></div>
-    `;
-    body.querySelector('#ch-new')?.addEventListener('click', () => {
+    const CHANNEL_META = [
+      { value: 'webhook', label: 'webhook', urlLabel: 'Target URL', urlPh: 'https://hooks.example/alert', secLabel: 'HMAC Secret (optional)', secPh: 'X-Keel-Signature key', hint: 'POST JSON event with optional HMAC-SHA256 signature.' },
+      { value: 'slack', label: 'slack', urlLabel: 'Webhook URL', urlPh: 'https://hooks.slack.com/services/...', secLabel: 'Secret (optional)', secPh: 'not required', hint: 'Slack incoming webhook JSON payload.' },
+      { value: 'discord', label: 'discord', urlLabel: 'Webhook URL', urlPh: 'https://discord.com/api/webhooks/...', secLabel: 'Secret (optional)', secPh: 'not required', hint: 'Discord webhook JSON payload.' },
+      { value: 'telegram', label: 'telegram', urlLabel: 'Override URL (optional)', urlPh: 'https://api.telegram.org/bot.../sendMessage', secLabel: 'Bot Token', secPh: '123456:ABC...', hint: 'Telegram Bot API sendMessage using vault bot token and Chat ID.' },
+      { value: 'dingtalk', label: 'dingtalk', urlLabel: 'Webhook URL', urlPh: 'https://oapi.dingtalk.com/robot/send?access_token=...', secLabel: 'Signing Secret (optional)', secPh: 'SEC...', hint: 'Appends HMAC-SHA256 timestamp & sign when signing secret is set.' },
+      { value: 'feishu', label: 'feishu', urlLabel: 'Webhook URL', urlPh: 'https://open.feishu.cn/open-apis/bot/v2/hook/...', secLabel: 'Signing Secret (optional)', secPh: 'secret key', hint: 'Includes HMAC-SHA256 timestamp & sign in JSON body when set.' },
+      { value: 'wecom', label: 'wecom', urlLabel: 'Webhook URL', urlPh: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...', secLabel: 'Secret (optional)', secPh: 'not required', hint: 'Sends WeCom group robot markdown message.' },
+      { value: 'bark', label: 'bark', urlLabel: 'Push URL', urlPh: 'https://api.day.app/<device_key>', secLabel: 'Bearer Token (optional)', secPh: 'optional server token', hint: 'POST JSON {title, body, group: "keel", level} to Bark server.' },
+      { value: 'ntfy', label: 'ntfy', urlLabel: 'Topic URL', urlPh: 'https://ntfy.sh/<topic>', secLabel: 'Access Token (optional)', secPh: 'tk_...', hint: 'POST plain text with Title, Priority, and Tags headers.' },
+    ];
+    const openChannelModal = (existing = null) => {
+      const curType = existing?.type || 'webhook';
+      const optionsHTML = CHANNEL_META.map(
+        (m) => `<option value="${esc(m.value)}"${m.value === curType ? ' selected' : ''}>${esc(m.label)}</option>`
+      ).join('');
+      const isEnabled = existing ? Boolean(existing.enabled) : true;
       openModal({
-        title: 'Notification Channel',
+        title: existing ? 'Edit Notification Channel' : 'Notification Channel',
         size: 'sm',
         bodyHTML: `
-          <div class="field"><label>Name</label><input class="input" id="c-name" placeholder="Ops Slack" /></div>
-          <div class="field"><label>Type</label><select class="select" id="c-type"><option value="webhook">webhook</option><option value="slack">slack</option><option value="discord">discord</option><option value="telegram">telegram</option></select></div>
-          <div class="field"><label>URL / Chat ID</label><input class="input mono" id="c-url" placeholder="https://..." /></div>
-          <div class="field"><label>Secret / Bot Token</label><input class="input mono" id="c-sec" type="password" autocomplete="off" /></div>
+          <div class="field"><label>Name</label><input class="input" id="c-name" value="${esc(existing?.name || '')}" placeholder="Ops Alert" /></div>
+          <div class="field"><label>Type</label><select class="select" id="c-type">${optionsHTML}</select></div>
+          <div class="field" id="c-chat-wrap"><label>Chat ID</label><input class="input mono" id="c-chat" value="${esc(existing?.chat_id || '')}" placeholder="-1001234567890" /></div>
+          <div class="field"><label id="c-url-lbl">Target URL</label><input class="input mono" id="c-url" value="${esc(existing?.target_url || '')}" placeholder="https://hooks.example/alert" /></div>
+          <div class="field"><label id="c-sec-lbl">HMAC Secret (optional)</label><input class="input mono" id="c-sec" type="password" autocomplete="off" placeholder="X-Keel-Signature key" /></div>
+          <div class="field"><label class="checkbox"><input type="checkbox" id="c-enabled"${isEnabled ? ' checked' : ''} /> <span>${esc(t('enabled'))}</span></label></div>
+          <p class="text-xs muted" id="c-hint"></p>
         `,
         footerHTML: `<button type="button" class="btn btn-primary" id="c-save">${esc(t('save'))}</button>`,
         onMount: (root, close) => {
+          const typeEl = root.querySelector('#c-type');
+          const chatWrap = root.querySelector('#c-chat-wrap');
+          const chatEl = root.querySelector('#c-chat');
+          const urlLbl = root.querySelector('#c-url-lbl');
+          const urlEl = root.querySelector('#c-url');
+          const secLbl = root.querySelector('#c-sec-lbl');
+          const secEl = root.querySelector('#c-sec');
+          const enabledEl = root.querySelector('#c-enabled');
+          const hintEl = root.querySelector('#c-hint');
+          const applyMeta = () => {
+            const meta = CHANNEL_META.find((m) => m.value === typeEl.value) || CHANNEL_META[0];
+            chatWrap.hidden = typeEl.value !== 'telegram';
+            urlLbl.textContent = meta.urlLabel;
+            urlEl.placeholder = meta.urlPh;
+            secLbl.textContent = meta.secLabel;
+            secEl.placeholder = existing?.has_secret ? 'Leave blank to keep existing secret' : meta.secPh;
+            hintEl.textContent = meta.hint;
+          };
+          typeEl?.addEventListener('change', applyMeta);
+          applyMeta();
           root.querySelector('#c-save')?.addEventListener('click', (e) =>
             withBusy(e.currentTarget, async () => {
               try {
-                await keelAPI.saveAlertChannel({
+                const payload = {
                   name: root.querySelector('#c-name').value.trim(),
-                  type: root.querySelector('#c-type').value,
-                  url: root.querySelector('#c-url').value.trim(),
-                  secret: root.querySelector('#c-sec').value,
-                });
+                  type: typeEl.value,
+                  target_url: urlEl.value.trim(),
+                  chat_id: typeEl.value === 'telegram' ? chatEl.value.trim() : '',
+                  secret: secEl.value,
+                  enabled: Boolean(enabledEl?.checked),
+                };
+                if (existing?.id) payload.id = existing.id;
+                await keelAPI.saveAlertChannel(payload);
                 toast(t('save'), 'ok');
                 close();
                 render();
@@ -187,12 +202,54 @@ export async function mount(el, ctx) {
           );
         },
       });
-    });
+    };
+    body.innerHTML = `
+      ${cardHead({
+        title: 'Notification Channels',
+        actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="ch-new">${icon('plus', 13)}<span>${esc(t('create'))}</span></button>`,
+      })}
+      <div class="table-wrap is-cards"><table class="responsive-table">
+        <thead><tr><th>Name</th><th>Type</th><th>Target</th><th>Secret</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          ${
+            list.length === 0
+              ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'external', title: t('noResults') })}</td></tr>`
+              : list
+                  .map((c) => {
+                    const target = c.type === 'telegram' ? (c.chat_id || c.target_url || '-') : (c.target_url || '-');
+                    return `<tr>
+                      <td class="col-primary fw-500">${esc(c.name)}</td>
+                      <td data-label="Type"><span class="badge info">${esc(c.type)}</span></td>
+                      <td class="mono text-xs" data-label="Target">${esc(target)}</td>
+                      <td data-label="Secret">${c.has_secret ? '<span class="badge ok">configured</span>' : '<span class="badge">-</span>'}</td>
+                      <td data-label="Status">${badgeForStatus(c.enabled ? 'enabled' : 'disabled')}</td>
+                      <td class="col-actions"><div class="table-actions">
+                        <button type="button" class="btn btn-sm" data-ch-test="${esc(c.id)}">${esc(t('alertTestSend'))}</button>
+                        <button type="button" class="btn btn-sm" data-ch-edit="${esc(c.id)}">${esc(t('edit'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-ch-del="${esc(c.id)}" data-ch-name="${esc(c.name)}">${esc(t('delete'))}</button>
+                      </div></td>
+                    </tr>`;
+                  })
+                  .join('')
+          }
+        </tbody>
+      </table></div>
+    `;
+    body.querySelector('#ch-new')?.addEventListener('click', () => openChannelModal(null));
+    body.querySelectorAll('[data-ch-edit]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const existing = list.find((c) => c.id === b.dataset.chEdit);
+        if (existing) openChannelModal(existing);
+      })
+    );
     body.querySelectorAll('[data-ch-test]').forEach((b) =>
       b.addEventListener('click', () =>
         withBusy(b, async () => {
-          try { await keelAPI.testAlertChannel(b.dataset.chTest); toast('OK', 'ok'); }
-          catch (err) { toast(err.message, 'error'); }
+          try {
+            const res = await keelAPI.testAlertChannel(b.dataset.chTest);
+            if (res && res.ok === false) toast(res.error || 'Delivery failed', 'error');
+            else toast('OK', 'ok');
+          } catch (err) { toast(err.message, 'error'); }
         })
       )
     );
