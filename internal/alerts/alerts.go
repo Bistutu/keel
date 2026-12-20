@@ -402,6 +402,14 @@ func (e *Engine) ListEvents(limit int) []Event {
 // Evaluate checks all enabled rules against snap, updates sustain/cooldown state,
 // persists transitions, and dispatches outbound notifications outside the lock.
 func (e *Engine) Evaluate(ctx context.Context, snap Snapshot) ([]Event, error) {
+	return e.EvaluateTypes(ctx, snap, nil)
+}
+
+// EvaluateTypes checks enabled rules whose Type is present in types (or all
+// enabled rules when types is nil) against snap, updates sustain/cooldown
+// state, persists transitions, and dispatches outbound notifications outside
+// the lock. Unselected rules keep their existing pending/firing state.
+func (e *Engine) EvaluateTypes(ctx context.Context, snap Snapshot, types map[string]bool) ([]Event, error) {
 	now := e.now().UTC()
 	type dispatchJob struct {
 		ev       Event
@@ -419,6 +427,9 @@ func (e *Engine) Evaluate(ctx context.Context, snap Snapshot) ([]Event, error) {
 	dirty := false
 	for _, r := range e.rules {
 		if !r.Enabled {
+			continue
+		}
+		if types != nil && !types[r.Type] {
 			continue
 		}
 		triggered, val, msg := evalCondition(r, snap)

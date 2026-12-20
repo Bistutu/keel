@@ -1,4 +1,4 @@
-# Keel Security Model (v1.1.0)
+# Keel Security Model (v1.1.2)
 
 Keel treats **every caller** — browser, API token, AI agent, and local file input — as untrusted until verified.
 
@@ -17,7 +17,7 @@ Keel treats **every caller** — browser, API token, AI agent, and local file in
 - **Password rotation**: Changing password revokes active sessions cleanly.
 - **Multi-user RBAC**: Admin-only user management (`admin`, `operator`, `viewer`) via `auth/users.json` (`0600`).
 - **CSRF**: All cookie-authenticated mutations — including `POST /api/v1/auth/logout` — require `X-Keel-CSRF` matching the session token. Bearer token calls bypass CSRF and enforce token scope strictly.
-- **`sessionOnly` Isolation**: Even an `operator` API token cannot call sensitive administrative routes (`POST/GET/DELETE /tokens*`, `PUT /settings`, `/users*`, `/auth/password`, `/auth/totp/*`, `/console/exec`, `/terminal/{ws,sessions}`, `/backups/archives/{id}/restore`, `/schedules/{id}/run`, `/certs/import`, alert channel mutations/tests, `/processes/{pid}/signal`, `/files/chmod`, `/audit/export`, `/docker/prune`).
+- **`sessionOnly` Isolation**: Even an `operator` API token cannot call sensitive administrative routes (`POST/GET/DELETE /tokens*`, `PUT /settings`, `/users*`, `/auth/password`, `/auth/totp/*`, `/auth/sessions*`, `/console/exec`, `/terminal/{ws,sessions}`, `POST/DELETE /terminal/snippets`, `/backups/archives/{id}/restore`, `/schedules/{id}/run`, `/certs/import`, alert channel mutations/tests, `/processes/{pid}/signal`, `/files/chmod`, `/files/batch`, `DELETE /files/trash`, `/audit/export`, `/docker/prune`, `/databases/connections` mutations, `/databases/connections/{id}/{dbs,dbs/{db},users,dbs/{db}/dump}` mutations, `PUT /acme/cloudflare-token`, `/security/ssh` & `/security/ssh/keys` mutations, `/security/fail2ban/unban`, `PUT /toolbox/hosts`).
 
 ## 3. Secrets Vault & Data Isolation
 
@@ -28,7 +28,7 @@ Keel treats **every caller** — browser, API token, AI agent, and local file in
 ## 4. Scoped MCP Control Plane
 
 - API tokens (`keel_...`) store only SHA-256 hashes at rest in `auth/tokens.json`.
-- Scopes: `read_only` (15 tools) < `read_sensitive` (+`keel_get_secret_env`, 16 tools) / `propose_only` (+`keel_propose_change`, 16 tools) < `operator` (18 tools). Unauthorized tools are hidden from `tools/list` and blocked with `isError: true` + audit entry.
+- Scopes: `read_only` (17 tools) < `read_sensitive` (+`keel_get_secret_env`, 18 tools) / `propose_only` (+`keel_propose_change`, 18 tools) < `operator` (20 tools). Unauthorized tools are hidden from `tools/list` and blocked with `isError: true` + audit entry.
 - `propose_only` agents **cannot** mutate live sites, stacks, services, firewall, or files directly; they can only submit validated Change Plans (24h TTL).
 - High-risk plan approvals and rollbacks require explicit `confirm_high_risk: true`.
 
@@ -43,7 +43,7 @@ Keel treats **every caller** — browser, API token, AI agent, and local file in
   - Full shell execution and WebSocket `GET /api/v1/terminal/ws` require **both** `--allow-shell` CLI flag and an interactive admin session. On Linux, Keel uses a pure-Go zero-CGO PTY (`pty_linux.go`); on non-Linux hosts it gracefully falls back to pipe mode (`pty_available: false` reported honestly in `/api/v1/meta/capabilities`).
 - **Databases, ACME & File Archives**: Database passwords and Cloudflare DNS-01 tokens live exclusively in `secrets/` (`0600`); SQL/Redis workbench defaults to read-only; DB dumps save `0600` gzip + SHA-256; File Manager extraction enforces tar-slip/zip-slip guards, soft-delete uses `.keel-trash`, and remote URL fetch uses `internal/netguard`.
 - **SSH & Fail2ban**: `sshd_config` writes require diff preview, create backups, and validate via `sshd -t` before saving; Fail2ban unban strictly validates IP/CIDR syntax and requires `sessionOnly`.
-- **Cron Execution**: Blocks shell interpreters (`sh`, `bash`, `zsh`, etc.), inline evaluators (`python* -c`, `perl -e`, `node -e`, `php -r`, `lua -e`), and shell metacharacters unless both daemon `--allow-shell` and `settings.AllowShell` are enabled.
+- **Cron Execution**: Supports 6 task types (`shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, `renew_ssl`). `shell` tasks block shell interpreters (`sh`, `bash`, `zsh`, etc.), inline evaluators (`python* -c`, `perl -e`, `node -e`, `php -r`, `lua -e`), and shell metacharacters unless both daemon `--allow-shell` and `settings.AllowShell` are enabled.
 - **CSV Audit Export**: Neutralizes spreadsheet formula prefixes (`=`, `+`, `-`, `@`, tab, CR).
 
 ## 6. Firewall & Backup Integrity

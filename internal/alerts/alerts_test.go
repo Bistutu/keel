@@ -198,3 +198,67 @@ func TestQuietHoursAndTelegramRedaction(t *testing.T) {
 		t.Fatalf("bot token not redacted: %q", red)
 	}
 }
+
+func TestEvaluateTypesIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	eng, err := New(Options{
+		DataDir: t.TempDir(),
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SaveRule(Rule{
+		ID: "cpu-hi", Name: "High CPU", Type: TypeCPUHigh, Threshold: 80, Severity: "warning", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SaveRule(Rule{
+		ID: "bk-fail", Name: "Backup Failed", Type: TypeBackupFailed, Severity: "critical", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Fire backup_failed only.
+	evs, err := eng.EvaluateTypes(ctx, Snapshot{BackupFailed: true}, map[string]bool{TypeBackupFailed: true})
+	if err != nil || len(evs) != 1 || evs[0].RuleID != "bk-fail" || evs[0].Status != "firing" {
+		t.Fatalf("expected bk-fail firing, got %+v err=%v", evs, err)
+	}
+
+	// Evaluate cpu_high above threshold; bk-fail must stay firing even though BackupFailed=false.
+	evs, err = eng.EvaluateTypes(ctx, Snapshot{CPU: 95}, map[string]bool{TypeCPUHigh: true})
+	if err != nil || len(evs) != 1 || evs[0].RuleID != "cpu-hi" || evs[0].Status != "firing" {
+		t.Fatalf("expected cpu-hi firing only, got %+v err=%v", evs, err)
+	}
+	st := eng.State()
+	if !st["bk-fail"].Firing || !st["cpu-hi"].Firing {
+		t.Fatalf("expected both rules firing, got %+v", st)
+	}
+
+	// Re-evaluate backup_failed with zeroed metrics; cpu-hi must stay firing.
+	evs, err = eng.EvaluateTypes(ctx, Snapshot{BackupFailed: true}, map[string]bool{TypeBackupFailed: true})
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("expected 0 events (no spurious resolve), got %+v err=%v", evs, err)
+	}
+	st = eng.State()
+	if !st["cpu-hi"].Firing || !st["bk-fail"].Firing {
+		t.Fatalf("expected both rules still firing, got %+v", st)
+	}
+
+	// Empty non-nil map evaluates nothing.
+	evs, err = eng.EvaluateTypes(ctx, Snapshot{}, map[string]bool{})
+	if err != nil || len(evs) != 0 {
+		t.Fatalf("expected 0 events for empty type filter, got %+v err=%v", evs, err)
+	}
+
+	// Recovery on cpu_high alone resolves cpu-hi without touching bk-fail.
+	evs, err = eng.EvaluateTypes(ctx, Snapshot{CPU: 10}, map[string]bool{TypeCPUHigh: true})
+	if err != nil || len(evs) != 1 || evs[0].RuleID != "cpu-hi" || evs[0].Status != "resolved" {
+		t.Fatalf("expected cpu-hi resolved only, got %+v err=%v", evs, err)
+	}
+	st = eng.State()
+	if st["cpu-hi"].Firing || !st["bk-fail"].Firing {
+		t.Fatalf("expected cpu-hi resolved and bk-fail firing, got %+v", st)
+	}
+}

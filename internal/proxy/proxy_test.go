@@ -3,6 +3,8 @@ package proxy
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -201,5 +203,96 @@ func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
 	}
 	if len(stats.RecentErrors) != 2 || stats.RecentErrors[0].Status != 502 {
 		t.Fatalf("unexpected RecentErrors: %+v", stats.RecentErrors)
+	}
+}
+
+func TestAccessLogPathSafety(t *testing.T) {
+	// Valid paths (standard log path, temp path, user-specified .log path)
+	for _, okPath := range []string{
+		"/var/log/keel/api.log",
+		"/var/log/nginx/access.log",
+		"/tmp/test-access.log",
+		"/srv/myapp/logs/access.log",
+	} {
+		if err := ValidateAccessLogPath(okPath); err != nil {
+			t.Errorf("ValidateAccessLogPath(%q) unexpected error: %v", okPath, err)
+		}
+	}
+
+	// Blocked private/system directories and unsafe syntax
+	for _, badPath := range []string{
+		"relative/access.log",
+		"/var/log/../etc/passwd",
+		"/var/log/bad;name.log",
+		"/",
+		"/etc/passwd",
+		"/etc/nginx/nginx.conf",
+		"/ETC/passwd",
+		"/private/etc/passwd",
+		"/proc/self/environ",
+		"/sys/kernel/notes",
+		"/dev/zero",
+		"/boot/config",
+		"/root/.ssh/authorized_keys",
+		"/root/secret.log",
+		"/home/alice/.ssh/id_rsa",
+		"/home/alice/.gnupg/pubring.kbx",
+		"/home/alice/.aws/credentials",
+		"/home/alice/.kube/config",
+	} {
+		if err := ValidateAccessLogPath(badPath); err == nil {
+			t.Errorf("ValidateAccessLogPath(%q) expected rejection", badPath)
+		}
+		if _, err := AnalyzeAccessLogFile(badPath, 1024, 5); err == nil {
+			t.Errorf("AnalyzeAccessLogFile(%q) expected rejection", badPath)
+		}
+	}
+
+	// ValidateSite enforces private-dir rejection early.
+	site := model.Site{
+		Name:          "secret-site",
+		Domains:       []string{"secret.example.com"},
+		Upstream:      "http://127.0.0.1:8080",
+		AccessLogPath: "/etc/shadow",
+		Enabled:       true,
+	}
+	if errs := ValidateSite(site); len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "access_log_path") {
+		t.Fatalf("expected ValidateSite access_log_path error, got %+v", errs)
+	}
+
+	// Disk checks: valid regular file, symlink rejection, directory symlink to /etc, directory rejection, missing file.
+	tmp := t.TempDir()
+	realLog := filepath.Join(tmp, "site.log")
+	line := "1.2.3.4 - - [19/Dec/2026:10:00:00 +0000] \"GET /ok HTTP/1.1\" 200 42 \"-\" \"curl\"\n"
+	if err := os.WriteFile(realLog, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := AnalyzeAccessLogFile(realLog, 4096, 5)
+	if err != nil || stats.TotalRequests != 1 || stats.Status2xx != 1 {
+		t.Fatalf("expected valid regular log file to parse, got stats=%+v err=%v", stats, err)
+	}
+
+	symLog := filepath.Join(tmp, "link.log")
+	if err := os.Symlink(realLog, symLog); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AnalyzeAccessLogFile(symLog, 4096, 5); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink rejection, got %v", err)
+	}
+
+	symDir := filepath.Join(tmp, "etc-link")
+	if err := os.Symlink("/etc", symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AnalyzeAccessLogFile(filepath.Join(symDir, "passwd"), 4096, 5); err == nil {
+		t.Fatal("expected symlinked directory targeting /etc to be rejected")
+	}
+
+	if _, err := AnalyzeAccessLogFile(tmp, 4096, 5); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("expected directory rejection, got %v", err)
+	}
+
+	if _, err := AnalyzeAccessLogFile(filepath.Join(tmp, "missing.log"), 4096, 5); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist for missing file, got %v", err)
 	}
 }

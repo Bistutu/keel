@@ -1,4 +1,4 @@
-# Keel Architecture (v1.1.0)
+# Keel Architecture (v1.1.2)
 
 Keel follows five core invariants: **Config-as-Source**, **Diff Before Apply**, **Always Reversible**, **Agent Proposes / Human Approves**, and **Zero Lock-in**. Everything compiles into a single static Go binary (`CGO_ENABLED=0`, **zero third-party Go dependencies**) with an embedded **`125.1 KiB` gzipped** zero-runtime-dep ES2022 Web UI (`52.4 KiB` boot shell + **17** lazy-loaded view modules).
 
@@ -75,6 +75,6 @@ Keel auto-generates a `.gitignore` excluding `auth/`, `secrets/`, `revisions/`, 
 | `internal/backup` | Streaming `KEELENC2` (compat `KEELENC1`) backups, two-pass restore, drift-free cron scheduler |
 | `internal/plans` | Change Plan lifecycle, `steps[]` batching, LIFO compensating rollback, secret vaulting |
 | `internal/topology` | `Domain → Proxy → Upstream → Stack/Container/Service` graph with TLS & probe status |
-| `internal/mcp` | JSON-RPC 2.0 server (`stdio` + HTTP), 18 tools, 6 resources, 4 URI templates, 6 prompts |
+| `internal/mcp` | JSON-RPC 2.0 server (`stdio` + HTTP), 20 tools, 6 resources, 4 URI templates, 6 prompts |
 | `internal/server` | `net/http` API, middleware, RFC 6455 WS, zero-CGO Linux PTY (`pty_linux.go` + `pipe` fallback), jailed File Manager, embedded SPA |
 | `cmd/keel` | Single binary CLI (`serve`, `mcp`, `doctor`, `plan`, `reset-password`, `healthcheck`, `upgrade`, ...) |

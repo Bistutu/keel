@@ -1,4 +1,4 @@
-# Keel REST, SSE & WebSocket API Reference (v1.1.0)
+# Keel REST, SSE & WebSocket API Reference (v1.1.2)
 
 Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protected `POST /mcp`).
 
@@ -22,7 +22,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | :--- | :--- | :--- | :--- |
 | `GET` | `/healthz` | None | `{"ok":true,"status":"ok","version":"..."}` (un-gzipped, `no-store`) |
 | `GET` | `/.well-known/acme-challenge/{token}` | None | Native ACME HTTP-01 challenge response |
-| `POST` | `/mcp` | Bearer `keel_` token | MCP JSON-RPC 2.0 (see [MCP.md](./MCP.md)) |
+| `POST` | `/mcp` | Bearer `keel_` token | MCP JSON-RPC 2.0 — 20 grouped tools (see [MCP.md](./MCP.md)) |
 
 ## Auth, Users & Tokens
 
@@ -59,7 +59,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 
 | Method | Path | Scope | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` / `POST` | `/sites` | `read_only` / `operator` | List or create site (writes JSON + rendered `Caddyfile`/`nginx/*.conf` in single batch) |
+| `GET` / `POST` | `/sites` | `read_only` / `operator` | List or create site (multi-upstream LB, redirects, IP allow/deny, `basic_auth`, `compress`, `rate_limit_rps`, `custom_snippet`; writes JSON + rendered `Caddyfile`/`nginx/*.conf` in single batch) |
 | `POST` | `/sites/preview` | `read_only` | Validate, domain-conflict check, unified diff, dry-run & equivalent commands |
 | `GET` / `PUT` / `DELETE` | `/sites/{name}` | `read_only` / `operator` | Read, update, or delete site |
 | `POST` | `/sites/{name}/probe` | `read_only` | `netguard`-guarded upstream HTTP probe (metadata/link-local blocked) |
@@ -172,7 +172,7 @@ Base prefix: `/api/v1` (except unauthenticated `GET /healthz` and Bearer-protect
 | `DELETE` | `/backups/archives/{id}` | `operator` | Delete archive |
 | `GET` | `/schedules` | `read_only` | Declarative cron tasks + runtime state |
 | `GET` | `/schedules/preview` | `read_only` | Cron validation, human text & next fire times |
-| `POST` / `PUT` / `DELETE` | `/schedules` / `/schedules/{id}` | `operator` | CRUD cron task definitions |
+| `POST` / `PUT` / `DELETE` | `/schedules` / `/schedules/{id}` | `operator` | CRUD cron task definitions (`task_type`: `shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, `renew_ssl`) |
 | `GET` | `/schedules/{id}/runs` | `read_only` | Per-run exit code, duration & captured stdout/stderr |
 | `POST` | `/schedules/{id}/run` | `operator` `[session]` | Trigger cron task immediately |
 
@@ -250,8 +250,8 @@ All routes enforce `store.FilePolicy` (blocks `auth/`, `secrets/`, `revisions/`,
 | `POST` | `/console/exec` | `operator` `[session]` | Allow-listed diagnostics unless `--allow-shell` is enabled; audited & redacted |
 | `GET` | `/terminal/ws` | `operator` `[session]` | RFC 6455 WebSocket shell (`--allow-shell` + Origin check; zero-CGO Linux PTY w/ `pipe` fallback) |
 | `GET` | `/terminal/sessions` | `operator` `[session]` | List active interactive sessions |
-| `GET` / `POST` | `/terminal/snippets` | `read_only` / `operator` | List or save Quick Command Snippets |
-| `DELETE` | `/terminal/snippets/{id}` | `operator` | Delete saved snippet |
+| `GET` / `POST` | `/terminal/snippets` | `read_only` / `operator` `[session]` | List or save Quick Command Snippets |
+| `DELETE` | `/terminal/snippets/{id}` | `operator` `[session]` | Delete saved snippet |
 
 ## Settings
 

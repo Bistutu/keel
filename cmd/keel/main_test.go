@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -11,10 +12,17 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Bistutu/keel/internal/auth"
+	"github.com/Bistutu/keel/internal/firewall"
+	"github.com/Bistutu/keel/internal/mcp"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/plans"
+	"github.com/Bistutu/keel/internal/proxy"
+	kruntime "github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
+	"github.com/Bistutu/keel/internal/tlsinfo"
 )
 
 func buildTestBinary(t *testing.T) string {
@@ -107,6 +115,32 @@ func TestCLIWorkflowAndMCPStdio(t *testing.T) {
 	if err != nil || !strings.Contains(out, `"checks"`) {
 		t.Fatalf("doctor --json failed: err=%v out=%s stderr=%s", err, out, stderr)
 	}
+	var doctorResp struct {
+		OK     bool          `json:"ok"`
+		Checks []doctorCheck `json:"checks"`
+	}
+	if err := json.Unmarshal([]byte(out), &doctorResp); err != nil {
+		t.Fatalf("decode doctor json: %v\n%s", err, out)
+	}
+	if !doctorResp.OK {
+		t.Fatalf("expected doctor ok=true with optional tools missing, got: %s", out)
+	}
+	checkMap := make(map[string]doctorCheck, len(doctorResp.Checks))
+	for _, c := range doctorResp.Checks {
+		checkMap[c.Name] = c
+	}
+	for _, opt := range []string{"mysql", "mariadb", "psql", "redis-cli", "sqlite3", "sshd", "fail2ban-client"} {
+		c, ok := checkMap["bin:"+opt]
+		if !ok {
+			t.Fatalf("missing optional doctor probe bin:%s in %s", opt, out)
+		}
+		if c.Status == "error" {
+			t.Fatalf("optional probe bin:%s must not fail doctor: %+v", opt, c)
+		}
+		if c.Status == "warn" && !strings.Contains(c.Detail, "optional") {
+			t.Fatalf("expected optional detail for missing bin:%s, got %+v", opt, c)
+		}
+	}
 	out, _, err = runKeel(t, bin, nil, "", "service", "print-unit", "--profile", "safe", "--data", dataDir)
 	if err != nil || !strings.Contains(out, "NoNewPrivileges=true") {
 		t.Fatalf("service print-unit safe failed: err=%v out=%s", err, out)
@@ -115,7 +149,7 @@ func TestCLIWorkflowAndMCPStdio(t *testing.T) {
 	if err != nil || !strings.Contains(out, "CAP_NET_ADMIN") {
 		t.Fatalf("service print-unit operator failed: err=%v out=%s", err, out)
 	}
-	out, _, err = runKeel(t, bin, nil, "", "upgrade", "--dry-run", "--version", "v1.0.1")
+	out, _, err = runKeel(t, bin, nil, "", "upgrade", "--dry-run", "--version", "v"+version)
 	if err != nil || !strings.Contains(out, "SHA256SUMS.txt") {
 		t.Fatalf("upgrade --dry-run failed: err=%v out=%s", err, out)
 	}
@@ -321,5 +355,204 @@ func TestCLIWorkflowAndMCPStdio(t *testing.T) {
 	}
 	if _, stderr, err := runKeel(t, bin, nil, "", "plan", "reject", "--data", dataDir, createdPlan.ID, "rejected in regression"); err != nil {
 		t.Fatalf("plan reject failed: %v (%s)", err, stderr)
+	}
+
+	// 12. MCP stdio parity checks for newly wired v1.1.x optional providers.
+	parityInput := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"cli-parity","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"drivers"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"connections"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"toolbox"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"ssh_keys"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"hosts"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"keel_docker","arguments":{"action":"convert_run","command":"docker run -d --name demo -p 8080:80 nginx:alpine"}}}`,
+	}, "\n") + "\n"
+	out, stderr, err = runKeel(t, bin, nil, parityInput, "mcp", "--data", dataDir, "--scope", model.ScopeReadOnly)
+	if err != nil {
+		t.Fatalf("mcp stdio parity failed: %v (%s)", err, stderr)
+	}
+	parityLines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(parityLines) != 7 {
+		t.Fatalf("expected 7 parity JSON-RPC responses, got %d:\n%s", len(parityLines), out)
+	}
+	assertOKTool := func(line string, substr string, label string) {
+		t.Helper()
+		var resp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("%s decode failed: %v\n%s", label, err, line)
+		}
+		if resp.Result.IsError || len(resp.Result.Content) == 0 {
+			t.Fatalf("%s returned error or empty content: %s", label, line)
+		}
+		if substr != "" && !strings.Contains(resp.Result.Content[0].Text, substr) {
+			t.Fatalf("%s expected %q in %s", label, substr, resp.Result.Content[0].Text)
+		}
+	}
+	assertOKTool(parityLines[1], "sqlite", "keel_database.drivers")
+	assertOKTool(parityLines[2], "", "keel_database.connections")
+	assertOKTool(parityLines[3], "hostname", "keel_security.toolbox")
+	assertOKTool(parityLines[4], "", "keel_security.ssh_keys")
+	assertOKTool(parityLines[5], "", "keel_security.hosts")
+	assertOKTool(parityLines[6], "nginx:alpine", "keel_docker.convert_run")
+}
+
+func TestWireMCPProvidersAndAdapters(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	st, err := store.New(dataDir)
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	defer st.Close()
+
+	// Seed certs/meta.json covering ok, expiring, and expired states.
+	now := time.Now().UTC()
+	meta := []model.CertInfo{
+		{ID: "cert-ok", Host: "ok.example.com", NotAfter: now.Add(90 * 24 * time.Hour)},
+		{ID: "cert-expiring", Host: "soon.example.com", NotAfter: now.Add(5 * 24 * time.Hour)},
+		{ID: "cert-expired", Host: "old.example.com", NotAfter: now.Add(-48 * time.Hour)},
+	}
+	rawMeta, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.WritePrivate(certsMetaRel, string(rawMeta)); err != nil {
+		t.Fatal(err)
+	}
+
+	pr := proxy.New(st)
+	rt := kruntime.New(st)
+	fw := firewall.NewWithOptions(st, true)
+	defer fw.Close()
+	pm := plans.New(st, pr, rt, fw)
+	m := mcp.New(st, pr, rt, fw, pm, version, "127.0.0.1:8090")
+	cleanup := wireMCPProviders(m, st, rt)
+	defer cleanup()
+
+	// Exercise all 8 wired providers end-to-end via in-process ServeStdio.
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"unit","version":"1.0"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"keel_metrics","arguments":{"action":"current"}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"keel_metrics","arguments":{"action":"history","range":"1h"}}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"keel_docker","arguments":{"action":"info"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"keel_docker","arguments":{"action":"convert_run","command":"docker run -p 8080:80 nginx:alpine"}}}`,
+		`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"keel_certs","arguments":{"action":"list"}}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"keel_certs","arguments":{"action":"get","id":"cert-ok"}}}`,
+		`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"keel_alerts","arguments":{"action":"rules"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"keel_alerts","arguments":{"action":"channels"}}}`,
+		`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"keel_alerts","arguments":{"action":"events","limit":5}}}`,
+		`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"keel_cron","arguments":{"action":"list"}}}`,
+		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"keel_backup","arguments":{"action":"policies"}}}`,
+		`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"keel_backup","arguments":{"action":"list"}}}`,
+		`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"drivers"}}}`,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"keel_database","arguments":{"action":"connections"}}}`,
+		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"ssh"}}}`,
+		`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"ssh_keys"}}}`,
+		`{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"fail2ban"}}}`,
+		`{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"sessions"}}}`,
+		`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"toolbox"}}}`,
+		`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"keel_security","arguments":{"action":"hosts"}}}`,
+	}, "\n") + "\n"
+
+	var outBuf bytes.Buffer
+	caller := auth.Identity{Kind: "cli", Username: "unit-stdio", Scope: model.ScopeReadOnly}
+	if err := m.ServeStdio(context.Background(), strings.NewReader(reqs), &outBuf, caller); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(outBuf.String()), "\n")
+	if len(lines) != 21 {
+		t.Fatalf("expected 21 responses, got %d:\n%s", len(lines), outBuf.String())
+	}
+	if !strings.Contains(lines[4], "nginx:alpine") {
+		t.Fatalf("expected convert_run output: %s", lines[4])
+	}
+	var certsResp struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(lines[5]), &certsResp); err != nil || certsResp.Result.IsError || len(certsResp.Result.Content) == 0 {
+		t.Fatalf("expected valid certs list response, err=%v raw=%s", err, lines[5])
+	}
+	if !strings.Contains(certsResp.Result.Content[0].Text, `"status":"ok"`) ||
+		!strings.Contains(certsResp.Result.Content[0].Text, `"status":"expiring"`) ||
+		!strings.Contains(certsResp.Result.Content[0].Text, `"status":"expired"`) {
+		t.Fatalf("expected ok/expiring/expired cert statuses in list: %s", certsResp.Result.Content[0].Text)
+	}
+	if !strings.Contains(lines[6], "ok.example.com") {
+		t.Fatalf("expected cert-ok in get: %s", lines[6])
+	}
+	if !strings.Contains(lines[13], "sqlite") {
+		t.Fatalf("expected sqlite driver in keel_database: %s", lines[13])
+	}
+
+	// Direct adapter unit checks for cert metadata statuses, report mapping, and helpers.
+	loaded := loadCertMetaReadOnly(st)
+	if len(loaded) != 3 || loaded[0].Status != "ok" || loaded[1].Status != "expiring" || loaded[2].Status != "expired" {
+		t.Fatalf("unexpected cert statuses: %+v", loaded)
+	}
+	adapter := mcpCertAdapter{st: st}
+	if _, err := adapter.GetCert("missing-cert"); err != store.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for missing cert, got %v", err)
+	}
+	if got := reportToCertInfo("id1", "a.example.com", tlsinfo.CertReport{Source: "pem"}); got.Source != "custom" {
+		t.Fatalf("expected pem->custom mapping, got %q", got.Source)
+	}
+	if got := reportToCertInfo("id2", "b.example.com", tlsinfo.CertReport{Source: "generated"}); got.Source != "self_signed" {
+		t.Fatalf("expected generated->self_signed mapping, got %q", got.Source)
+	}
+	if got := shortHashStr("abc"); len(got) != 12 {
+		t.Fatalf("expected 12-char short hash, got %q", got)
+	}
+	if got := shortHashStr(""); got == "" {
+		t.Fatal("expected generated ID for empty hash input")
+	}
+	// Invalid JSON falls back to empty slice cleanly.
+	if err := st.WritePrivate(certsMetaRel, "{bad-json"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadCertMetaReadOnly(st); len(got) != 0 {
+		t.Fatalf("expected empty slice on corrupt meta, got %+v", got)
+	}
+}
+
+func TestCLIHelpersExtended(t *testing.T) {
+	if _, err := renderKeelSystemdUnit("/etc/keel", "127.0.0.1:8090", "keel", "invalid"); err == nil {
+		t.Fatal("expected error for invalid systemd profile")
+	}
+	if _, err := renderKeelSystemdUnit("/etc/keel\nbad", "127.0.0.1:8090", "keel", "safe"); err == nil {
+		t.Fatal("expected error for newline in systemd unit parameter")
+	}
+	unit, err := renderKeelSystemdUnit("/etc/keel", "127.0.0.1:8090", "", "operator")
+	if err != nil || !strings.Contains(unit, "User=root") {
+		t.Fatalf("expected operator unit defaulting to root: err=%v unit=%s", err, unit)
+	}
+	if got := normalizeHealthURL(""); got != "http://127.0.0.1:8090/healthz" {
+		t.Fatalf("unexpected empty normalizeHealthURL: %q", got)
+	}
+	if got := detectInitSystem(); got == "" {
+		t.Fatal("detectInitSystem returned empty string")
+	}
+	t.Setenv("KEEL_TEST_ENV_HELPER", "set-value")
+	if got := envOr("KEEL_TEST_ENV_HELPER", "fallback"); got != "set-value" {
+		t.Fatalf("expected set-value, got %q", got)
+	}
+	if got := envOr("KEEL_TEST_ENV_HELPER_UNSET_XYZ", "fallback"); got != "fallback" {
+		t.Fatalf("expected fallback, got %q", got)
+	}
+	if got := lookupChecksum("deadbeef *keel-linux-arm64\n", "keel-linux-arm64"); got != "deadbeef" {
+		t.Fatalf("expected star-prefixed checksum match, got %q", got)
+	}
+	if got := lookupChecksum("deadbeef keel-other\n", "keel-linux-amd64"); got != "" {
+		t.Fatalf("expected empty checksum miss, got %q", got)
 	}
 }

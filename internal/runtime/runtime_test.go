@@ -2,6 +2,9 @@ package runtime
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -129,5 +132,214 @@ func TestParseOSUpdatesHelpers(t *testing.T) {
 	parseApkUpdates("busybox-1.36.1-r1 aarch64 {busybox} [upgradable from: busybox-1.36.1-r0]\n", &apk)
 	if apk.PendingCount != 1 {
 		t.Fatalf("unexpected apk parse: %+v", apk)
+	}
+}
+
+func writeFakeDocker(t *testing.T, scriptBody string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "docker")
+	content := "#!/bin/sh\n" + scriptBody + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatalf("write fake docker: %v", err)
+	}
+	return dir
+}
+
+func TestDockerCreateNetworkAndVolumeValidationAndUnavailable(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+	ctx := context.Background()
+
+	var valErr *ValidationError
+	for _, tc := range []struct {
+		name, driver string
+		wantMsg      string
+	}{
+		{"; rm -rf /", "bridge", "invalid docker network name"},
+		{"", "bridge", "invalid docker network name"},
+		{"app-net", "custom", "unsupported network driver"},
+	} {
+		if _, err := m.CreateNetwork(ctx, tc.name, tc.driver); !errors.As(err, &valErr) || valErr.Message != tc.wantMsg {
+			t.Fatalf("CreateNetwork(%q, %q) got err=%v, want ValidationError(%q)", tc.name, tc.driver, err, tc.wantMsg)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, driver string
+		wantMsg      string
+	}{
+		{"; rm -rf /", "local", "invalid docker volume name"},
+		{"", "local", "invalid docker volume name"},
+		{"app-vol", "bad/driver", "invalid docker volume driver"},
+	} {
+		if _, err := m.CreateVolume(ctx, tc.name, tc.driver); !errors.As(err, &valErr) || valErr.Message != tc.wantMsg {
+			t.Fatalf("CreateVolume(%q, %q) got err=%v, want ValidationError(%q)", tc.name, tc.driver, err, tc.wantMsg)
+		}
+	}
+
+	res, err := m.CreateNetwork(ctx, "app-net", "")
+	if !errors.Is(err, ErrDockerUnavailable) || !res.DryRun || res.Command != "docker network create --driver bridge app-net" {
+		t.Fatalf("expected ErrDockerUnavailable dry-run for network create, got res=%+v err=%v", res, err)
+	}
+	res, err = m.CreateVolume(ctx, "app-vol", "")
+	if !errors.Is(err, ErrDockerUnavailable) || !res.DryRun || res.Command != "docker volume create --driver local app-vol" {
+		t.Fatalf("expected ErrDockerUnavailable dry-run for volume create, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestDockerCreateAndExplorerWithFakeCLI(t *testing.T) {
+	fakeDir := writeFakeDocker(t, `
+cmd="$1 $2"
+case "$cmd" in
+  "info --format")
+    echo "27.0.3"
+    exit 0
+    ;;
+  "compose version")
+    echo "Docker Compose version v2.29.0"
+    exit 0
+    ;;
+  "network create")
+    name="$5"
+    if [ "$name" = "fail-net" ]; then
+      echo "network already exists" >&2
+      exit 1
+    fi
+    if [ "$name" = "silent-fail" ]; then
+      exit 1
+    fi
+    echo "netid-$4-$5"
+    exit 0
+    ;;
+  "volume create")
+    name="$5"
+    if [ "$name" = "fail-vol" ]; then
+      echo "volume driver failed" >&2
+      exit 1
+    fi
+    if [ "$name" = "silent-vol" ]; then
+      exit 1
+    fi
+    echo "$5"
+    exit 0
+    ;;
+  "network ls")
+    echo '{"ID":"abc123","Name":"app-net","Driver":"bridge","Scope":"local"}'
+    exit 0
+    ;;
+  "volume ls")
+    echo '{"Name":"app-vol","Driver":"local","Mountpoint":"/var/lib/docker/volumes/app-vol","Scope":"local"}'
+    exit 0
+    ;;
+  "volume rm")
+    echo "app-vol"
+    exit 0
+    ;;
+  "images --format")
+    echo '{"ID":"sha256:1","Repository":"nginx","Tag":"alpine","Size":"40MB","CreatedSince":"2 days ago"}'
+    exit 0
+    ;;
+  "system df")
+    echo '{"Type":"Images","TotalCount":"3","Size":"120MB"}'
+    echo '{"Type":"Containers","TotalCount":"2","Size":"12MB"}'
+    echo '{"Type":"Local Volumes","TotalCount":"1","Size":"50MB"}'
+    echo '{"Type":"Build Cache","TotalCount":"0","Size":"5MB"}'
+    exit 0
+    ;;
+  "info ")
+    echo '{"ServerVersion":"27.0.3","ContainersRunning":2}'
+    exit 0
+    ;;
+  "image prune"|"container prune"|"volume prune"|"network prune"|"system prune")
+    echo "Total reclaimed space: 0B"
+    exit 0
+    ;;
+  *)
+    echo "unexpected args: $@" >&2
+    exit 2
+    ;;
+esac
+`)
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+	ctx := context.Background()
+
+	// Network create success (default + explicit driver) and failures.
+	res, err := m.CreateNetwork(ctx, " app-net ", "")
+	if err != nil || !res.OK || res.Output != "netid-bridge-app-net" {
+		t.Fatalf("CreateNetwork default failed: res=%+v err=%v", res, err)
+	}
+	res, err = m.CreateNetwork(ctx, "mesh-net", "overlay")
+	if err != nil || !res.OK || res.Output != "netid-overlay-mesh-net" {
+		t.Fatalf("CreateNetwork overlay failed: res=%+v err=%v", res, err)
+	}
+	if _, err := m.CreateNetwork(ctx, "fail-net", "bridge"); err == nil || !strings.Contains(err.Error(), "network already exists") {
+		t.Fatalf("expected stderr error for fail-net, got %v", err)
+	}
+	if _, err := m.CreateNetwork(ctx, "silent-fail", "bridge"); err == nil {
+		t.Fatal("expected error for silent-fail network")
+	}
+
+	// Volume create success (default + explicit driver) and failures.
+	res, err = m.CreateVolume(ctx, " app-vol ", "")
+	if err != nil || !res.OK || res.Output != "app-vol" {
+		t.Fatalf("CreateVolume default failed: res=%+v err=%v", res, err)
+	}
+	res, err = m.CreateVolume(ctx, "nfs-vol", "nfs-driver")
+	if err != nil || !res.OK || res.Command != "docker volume create --driver nfs-driver nfs-vol" {
+		t.Fatalf("CreateVolume custom failed: res=%+v err=%v", res, err)
+	}
+	if _, err := m.CreateVolume(ctx, "fail-vol", "local"); err == nil || !strings.Contains(err.Error(), "volume driver failed") {
+		t.Fatalf("expected stderr error for fail-vol, got %v", err)
+	}
+	if _, err := m.CreateVolume(ctx, "silent-vol", "local"); err == nil {
+		t.Fatal("expected error for silent-vol volume")
+	}
+
+	// Existing Docker explorer methods exercised cleanly against the same fake CLI.
+	nets, err := m.ListNetworks(ctx)
+	if err != nil || len(nets) != 1 || nets[0].Name != "app-net" {
+		t.Fatalf("ListNetworks failed: %+v err=%v", nets, err)
+	}
+	vols, err := m.ListVolumes(ctx)
+	if err != nil || len(vols) != 1 || vols[0].Name != "app-vol" {
+		t.Fatalf("ListVolumes failed: %+v err=%v", vols, err)
+	}
+	if rmRes, err := m.RemoveVolume(ctx, "app-vol"); err != nil || !rmRes.OK {
+		t.Fatalf("RemoveVolume failed: %+v err=%v", rmRes, err)
+	}
+	if _, err := m.RemoveVolume(ctx, "../bad"); err == nil {
+		t.Fatal("expected invalid volume name error")
+	}
+	imgs, err := m.ListImages(ctx)
+	if err != nil || len(imgs) != 1 || imgs[0].Repository != "nginx" {
+		t.Fatalf("ListImages failed: %+v err=%v", imgs, err)
+	}
+	df, err := m.SystemDF(ctx)
+	if err != nil || df.ImagesCount != 3 || df.ContainersCount != 2 || df.VolumesCount != 1 || df.BuildCacheSize != "5MB" {
+		t.Fatalf("SystemDF failed: %+v err=%v", df, err)
+	}
+	if _, err := m.PruneUnused(ctx, "bogus"); err == nil {
+		t.Fatal("expected unsupported prune target error")
+	}
+	for _, kind := range []string{"images", "containers", "volumes", "networks", "system"} {
+		if pr, err := m.PruneUnused(ctx, kind); err != nil || !pr.OK {
+			t.Fatalf("PruneUnused(%s) failed: %+v err=%v", kind, pr, err)
+		}
+	}
+	if m.ComposeEngine() != "docker compose" {
+		t.Fatalf("expected compose engine 'docker compose', got %q", m.ComposeEngine())
 	}
 }

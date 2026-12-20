@@ -1,13 +1,11 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,6 +14,7 @@ import (
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/model"
 	"github.com/Bistutu/keel/internal/proxy"
+	"github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
 	"github.com/Bistutu/keel/internal/syssec"
 )
@@ -31,17 +30,64 @@ type terminalSnippet struct {
 	UpdatedAt   time.Time `json:"updated_at"`
 }
 
-var (
-	syssecOnce sync.Once
-	syssecInst *syssec.Manager
-	snippetsMu sync.Mutex
-)
+type syssecRegistry struct {
+	mu         sync.Mutex
+	defaultMgr *syssec.Manager
+	byStore    map[*store.Store]*syssec.Manager
+	snippetMu  map[*store.Store]*sync.Mutex
+}
+
+var syssecReg = syssecRegistry{
+	byStore:   make(map[*store.Store]*syssec.Manager),
+	snippetMu: make(map[*store.Store]*sync.Mutex),
+}
 
 func getSysSecManager() *syssec.Manager {
-	syssecOnce.Do(func() {
-		syssecInst = syssec.New(syssec.Options{})
-	})
-	return syssecInst
+	syssecReg.mu.Lock()
+	defer syssecReg.mu.Unlock()
+	if syssecReg.defaultMgr == nil {
+		syssecReg.defaultMgr = syssec.New(syssec.Options{})
+	}
+	return syssecReg.defaultMgr
+}
+
+func (s *Server) syssecManager() *syssec.Manager {
+	if s == nil || s.store == nil {
+		return getSysSecManager()
+	}
+	syssecReg.mu.Lock()
+	defer syssecReg.mu.Unlock()
+	if mgr, ok := syssecReg.byStore[s.store]; ok {
+		return mgr
+	}
+	mgr := syssec.New(syssec.Options{})
+	syssecReg.byStore[s.store] = mgr
+	return mgr
+}
+
+func (s *Server) snippetMutex() *sync.Mutex {
+	var key *store.Store
+	if s != nil {
+		key = s.store
+	}
+	syssecReg.mu.Lock()
+	defer syssecReg.mu.Unlock()
+	if mu, ok := syssecReg.snippetMu[key]; ok {
+		return mu
+	}
+	mu := &sync.Mutex{}
+	syssecReg.snippetMu[key] = mu
+	return mu
+}
+
+func cleanupSysSecState(st *store.Store) {
+	if st == nil {
+		return
+	}
+	syssecReg.mu.Lock()
+	delete(syssecReg.byStore, st)
+	delete(syssecReg.snippetMu, st)
+	syssecReg.mu.Unlock()
 }
 
 func defaultAuthorizedKeysPath() (string, error) {
@@ -76,8 +122,8 @@ func (s *Server) registerSysSecRoutes(m *http.ServeMux) {
 
 	// Quick Command Snippets
 	m.HandleFunc("GET /api/v1/terminal/snippets", s.withAuth(model.ScopeReadOnly, false, s.handleListSnippets))
-	m.HandleFunc("POST /api/v1/terminal/snippets", s.withAuth(model.ScopeOperator, false, s.handleSaveSnippet))
-	m.HandleFunc("DELETE /api/v1/terminal/snippets/{id}", s.withAuth(model.ScopeOperator, false, s.handleDeleteSnippet))
+	m.HandleFunc("POST /api/v1/terminal/snippets", s.withAuth(model.ScopeOperator, true, s.handleSaveSnippet))
+	m.HandleFunc("DELETE /api/v1/terminal/snippets/{id}", s.withAuth(model.ScopeOperator, true, s.handleDeleteSnippet))
 
 	// Site Access Log Analytics
 	m.HandleFunc("GET /api/v1/sites/{name}/access-stats", s.withAuth(model.ScopeReadOnly, false, s.handleSiteAccessStats))
@@ -90,7 +136,7 @@ func (s *Server) registerSysSecRoutes(m *http.ServeMux) {
 // ---- SSH Hardening ----
 
 func (s *Server) handleGetSSHConfig(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	mgr := getSysSecManager()
+	mgr := s.syssecManager()
 	cfg, raw, err := mgr.LoadSSHConfig()
 	if err != nil {
 		writeOK(w, http.StatusOK, map[string]any{
@@ -112,7 +158,7 @@ func (s *Server) handlePreviewSSHConfig(w http.ResponseWriter, r *http.Request, 
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	res, err := getSysSecManager().SaveSSHConfig(r.Context(), req, true)
+	res, err := s.syssecManager().SaveSSHConfig(r.Context(), req, true)
 	if err != nil {
 		writeSysSecErr(w, err)
 		return
@@ -128,7 +174,7 @@ func (s *Server) handleSaveSSHConfig(w http.ResponseWriter, r *http.Request, id 
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	res, err := getSysSecManager().SaveSSHConfig(r.Context(), req.Settings, req.DryRun)
+	res, err := s.syssecManager().SaveSSHConfig(r.Context(), req.Settings, req.DryRun)
 	status := "ok"
 	if err != nil {
 		status = "error"
@@ -205,7 +251,7 @@ func (s *Server) handleRemoveSSHKey(w http.ResponseWriter, r *http.Request, id a
 // ---- Fail2ban & Active Sessions ----
 
 func (s *Server) handleFail2banStatus(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	rep, err := getSysSecManager().Fail2banStatus(r.Context())
+	rep, err := s.syssecManager().Fail2banStatus(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "fail2ban_error", err.Error())
 		return
@@ -221,7 +267,7 @@ func (s *Server) handleFail2banUnban(w http.ResponseWriter, r *http.Request, id 
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	if err := getSysSecManager().Fail2banUnban(r.Context(), req.Jail, req.IP); err != nil {
+	if err := s.syssecManager().Fail2banUnban(r.Context(), req.Jail, req.IP); err != nil {
 		writeSysSecErr(w, err)
 		return
 	}
@@ -232,7 +278,7 @@ func (s *Server) handleFail2banUnban(w http.ResponseWriter, r *http.Request, id 
 }
 
 func (s *Server) handleActiveSessions(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	sessions, err := getSysSecManager().ListActiveSessions(r.Context())
+	sessions, err := s.syssecManager().ListActiveSessions(r.Context())
 	if err != nil {
 		writeOK(w, http.StatusOK, []syssec.ActiveSession{})
 		return
@@ -243,11 +289,11 @@ func (s *Server) handleActiveSessions(w http.ResponseWriter, r *http.Request, id
 // ---- System Toolbox ----
 
 func (s *Server) handleToolboxInfo(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	writeOK(w, http.StatusOK, getSysSecManager().ToolboxInfo(r.Context()))
+	writeOK(w, http.StatusOK, s.syssecManager().ToolboxInfo(r.Context()))
 }
 
 func (s *Server) handleGetHosts(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	entries, _, err := getSysSecManager().LoadHosts()
+	entries, _, err := s.syssecManager().LoadHosts()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "hosts_error", err.Error())
 		return
@@ -262,7 +308,7 @@ func (s *Server) handlePreviewHosts(w http.ResponseWriter, r *http.Request, id a
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	res, err := getSysSecManager().SaveHosts(req.Entries, true)
+	res, err := s.syssecManager().SaveHosts(req.Entries, true)
 	if err != nil {
 		writeSysSecErr(w, err)
 		return
@@ -278,7 +324,7 @@ func (s *Server) handleSaveHosts(w http.ResponseWriter, r *http.Request, id auth
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	res, err := getSysSecManager().SaveHosts(req.Entries, req.DryRun)
+	res, err := s.syssecManager().SaveHosts(req.Entries, req.DryRun)
 	if err != nil {
 		writeSysSecErr(w, err)
 		return
@@ -312,8 +358,9 @@ func (s *Server) saveSnippetsLocked(list []terminalSnippet) error {
 }
 
 func (s *Server) handleListSnippets(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	snippetsMu.Lock()
-	defer snippetsMu.Unlock()
+	mu := s.snippetMutex()
+	mu.Lock()
+	defer mu.Unlock()
 	writeOK(w, http.StatusOK, s.loadSnippetsLocked())
 }
 
@@ -337,8 +384,9 @@ func (s *Server) handleSaveSnippet(w http.ResponseWriter, r *http.Request, id au
 	}
 	req.UpdatedAt = time.Now().UTC()
 
-	snippetsMu.Lock()
-	defer snippetsMu.Unlock()
+	mu := s.snippetMutex()
+	mu.Lock()
+	defer mu.Unlock()
 	list := s.loadSnippetsLocked()
 	replaced := false
 	for i := range list {
@@ -364,8 +412,9 @@ func (s *Server) handleSaveSnippet(w http.ResponseWriter, r *http.Request, id au
 
 func (s *Server) handleDeleteSnippet(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	sid := r.PathValue("id")
-	snippetsMu.Lock()
-	defer snippetsMu.Unlock()
+	mu := s.snippetMutex()
+	mu.Lock()
+	defer mu.Unlock()
 	list := s.loadSnippetsLocked()
 	kept := make([]terminalSnippet, 0, len(list))
 	found := false
@@ -425,32 +474,20 @@ func (s *Server) handleDockerCreateNetwork(w http.ResponseWriter, r *http.Reques
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	name := strings.TrimSpace(req.Name)
-	if !validDockerIDRe.MatchString(name) {
-		writeErr(w, http.StatusBadRequest, "validation_failed", "invalid docker network name")
-		return
-	}
-	driver := strings.TrimSpace(req.Driver)
-	if driver == "" {
-		driver = "bridge"
-	}
-	switch driver {
-	case "bridge", "overlay", "macvlan", "ipvlan":
-	default:
-		writeErr(w, http.StatusBadRequest, "validation_failed", "unsupported network driver")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "network", "create", "--driver", driver, name).CombinedOutput()
+	name, driver, err := runtime.ValidateDockerNetwork(req.Name, req.Driver)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "docker_error", strings.TrimSpace(string(out)))
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	res, err := s.runtime.CreateNetwork(r.Context(), name, driver)
+	if err != nil {
+		writeDockerCreateErr(w, err)
 		return
 	}
 	_ = s.store.AppendAudit(model.AuditEvent{
 		Actor: actorOf(id), Source: id.Kind, Action: "docker.network.create", Target: name, Status: "ok", Summary: "created docker network (" + driver + ")",
 	})
-	writeOK(w, http.StatusCreated, map[string]any{"name": name, "driver": driver, "id": strings.TrimSpace(string(out))})
+	writeOK(w, http.StatusCreated, map[string]any{"name": name, "driver": driver, "id": res.Output})
 }
 
 func (s *Server) handleDockerCreateVolume(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -464,30 +501,31 @@ func (s *Server) handleDockerCreateVolume(w http.ResponseWriter, r *http.Request
 	if !decodeStrict(w, r, &req) {
 		return
 	}
-	name := strings.TrimSpace(req.Name)
-	if !validDockerIDRe.MatchString(name) {
-		writeErr(w, http.StatusBadRequest, "validation_failed", "invalid docker volume name")
-		return
-	}
-	driver := strings.TrimSpace(req.Driver)
-	if driver == "" {
-		driver = "local"
-	}
-	if !validDockerIDRe.MatchString(driver) {
-		writeErr(w, http.StatusBadRequest, "validation_failed", "invalid docker volume driver")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "docker", "volume", "create", "--driver", driver, name).CombinedOutput()
+	name, driver, err := runtime.ValidateDockerVolume(req.Name, req.Driver)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "docker_error", strings.TrimSpace(string(out)))
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	if _, err := s.runtime.CreateVolume(r.Context(), name, driver); err != nil {
+		writeDockerCreateErr(w, err)
 		return
 	}
 	_ = s.store.AppendAudit(model.AuditEvent{
 		Actor: actorOf(id), Source: id.Kind, Action: "docker.volume.create", Target: name, Status: "ok", Summary: "created docker volume (" + driver + ")",
 	})
 	writeOK(w, http.StatusCreated, map[string]any{"name": name, "driver": driver})
+}
+
+func writeDockerCreateErr(w http.ResponseWriter, err error) {
+	var valErr *runtime.ValidationError
+	switch {
+	case errors.As(err, &valErr):
+		writeErr(w, http.StatusBadRequest, "validation_failed", valErr.Message)
+	case errors.Is(err, runtime.ErrDockerUnavailable):
+		writeErr(w, http.StatusServiceUnavailable, "docker_unavailable", err.Error())
+	default:
+		writeErr(w, http.StatusBadRequest, "docker_error", err.Error())
+	}
 }
 
 func writeSysSecErr(w http.ResponseWriter, err error) {

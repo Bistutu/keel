@@ -246,6 +246,8 @@ func runMCP(args []string) {
 		}
 	}
 	m := mcp.New(st, pr, rt, fw, pm, version, bindAddr)
+	cleanupProviders := wireMCPProviders(m, st, rt)
+	defer cleanupProviders()
 	caller := auth.Identity{Kind: "cli", Username: "stdio-mcp", Scope: *scope}
 	fmt.Fprintf(os.Stderr, "Keel MCP stdio server ready (scope=%s, data=%s)\n", *scope, st.DataDir())
 	if err := m.ServeStdio(context.Background(), os.Stdin, os.Stdout, caller); err != nil {
@@ -384,6 +386,14 @@ func runDoctor(args []string) {
 			addCheck("bin:"+tool, "ok", p)
 		} else {
 			addCheck("bin:"+tool, "warn", "not installed")
+		}
+	}
+	// Optional v1.1.0 database & security binaries (missing tools remain informational).
+	for _, tool := range []string{"mysql", "mariadb", "psql", "redis-cli", "sqlite3", "sshd", "fail2ban-client"} {
+		if p, lErr := exec.LookPath(tool); lErr == nil {
+			addCheck("bin:"+tool, "ok", p)
+		} else {
+			addCheck("bin:"+tool, "warn", "not installed (optional)")
 		}
 	}
 
@@ -611,7 +621,7 @@ WantedBy=multi-user.target
 
 func runUpgrade(args []string) {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
-	targetVer := fs.String("version", "latest", "release tag to install (e.g. latest or v1.0.1)")
+	targetVer := fs.String("version", "latest", fmt.Sprintf("release tag to install (e.g. latest or v%s)", version))
 	installDir := fs.String("install-dir", "/usr/local/bin", "target directory containing keel binary")
 	repo := fs.String("repo", defaultRepo, "GitHub owner/repo")
 	dryRun := fs.Bool("dry-run", false, "print download & verification plan without modifying disk")

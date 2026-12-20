@@ -3,8 +3,10 @@ package proxy
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -15,6 +17,50 @@ const (
 	defaultMaxTailBytes int64 = 2 << 20 // 2 MiB
 	maxRecentErrors           = 50
 )
+
+var (
+	blockedAccessLogPrefixes = []string{
+		"/etc",
+		"/private/etc",
+		"/proc",
+		"/sys",
+		"/dev",
+		"/boot",
+		"/root",
+	}
+	blockedAccessLogSegments = map[string]bool{
+		".ssh":   true,
+		".gnupg": true,
+		".aws":   true,
+		".kube":  true,
+	}
+)
+
+// ValidateAccessLogPath validates that raw is a safe absolute file path and does
+// not target private/system-secret directories (e.g., /etc, /proc, /sys, /dev,
+// /boot, /root, or dotfiles directories like .ssh).
+func ValidateAccessLogPath(raw string) error {
+	lp := strings.TrimSpace(raw)
+	if !strings.HasPrefix(lp, "/") || strings.Contains(lp, "..") || strings.ContainsAny(lp, "\x00\r\n\t ;{}'\"`\\") {
+		return errors.New("must be a safe absolute path")
+	}
+	cleaned := filepath.ToSlash(filepath.Clean(lp))
+	if cleaned == "/" || cleaned == "." {
+		return errors.New("must be a safe absolute path")
+	}
+	lower := strings.ToLower(cleaned)
+	for _, prefix := range blockedAccessLogPrefixes {
+		if lower == prefix || strings.HasPrefix(lower, prefix+"/") {
+			return errors.New("must not point to a private or system directory")
+		}
+	}
+	for _, seg := range strings.Split(lower, "/") {
+		if blockedAccessLogSegments[seg] {
+			return errors.New("must not point to a private or system directory")
+		}
+	}
+	return nil
+}
 
 type CountItem struct {
 	Key   string `json:"key"`
@@ -60,11 +106,33 @@ type caddyJSONLine struct {
 
 // AnalyzeAccessLogFile reads at most the trailing maxTailBytes (default 2 MiB) of path
 // and parses both Nginx combined format and Caddy JSON access log entries.
+// It rejects symlinks, non-regular files, and paths inside private/system directories.
 func AnalyzeAccessLogFile(path string, maxTailBytes int64, topN int) (AccessStats, error) {
 	if maxTailBytes <= 0 {
 		maxTailBytes = defaultMaxTailBytes
 	}
-	f, err := os.Open(path)
+	if err := ValidateAccessLogPath(path); err != nil {
+		return AccessStats{}, errors.New("access_log_path " + err.Error())
+	}
+	cleaned := filepath.Clean(strings.TrimSpace(path))
+	linfo, err := os.Lstat(cleaned)
+	if err != nil {
+		return AccessStats{}, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return AccessStats{}, errors.New("access_log_path must not be a symlink")
+	}
+	if !linfo.Mode().IsRegular() {
+		return AccessStats{}, errors.New("access_log_path must be a regular file")
+	}
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		return AccessStats{}, err
+	}
+	if err := ValidateAccessLogPath(resolved); err != nil {
+		return AccessStats{}, errors.New("access_log_path " + err.Error())
+	}
+	f, err := os.Open(resolved)
 	if err != nil {
 		return AccessStats{}, err
 	}
@@ -73,6 +141,9 @@ func AnalyzeAccessLogFile(path string, maxTailBytes int64, topN int) (AccessStat
 	info, err := f.Stat()
 	if err != nil {
 		return AccessStats{}, err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(linfo, info) {
+		return AccessStats{}, errors.New("access_log_path changed during open")
 	}
 	truncated := false
 	if info.Size() > maxTailBytes {

@@ -277,8 +277,8 @@ func ValidateSite(s model.Site) []string {
 		msgs = append(msgs, "rate_limit_rps must be between 0 and 100000")
 	}
 	if lp := strings.TrimSpace(s.AccessLogPath); lp != "" {
-		if !strings.HasPrefix(lp, "/") || strings.Contains(lp, "..") || strings.ContainsAny(lp, "\r\n\t ;{}'\"`\\") {
-			msgs = append(msgs, fmt.Sprintf("access_log_path %q must be a safe absolute path", lp))
+		if err := ValidateAccessLogPath(lp); err != nil {
+			msgs = append(msgs, fmt.Sprintf("access_log_path %q %s", lp, err.Error()))
 		}
 	}
 	if s.CustomSnippet != "" {

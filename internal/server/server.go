@@ -56,25 +56,30 @@ type Config struct {
 }
 
 type Server struct {
-	cfg        Config
-	setupToken string
-	store      *store.Store
-	auth       *auth.Manager
-	proxy      *proxy.Manager
-	runtime    *runtime.Manager
-	firewall   *firewall.Manager
-	backup     *backup.Manager
-	alerts     *alerts.Engine
-	dbmgr      *dbmgr.Manager
-	acme       *acme.Manager
-	plans      *plans.Manager
-	mcp        *mcp.Server
-	sampler    *sysinfo.Sampler
-	terminals  *terminalRegistry
-	mux        *http.ServeMux
-	limiter    *auth.LoginGuard
-	assetOnce  sync.Once
-	assetSum   map[string]string
+	cfg           Config
+	setupToken    string
+	store         *store.Store
+	auth          *auth.Manager
+	proxy         *proxy.Manager
+	runtime       *runtime.Manager
+	firewall      *firewall.Manager
+	backup        *backup.Manager
+	alerts        *alerts.Engine
+	dbmgr         *dbmgr.Manager
+	acme          *acme.Manager
+	plans         *plans.Manager
+	mcp           *mcp.Server
+	sampler       *sysinfo.Sampler
+	terminals     *terminalRegistry
+	mux           *http.ServeMux
+	limiter       *auth.LoginGuard
+	assetOnce     sync.Once
+	assetSum      map[string]string
+	alertInterval time.Duration
+	alertCancel   context.CancelFunc
+	alertWG       sync.WaitGroup
+	alertStopOnce sync.Once
+	alertEvalMu   sync.Mutex
 }
 
 type ctxKey string
@@ -96,7 +101,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.DeadmanSeconds = 60
 	}
 	if cfg.Version == "" {
-		cfg.Version = "1.0.1"
+		cfg.Version = "1.1.2"
 	}
 
 	st, err := store.New(cfg.DataDir)
@@ -179,9 +184,7 @@ func New(cfg Config) (*Server, error) {
 	})
 	bm.SetEventCallback(func(kind, target, detail string) {
 		if kind == "backup_failed" && al != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_, _ = al.Evaluate(ctx, alerts.Snapshot{BackupFailed: true})
+			notifyBackupFailedAlert(al)
 		}
 	})
 
@@ -224,6 +227,7 @@ func New(cfg Config) (*Server, error) {
 	s.wireMCPProviders()
 	s.precomputeAssetETags()
 	s.registerRoutes()
+	s.startAlertsLoop()
 	return s, nil
 }
 
@@ -231,12 +235,26 @@ func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) SetupToken() string  { return s.setupToken }
 
 func (s *Server) Close() error {
-	s.terminals.closeAll()
-	s.sampler.Close()
-	s.backup.Close()
-	s.firewall.Close()
-	_ = s.auth.Close()
-	_ = s.store.Close()
+	s.stopAlertsLoop()
+	if s.terminals != nil {
+		s.terminals.closeAll()
+	}
+	if s.sampler != nil {
+		s.sampler.Close()
+	}
+	if s.backup != nil {
+		s.backup.Close()
+	}
+	if s.firewall != nil {
+		s.firewall.Close()
+	}
+	if s.auth != nil {
+		_ = s.auth.Close()
+	}
+	if s.store != nil {
+		cleanupSysSecState(s.store)
+		_ = s.store.Close()
+	}
 	return nil
 }
 

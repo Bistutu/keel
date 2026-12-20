@@ -1,7 +1,7 @@
 .PHONY: build build-linux build-all vet test test-web regression bench doctor run mcp clean
 
 BIN        := dist/keel
-VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 1.0.1)
+VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo 1.1.2)
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS    := -s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)

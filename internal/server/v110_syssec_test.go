@@ -81,7 +81,7 @@ func TestPR7SysSecToolboxSnippetsAndAccessStats(t *testing.T) {
 		t.Fatalf("expected 400 for invalid host IP, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// 5. Quick Command Snippets CRUD
+	// 5. Quick Command Snippets CRUD + sessionOnly enforcement
 	rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/terminal/snippets", map[string]string{
 		"name": "Disk usage", "command": "df -h", "category": "system",
 	}, sess, csrf, "")
@@ -95,6 +95,21 @@ func TestPR7SysSecToolboxSnippetsAndAccessStats(t *testing.T) {
 	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/terminal/snippets", nil, sess, "", "")
 	if rec.Code != http.StatusOK || !strings.Contains(string(resp.Data), "Disk usage") {
 		t.Fatalf("list snippets missing created snippet: %d %s", rec.Code, rec.Body.String())
+	}
+	// API token may read snippets, but must be blocked from mutating them (sessionOnly=true).
+	rec, _ = doJSON(t, h, http.MethodGet, "/api/v1/terminal/snippets", nil, nil, "", tok.Secret)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for API token GET /terminal/snippets, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = doJSON(t, h, http.MethodPost, "/api/v1/terminal/snippets", map[string]string{
+		"name": "Blocked", "command": "id",
+	}, nil, "", tok.Secret)
+	if rec.Code != http.StatusForbidden || resp.Error.Code != "session_required" {
+		t.Fatalf("expected 403 session_required for API token POST /terminal/snippets, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec, resp = doJSON(t, h, http.MethodDelete, "/api/v1/terminal/snippets/"+sn.ID, nil, nil, "", tok.Secret)
+	if rec.Code != http.StatusForbidden || resp.Error.Code != "session_required" {
+		t.Fatalf("expected 403 session_required for API token DELETE /terminal/snippets, got %d %s", rec.Code, rec.Body.String())
 	}
 	rec, _ = doJSON(t, h, http.MethodDelete, "/api/v1/terminal/snippets/"+sn.ID, nil, sess, csrf, "")
 	if rec.Code != http.StatusOK {
@@ -146,5 +161,36 @@ func TestPR7SysSecToolboxSnippetsAndAccessStats(t *testing.T) {
 	}, sess, csrf, "")
 	if rec.Code != http.StatusBadRequest && rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 400 or 503 for bad docker volume name, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestV110SysSecPerStoreIsolation(t *testing.T) {
+	s1 := newTestServer(t, nil)
+	s2 := newTestServer(t, nil)
+	t.Cleanup(func() {
+		cleanupSysSecState(s1.store)
+		cleanupSysSecState(s2.store)
+	})
+
+	if s1.syssecManager() == s2.syssecManager() {
+		t.Fatal("expected distinct syssec.Manager instances per store")
+	}
+	if s1.syssecManager() != s1.syssecManager() {
+		t.Fatal("expected stable syssec.Manager instance for same store")
+	}
+	if s1.snippetMutex() == s2.snippetMutex() {
+		t.Fatal("expected distinct snippet mutexes per store")
+	}
+	if s1.snippetMutex() != s1.snippetMutex() {
+		t.Fatal("expected stable snippet mutex for same store")
+	}
+
+	cleanupSysSecState(s1.store)
+	syssecReg.mu.Lock()
+	_, mgrLeft := syssecReg.byStore[s1.store]
+	_, muLeft := syssecReg.snippetMu[s1.store]
+	syssecReg.mu.Unlock()
+	if mgrLeft || muLeft {
+		t.Fatalf("expected cleanupSysSecState to remove store entries, got mgrLeft=%v muLeft=%v", mgrLeft, muLeft)
 	}
 }
