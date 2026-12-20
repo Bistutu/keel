@@ -426,7 +426,7 @@ export async function mount(el, ctx) {
             <div class="field-hint" id="c-hint">${esc(t(CHANNEL_HINTS[curType]))}</div>
           </div>
           <div class="field">
-            <label for="c-sec">${esc(t('s3.secretKey'))} (${esc(t('common.optional'))})</label>
+            <label for="c-sec">${esc(t('alerts.channelSecret'))}</label>
             <input class="input mono" id="c-sec" name="secret" type="password" autocomplete="new-password" placeholder="${esc(existing?.has_secret ? t('s3.secretPlaceholder') : '')}" />
           </div>
           <div class="field">
@@ -691,7 +691,7 @@ export async function mount(el, ctx) {
         title: t('audit.title'),
         actionsHTML: `
           <div class="row gap-xs">
-            <input class="input toolbar-search mono" id="aud-act" value="${esc(auditAction)}" placeholder="${esc(t('audit.searchPlaceholder'))}" aria-label="${esc(t('audit.filterAction'))}" />
+            <input class="input toolbar-search mono" id="aud-act" value="${esc(auditAction)}" placeholder="${esc(t('audit.filterAction'))}..." aria-label="${esc(t('audit.filterAction'))}" />
             ${auditAction ? `<button type="button" class="btn btn-sm btn-ghost" id="aud-clear">${esc(t('common.clear'))}</button>` : ''}
           </div>
           <button type="button" class="btn btn-sm" id="aud-exp-jsonl">${icon('download', 13)}<span>${esc(t('audit.exportJSONL'))}</span></button>

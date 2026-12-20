@@ -137,18 +137,20 @@ export async function mount(el, ctx) {
               <option value="warn"${level === 'warn' ? ' selected' : ''}>${esc(t('logs.levelWarn'))}</option>
               <option value="error"${level === 'error' ? ' selected' : ''}>${esc(t('logs.levelError'))}</option>
             </select>
+            <input class="input toolbar-search" id="log-q" value="${esc(query)}" placeholder="${esc(t('logs.queryPlaceholder'))}" aria-label="${esc(t('common.search'))}" />
           </div>
-          <input class="input toolbar-search" id="log-q" value="${esc(query)}" placeholder="${esc(t('logs.queryPlaceholder'))}" aria-label="${esc(t('common.search'))}" />
           <div class="action-group">
-            <button type="button" class="btn btn-sm" id="log-regex" aria-pressed="false" title="${esc(t('logs.regexHint'))}">.* Regex</button>
+            <button type="button" class="btn btn-sm" id="log-regex" aria-pressed="false" title="${esc(t('logs.regexHint'))}">.*</button>
             <button type="button" class="btn btn-sm" id="log-invert" aria-pressed="false" title="${esc(t('filter'))}">-v</button>
             <button type="button" class="btn btn-sm" id="log-errors" aria-pressed="false" title="${esc(t('logs.levelError'))}">${esc(t('logs.levelError'))}+</button>
           </div>
           <span class="badge danger" id="log-regex-err" hidden></span>
-          <label class="checkbox"><input type="checkbox" id="log-wrap" /> ${esc(t('logs.wrapLines'))}</label>
-          <label class="checkbox"><input type="checkbox" id="log-follow" checked /> ${esc(t('logsFollow'))}</label>
-          <button type="button" class="btn btn-sm" id="log-pause">${icon('pause', 13)}<span>${esc(t('logsPause'))}</span></button>
-          <button type="button" class="btn btn-sm" id="log-clear">${esc(t('logsClear'))}</button>
+          <label class="checkbox nowrap"><input type="checkbox" id="log-wrap" /> ${esc(t('logs.wrapLines'))}</label>
+          <label class="checkbox nowrap"><input type="checkbox" id="log-follow" checked /> ${esc(t('logsFollow'))}</label>
+          <div class="action-group">
+            <button type="button" class="btn btn-sm" id="log-pause">${icon('pause', 13)}<span>${esc(t('logsPause'))}</span></button>
+            <button type="button" class="btn btn-sm" id="log-clear">${esc(t('logsClear'))}</button>
+          </div>
         </div>
         <div id="log-buf-pill" hidden><button type="button" class="btn btn-sm btn-primary" id="log-flush"></button></div>
         <div class="log-view log-min" id="log-view" role="log" aria-live="off"></div>

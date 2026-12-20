@@ -1,6 +1,7 @@
 // View 7: Offline App Store - 24 curated Compose templates with live YAML preview -> Plan or Deploy.
 
 import { keelAPI } from '../api.js';
+import { tp } from '../i18n.js';
 import { esc, asArray, openDrawer, toast, withBusy } from '../core/dom.js';
 import { renderDiff, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
@@ -46,7 +47,6 @@ function generateSecret(length = 24) {
 
 export async function mount(el, ctx) {
   const t = ctx.t;
-  const tp = typeof t.p === 'function' ? t.p : (n, _one, other, v) => t(other, v);
   let category = '';
   let query = '';
   let composing = false;
@@ -198,7 +198,7 @@ export async function mount(el, ctx) {
     });
 
     if (countEl) {
-      countEl.textContent = tp(list.length, 'appsCount_one', 'appsCount_other', { count: list.length });
+      countEl.textContent = tp(list.length, 'appsCount_one', 'appsCount_other', { count: list.length }, lang);
     }
     syncCategoryButtons();
 

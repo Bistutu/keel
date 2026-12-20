@@ -245,10 +245,10 @@ async function renderSitesList(body, actionsEl, ctx, reload, switchToACME) {
         <div class="form-row-3">
           <div class="field"><label for="f-tlsmode">TLS</label><select class="select" id="f-tlsmode"><option value="auto"${tlsMode === 'auto' ? ' selected' : ''}>auto</option><option value="custom"${tlsMode === 'custom' ? ' selected' : ''}>custom</option><option value="off"${tlsMode === 'off' ? ' selected' : ''}>off</option></select></div>
           <div class="field"><label for="f-cert">${esc(t('sitesTabCerts'))}</label><select class="select" id="f-cert"><option value="">-</option>${certs.map((c) => `<option value="${esc(c.id || c.name)}"${(s.tls_cert_id || '') === (c.id || c.name) ? ' selected' : ''}>${esc(c.name || c.subject || c.id)}</option>`).join('')}</select></div>
-          <div class="field"><label for="f-health">${esc(t('probes.target'))}</label><input class="input mono" id="f-health" value="${esc(s.health_path || '')}" placeholder="/healthz" /></div>
+          <div class="field"><label for="f-health">${esc(t('probe'))} (/healthz)</label><input class="input mono" id="f-health" value="${esc(s.health_path || '')}" placeholder="/healthz" /></div>
         </div>
         <div class="form-grid">
-          <div class="field"><label for="f-maxbody">MB</label><input class="input num" type="number" min="0" id="f-maxbody" value="${esc(s.max_body_mb || 0)}" /></div>
+          <div class="field"><label for="f-maxbody">${esc(t('common.size'))} (MB)</label><input class="input num" type="number" min="0" id="f-maxbody" value="${esc(s.max_body_mb || 0)}" /></div>
           <div class="field"><label for="f-notes">${esc(t('common.summary'))}</label><input class="input" id="f-notes" value="${esc(s.notes || '')}" /></div>
         </div>
         <div class="field">
@@ -725,7 +725,7 @@ async function renderACME(body, actionsEl, ctx, reload) {
             <div class="text-xs subtle">${esc(t('acme.credFormatAliDNS'))}</div>
           </div>
           <div class="toolbar-inline">
-            <input class="input mono toolbar-search" id="acme-alidns-cred" type="password" placeholder="${esc(t('acme.credPlaceholder'))}" autocomplete="new-password" />
+            <input class="input mono toolbar-search" id="acme-alidns-cred" type="password" placeholder="id:secret / JSON" autocomplete="new-password" />
             <button type="button" class="btn btn-sm btn-primary" data-dns-save="alidns">${esc(t('acme.saveCred'))}</button>
             ${hasCredFor('alidns') ? `<button type="button" class="btn btn-sm btn-danger" data-dns-del="alidns">${esc(t('acme.deleteCred'))}</button>` : ''}
           </div>
@@ -740,7 +740,7 @@ async function renderACME(body, actionsEl, ctx, reload) {
             <div class="text-xs subtle">${esc(t('acme.credFormatDNSPod'))}</div>
           </div>
           <div class="toolbar-inline">
-            <input class="input mono toolbar-search" id="acme-dnspod-cred" type="password" placeholder="${esc(t('acme.credPlaceholder'))}" autocomplete="new-password" />
+            <input class="input mono toolbar-search" id="acme-dnspod-cred" type="password" placeholder="id:secret / JSON" autocomplete="new-password" />
             <button type="button" class="btn btn-sm btn-primary" data-dns-save="dnspod">${esc(t('acme.saveCred'))}</button>
             ${hasCredFor('dnspod') ? `<button type="button" class="btn btn-sm btn-danger" data-dns-del="dnspod">${esc(t('acme.deleteCred'))}</button>` : ''}
           </div>
@@ -766,7 +766,7 @@ async function renderACME(body, actionsEl, ctx, reload) {
           <div class="field"><label for="acme-ar-hours">${esc(t('acme.intervalHours'))} (1-168)</label><input class="input num" type="number" min="1" max="168" id="acme-ar-hours" value="${esc(ar.interval_hours || 24)}" /></div>
         </div>
         <div class="text-xs subtle">
-          ${esc(t('acme.lastRun'))}: ${ar.last_run_at ? esc(formatTime(ar.last_run_at, ctx.lang())) : esc(t('common.none'))}${ar.last_summary ? ` | ${esc(t('acme.lastSummary'))}: ${esc(ar.last_summary)}` : ''}
+          ${esc(t('acme.lastRun'))}: ${ar.last_run_at ? esc(formatTime(ar.last_run_at, ctx.lang())) : esc(t('common.none'))}${ar.last_summary ? ` | ${esc(t('acme.lastSummary'))}: ${esc(String(ar.last_summary).trim().toLowerCase() === 'no orders due for renewal' ? t('acme.noOrdersDue') : ar.last_summary)}` : ''}
         </div>
       </div>
     </div>

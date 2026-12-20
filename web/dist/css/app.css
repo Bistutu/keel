@@ -1023,6 +1023,16 @@ tbody tr:hover td { background: var(--surface-2); }
 }
 .seg-group .btn:last-child { border-right: 0; }
 .seg-group .btn:hover { background: var(--surface-2); }
+.seg-group .btn.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+.seg-group .btn.btn-primary:hover {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
 
 /* === File Manager Multi-select & Batch Bar === */
 .file-row {
@@ -1460,6 +1470,39 @@ tbody tr:hover td.empty { background: transparent; }
   .modal-backdrop { padding: 10px; }
   .modal { max-height: 92vh; }
   .term-xterm-wrap { height: clamp(280px, 52vh, 480px); }
+}
+
+/* === Inline Password Visibility Toggle === */
+.pw-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+.pw-wrap .input { padding-right: 40px; }
+.pw-wrap .btn-icon,
+.pw-wrap .pw-toggle {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+@media (max-width: 480px) {
+  .topbar-title { min-width: 0; flex: 1; }
+  .page-actions { width: 100%; flex-wrap: wrap; }
+  .tabs,
+  .tabs-underline {
+    flex-wrap: wrap;
+    overflow-x: visible;
+    width: 100%;
+    max-width: 100%;
+  }
+  .tabs .tab-btn,
+  .tabs-underline .tab-btn {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

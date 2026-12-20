@@ -242,18 +242,19 @@ async function renderFail2ban(body, ctx, reload, banPrefill = '') {
       <span class="badge ${f2b?.available && f2b?.active ? 'ok' : f2b?.dry_run ? 'warn' : ''}">${esc(f2b?.available && f2b?.active ? t('status.active') : f2b?.dry_run ? t('dryRunBadge') : t('common.off'))}</span>
     </div>
     <div class="card-body stack-v">
-      <div class="form-row-3">
-        <div class="field">
-          <label for="f2b-ban-jail">${esc(t('sec.f2bJail'))}</label>
-          <input class="input mono" id="f2b-ban-jail" value="${esc(defaultJail)}" placeholder="sshd" />
+      <div class="stack-v gap-sm">
+        <div class="form-row">
+          <div class="field">
+            <label for="f2b-ban-jail">${esc(t('sec.f2bJail'))}</label>
+            <input class="input mono" id="f2b-ban-jail" value="${esc(defaultJail)}" placeholder="sshd" />
+          </div>
+          <div class="field">
+            <label for="f2b-ban-ip">${esc(t('sec.f2bManualBan'))}</label>
+            <input class="input mono" id="f2b-ban-ip" value="${esc(banPrefill)}" placeholder="203.0.113.10" />
+          </div>
         </div>
-        <div class="field">
-          <label for="f2b-ban-ip">${esc(t('sec.f2bManualBan'))}</label>
-          <input class="input mono" id="f2b-ban-ip" value="${esc(banPrefill)}" placeholder="203.0.113.10" />
-        </div>
-        <div class="field">
-          <label for="f2b-ban-btn">&nbsp;</label>
-          <button type="button" class="btn btn-danger" id="f2b-ban-btn">${icon('shield', 13)}<span>${esc(t('sec.f2bBanBtn'))}</span></button>
+        <div class="row">
+          <button type="button" class="btn btn-danger btn-sm" id="f2b-ban-btn">${icon('shield', 13)}<span>${esc(t('sec.f2bBanBtn'))}</span></button>
         </div>
       </div>
 

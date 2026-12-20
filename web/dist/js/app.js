@@ -185,6 +185,16 @@ function toggleLang() {
   if (langSwitching) return;
   langSwitching = true;
   try {
+    const savedAuth = !shellMounted
+      ? {
+          user: document.getElementById('au-user')?.value,
+          pass: document.getElementById('au-pass')?.value,
+          pass2: document.getElementById('au-pass2')?.value,
+          totp: document.getElementById('au-totp')?.value,
+          stoken: document.getElementById('au-stoken')?.value,
+          showPass: document.getElementById('au-pass')?.type === 'text',
+        }
+      : null;
     const next = store.get('lang') === 'zh' ? 'en' : 'zh';
     store.set({ lang: next });
     safeStorageSet('keel_lang', next);
@@ -193,7 +203,7 @@ function toggleLang() {
       updateShellText();
       loadActiveView({ skipSkeleton: true });
     } else {
-      renderAuthScreen();
+      renderAuthScreen(savedAuth);
     }
   } finally {
     langSwitching = false;
@@ -424,7 +434,7 @@ function setDeadman(dm) {
 }
 
 // === Auth & First-Run Setup Screen ===
-function renderAuthScreen() {
+function renderAuthScreen(saved = null) {
   const auth = store.get('auth') || {};
   const isSetup = !auth.initialized;
   const app = document.getElementById('app');
@@ -433,6 +443,9 @@ function renderAuthScreen() {
     ? `<div class="auth-warning">${icon('alertTriangle', 15)}<span>${esc(auth.bind_warning)}</span></div>`
     : '';
   const needSetupToken = isSetup && auth.setup_token_required;
+  const showPass = Boolean(saved?.showPass);
+  const passType = showPass ? 'text' : 'password';
+  const passToggleLabel = t(showPass ? 'auth.hidePassword' : 'auth.showPassword');
 
   app.innerHTML = `<div class="auth-card">
     <div class="auth-brand">
@@ -443,17 +456,17 @@ function renderAuthScreen() {
     <h2 class="auth-heading">${esc(isSetup ? t('setupTitle') : t('loginTitle'))}</h2>
     <p class="auth-sub">${esc(isSetup ? t('setupSub') : t('loginSub'))}</p>
     <form id="auth-form">
-      <div class="field"><label for="au-user">${esc(t('username'))}</label><input class="input" id="au-user" autocomplete="username" value="${isSetup ? 'admin' : ''}" required /></div>
+      <div class="field"><label for="au-user">${esc(t('username'))}</label><input class="input" id="au-user" autocomplete="username" value="${esc(saved?.user !== undefined ? saved.user : (isSetup ? 'admin' : ''))}" required /></div>
       <div class="field">
         <label for="au-pass">${esc(t('password'))}</label>
-        <div class="row gap-xs">
-          <input class="input" id="au-pass" type="password" autocomplete="${isSetup ? 'new-password' : 'current-password'}" ${isSetup ? 'minlength="8"' : ''} placeholder="${esc(isSetup ? t('passwordMinHint') : '')}" required />
-          <button type="button" class="btn btn-ghost btn-icon sm" id="au-pass-vis" aria-label="${esc(t('revealEnv'))}" aria-pressed="false">${icon('eye', 15)}</button>
+        <div class="pw-wrap">
+          <input class="input" id="au-pass" type="${passType}" value="${esc(saved?.pass || '')}" autocomplete="${isSetup ? 'new-password' : 'current-password'}" ${isSetup ? 'minlength="8"' : ''} placeholder="${esc(isSetup ? t('passwordMinHint') : '')}" required />
+          <button type="button" class="btn btn-ghost btn-icon sm pw-toggle" id="au-pass-vis" aria-label="${esc(passToggleLabel)}" title="${esc(passToggleLabel)}" aria-pressed="${showPass ? 'true' : 'false'}">${icon(showPass ? 'eyeOff' : 'eye', 15)}</button>
         </div>
         ${isSetup ? `<div class="text-xs subtle">${esc(t('passwordMinHint'))}</div>` : ''}
       </div>
-      ${isSetup ? `<div class="field"><label for="au-pass2">${esc(t('passwordConfirm'))}</label><input class="input" id="au-pass2" type="password" autocomplete="new-password" minlength="8" required /></div>` : `<div class="field"><label for="au-totp">${esc(t('totp'))}</label><input class="input mono" id="au-totp" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" /></div>`}
-      ${needSetupToken ? `<div class="field"><label for="au-stoken">KEEL_SETUP_TOKEN</label><input class="input mono" id="au-stoken" autocomplete="off" required /></div>` : ''}
+      ${isSetup ? `<div class="field"><label for="au-pass2">${esc(t('passwordConfirm'))}</label><input class="input" id="au-pass2" type="${passType}" value="${esc(saved?.pass2 || '')}" autocomplete="new-password" minlength="8" required /></div>` : `<div class="field"><label for="au-totp">${esc(t('totp'))}</label><input class="input mono" id="au-totp" value="${esc(saved?.totp || '')}" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" /></div>`}
+      ${needSetupToken ? `<div class="field"><label for="au-stoken">KEEL_SETUP_TOKEN</label><input class="input mono" id="au-stoken" value="${esc(saved?.stoken || '')}" autocomplete="off" required /></div>` : ''}
       <div class="field-error" id="au-err" role="alert" hidden></div>
       <button class="btn btn-primary auth-submit" id="au-submit" type="submit">${esc(isSetup ? t('setupBtn') : t('loginBtn'))}</button>
     </form>
@@ -475,7 +488,10 @@ function renderAuthScreen() {
     const show = passIn.type === 'password';
     passIn.type = show ? 'text' : 'password';
     if (pass2In) pass2In.type = show ? 'text' : 'password';
+    const nextLbl = t(show ? 'auth.hidePassword' : 'auth.showPassword');
     e.currentTarget.setAttribute('aria-pressed', show ? 'true' : 'false');
+    e.currentTarget.setAttribute('aria-label', nextLbl);
+    e.currentTarget.title = nextLbl;
     e.currentTarget.innerHTML = icon(show ? 'eyeOff' : 'eye', 15);
   });
   app.querySelector('#auth-form')?.addEventListener('submit', (e) => {

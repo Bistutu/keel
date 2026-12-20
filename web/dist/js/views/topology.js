@@ -9,11 +9,15 @@ const KIND_ORDER = ['domain', 'site', 'proxy', 'upstream', 'stack', 'container',
 
 function kindLabel(kind, t) {
   const k = String(kind || '').toLowerCase();
-  if (k === 'site' || k === 'domain' || k === 'proxy') return t('nav_sites');
+  if (k === 'site') return t('nav_sites');
+  if (k === 'domain') return t('colDomains');
+  if (k === 'proxy') return t('topology.colProxy');
+  if (k === 'upstream') return t('topology.colUpstream');
   if (k === 'stack') return t('tabStacks');
   if (k === 'container') return t('tabContainers');
   if (k === 'service') return t('nav_services');
-  return String(kind || '-').toUpperCase();
+  if (!k) return '-';
+  return k.charAt(0).toUpperCase() + k.slice(1);
 }
 
 function logSourceForNode(n) {

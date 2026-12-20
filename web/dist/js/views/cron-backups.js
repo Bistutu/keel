@@ -48,7 +48,7 @@ export async function mount(el, ctx) {
     el.innerHTML = `
       <header class="page-header">
         <div>
-          <h1 class="page-title">${esc(t('nav_backups'))}</h1>
+          <h1 class="page-title">${esc(t('nav_automation'))}</h1>
           <p class="page-subtitle">${esc(t('pageSub_automation'))}</p>
         </div>
         <div class="page-actions">${headerCTA}</div>
@@ -499,7 +499,7 @@ function buildPolicyRowHTML(p, idx, t) {
         <div class="field"><label>${esc(t('cronFieldCron'))}</label><input class="input mono" data-pol-k="schedule_cron" value="${esc(p.schedule_cron || '0 3 * * *')}" /></div>
         <div class="field"><label>${esc(t('s3.retentionCount'))}</label><input class="input num" type="number" min="1" data-pol-k="retention_count" value="${esc(p.retention_count || 7)}" /></div>
       </div>
-      <div class="field"><label>${esc(t('common.target'))} (paths, CSV)</label><input class="input mono" data-pol-k="include_paths" value="${esc(includes)}" placeholder="${esc(t('cron.backupTargetsPlaceholder'))}" /></div>
+      <div class="field"><label>${esc(t('nav_files'))} (CSV)</label><input class="input mono" data-pol-k="include_paths" value="${esc(includes)}" placeholder="${esc(t('cron.backupTargetsPlaceholder'))}" /></div>
       <div class="row-between">
         <div class="row">
           <label class="checkbox"><input type="checkbox" data-pol-k="encrypt"${p.encrypt ? ' checked' : ''} /> <span>AES-256-GCM</span></label>
@@ -538,7 +538,6 @@ async function renderBackups(body, ctx, reload, pageEl) {
         subtitle: t('backupSub'),
         actionsHTML: `
           <input class="input max-w-220" id="bk-pass" type="password" placeholder="${esc(t('backupPassphraseHint'))}" aria-label="${esc(t('backupPassphraseHint'))}" autocomplete="off" />
-          <button type="button" class="btn btn-primary btn-sm" id="bk-run">${icon('play', 13)}<span>${esc(t('runNow'))}</span></button>
         `,
       })}
       <div class="attention-item">
@@ -800,7 +799,6 @@ async function renderBackups(body, ctx, reload, pageEl) {
         reload();
       } catch (err) { toast(err.message, 'error'); }
     });
-  body.querySelector('#bk-run')?.addEventListener('click', (e) => runBackupNow(e.currentTarget));
   pageEl?.querySelector('#bk-run-hdr')?.addEventListener('click', (e) => runBackupNow(e.currentTarget));
 
   body.querySelectorAll('[data-dl-bk]').forEach((b) =>

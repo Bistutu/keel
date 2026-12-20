@@ -16,10 +16,13 @@ import { cardHead, emptyState } from '../core/widgets.js';
 
 function isKernelThread(p) {
   const name = String(p?.name || '').trim();
+  const cmd = String(p?.command || '').trim();
   const pid = Number(p?.pid) || 0;
   const rss = Number(p?.rss_bytes) || 0;
   if (pid <= 1) return false;
+  if (pid === 2) return true;
   if (/^\[.+\]$/.test(name)) return true;
+  if (rss === 0 && (!cmd || cmd === name || /^\[.+\]$/.test(cmd))) return true;
   if (rss === 0 && /^(kworker|ksoftirqd|migration|rcu_|watchdog|cpuhp|irq\/|kswapd|kcompactd|khugepaged|kthreadd|scsi_|jbd2|ext4)/i.test(name)) {
     return true;
   }

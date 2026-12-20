@@ -127,7 +127,7 @@ export function renderAreaChart({
   const safeH = Math.max(60, Math.round(Number(height) || 128));
   const padTop = 12;
   const padBottom = compact ? 6 : 16;
-  const padLeft = compact ? 0 : 60;
+  const padLeft = compact ? 0 : 72;
   const padRight = 10;
   const domain = scaleDomain(series, { min, max });
   const maxLen = series.reduce((acc, s) => Math.max(acc, (s.values || []).length), 0);
@@ -250,7 +250,7 @@ export function mountAreaChart(container, config, syncGroup = null) {
   const height = Math.max(60, Math.round(Number(config.height) || 128));
   const padTop = 12;
   const padBottom = config.compact ? 6 : 16;
-  const padLeft = config.compact ? 0 : 60;
+  const padLeft = config.compact ? 0 : 72;
   const padRight = 10;
   const formatValue = config.formatValue || ((v) => `${Number(v || 0).toFixed(1)}%`);
 

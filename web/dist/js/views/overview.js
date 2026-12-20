@@ -533,13 +533,18 @@ export async function mount(el, ctx) {
 
     el.querySelector('#ov-plat').textContent = `${h.os || '-'}/${h.arch || '-'}`;
     tickValue(el.querySelector('#ov-ss-val'), `${counts.sites || 0} / ${counts.stacks || 0}`, 'ss');
-    el.querySelector('#ov-ss-foot').textContent = t('nodeCountsSummary', {
-      sites: counts.sites || 0,
-      stacks: counts.stacks || 0,
-      svc: counts.services || 0,
-      plan: counts.pending_plans || 0,
-      drift: counts.drift || 0,
-    });
+    const sitesN = Number(counts.sites) || 0;
+    const stacksN = Number(counts.stacks) || 0;
+    const svcN = Number(counts.services) || 0;
+    const planN = Number(counts.pending_plans) || 0;
+    const driftN = Number(counts.drift) || 0;
+    el.querySelector('#ov-ss-foot').textContent = [
+      t.p(sitesN, 'overview.siteOne', 'overview.siteMany', { n: sitesN }),
+      t.p(stacksN, 'apps.countOne', 'apps.countMany', { n: stacksN }),
+      t.p(svcN, 'overview.svcOne', 'overview.svcMany', { n: svcN }),
+      t('overview.pendingCount', { n: planN }),
+      t.p(driftN, 'overview.editOne', 'overview.editMany', { n: driftN }),
+    ].join(' · ');
 
     // In-place chart updates: mount once, then mutate SVG geometry without losing hover/focus.
     const timestamps = hist.map((p) => p.timestamp || p.ts || '');
