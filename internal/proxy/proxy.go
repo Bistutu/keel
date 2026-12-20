@@ -142,6 +142,13 @@ func (dryRunDriver) Available() bool                        { return false }
 func (dryRunDriver) Validate(context.Context, string) error { return nil }
 func (dryRunDriver) Reload(context.Context, string) error   { return nil }
 
+const proxyEngineCacheTTL = 5 * time.Minute
+
+type binCacheEntry struct {
+	found     bool
+	checkedAt time.Time
+}
+
 // Manager manages declarative Site specs, renders Caddyfile and Nginx dialects,
 // performs real validation/reload with rollback, and caches upstream probes without revision spam.
 type Manager struct {
@@ -151,6 +158,8 @@ type Manager struct {
 	certResolver CertPathResolver
 	probes       map[string]model.ProbeResult
 	probeClient  *http.Client
+	cachedPath   string
+	binCache     map[string]binCacheEntry
 }
 
 func New(st *store.Store) *Manager {
@@ -158,6 +167,7 @@ func New(st *store.Store) *Manager {
 		store:       st,
 		probes:      make(map[string]model.ProbeResult),
 		probeClient: netguard.NewSafeClient(5*time.Second, true), // allow local loopback upstreams, always block metadata IPs
+		binCache:    make(map[string]binCacheEntry),
 	}
 }
 
@@ -173,6 +183,42 @@ func (m *Manager) SetCertResolver(fn CertPathResolver) {
 	m.mu.Unlock()
 }
 
+// InvalidateEngineCache clears cached proxy binary LookPath results.
+func (m *Manager) InvalidateEngineCache() {
+	m.mu.Lock()
+	m.cachedPath = ""
+	m.binCache = make(map[string]binCacheEntry)
+	m.mu.Unlock()
+}
+
+func (m *Manager) hasProxyBinary(name string) bool {
+	curPath := os.Getenv("PATH")
+	now := time.Now()
+	m.mu.RLock()
+	if m.cachedPath == curPath {
+		if ent, ok := m.binCache[name]; ok && now.Sub(ent.checkedAt) < proxyEngineCacheTTL {
+			m.mu.RUnlock()
+			return ent.found
+		}
+	}
+	m.mu.RUnlock()
+
+	_, err := exec.LookPath(name)
+	found := err == nil
+
+	m.mu.Lock()
+	if m.cachedPath != curPath {
+		m.cachedPath = curPath
+		m.binCache = make(map[string]binCacheEntry)
+	}
+	if m.binCache == nil {
+		m.binCache = make(map[string]binCacheEntry)
+	}
+	m.binCache[name] = binCacheEntry{found: found, checkedAt: time.Now()}
+	m.mu.Unlock()
+	return found
+}
+
 func (m *Manager) activeDriver(engine string) Driver {
 	m.mu.RLock()
 	custom := m.driver
@@ -182,12 +228,12 @@ func (m *Manager) activeDriver(engine string) Driver {
 	}
 	switch engine {
 	case "nginx":
-		if (nginxDriver{}).Available() {
+		if m.hasProxyBinary("nginx") {
 			return nginxDriver{}
 		}
 		return dryRunDriver{}
 	case "caddy":
-		if (caddyDriver{}).Available() {
+		if m.hasProxyBinary("caddy") {
 			return caddyDriver{}
 		}
 		return dryRunDriver{}
@@ -197,10 +243,10 @@ func (m *Manager) activeDriver(engine string) Driver {
 }
 
 func (m *Manager) DetectEngine() string {
-	if (caddyDriver{}).Available() {
+	if m.hasProxyBinary("caddy") {
 		return "caddy"
 	}
-	if (nginxDriver{}).Available() {
+	if m.hasProxyBinary("nginx") {
 		return "nginx"
 	}
 	if s, err := m.store.LoadSettings(); err == nil && (s.ProxyEngine == "caddy" || s.ProxyEngine == "nginx") {
@@ -719,13 +765,22 @@ func (m *Manager) GetSite(name string) (model.Site, error) {
 
 func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult, error) {
 	settings, _ := m.store.LoadSettings()
+	var allSites []model.Site
+	if action != "delete" {
+		allSites, _ = m.ListSites()
+	}
+	res, _, _, _, err := m.previewSiteWith(s, action, settings, allSites, false)
+	return res, err
+}
+
+func (m *Manager) previewSiteWith(s model.Site, action string, settings model.Settings, allSites []model.Site, needBothConfigs bool) (res model.PreviewResult, caddyRendered string, nginxRendered string, sOut model.Site, err error) {
 	if s.ProxyEngine == "" {
 		s.ProxyEngine = settings.ProxyEngine
 	}
 	if action == "" {
 		action = "update"
 	}
-	res := model.PreviewResult{
+	res = model.PreviewResult{
 		TargetPath: "sites/" + s.Name + ".json",
 		Risk:       "medium",
 	}
@@ -741,10 +796,9 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 			res.Messages = append(res.Messages, "Delete preserves a full snapshot for one-click rollback.")
 		}
 		res.EquivalentCommands = m.equivCommands(s.ProxyEngine, s.Name)
-		return res, nil
+		return res, "", "", s, nil
 	}
 
-	allSites, _ := m.ListSites()
 	errs := ValidateSite(s)
 	errs = append(errs, ValidateDomainsConflict(allSites, s)...)
 	res.Valid = len(errs) == 0
@@ -763,13 +817,19 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 	res.Diff = diff.Unified(res.TargetPath, before, after, 3)
 
 	merged := mergeSite(allSites, sCopy)
+	if needBothConfigs || s.ProxyEngine == "nginx" {
+		nginxRendered = m.renderNginxSite(sCopy)
+	}
+	if needBothConfigs || s.ProxyEngine != "nginx" {
+		caddyRendered = m.renderCaddyfile(merged)
+	}
 	if s.ProxyEngine == "nginx" {
-		res.RenderedConfig = m.renderNginxSite(sCopy)
+		res.RenderedConfig = nginxRendered
 		if effectiveTLSMode(sCopy) == "auto" {
 			res.Messages = append(res.Messages, "warning: Nginx auto TLS requires certbot/custom PEM paths; serving HTTP until attached")
 		}
 	} else {
-		res.RenderedConfig = m.renderCaddyfile(merged)
+		res.RenderedConfig = caddyRendered
 	}
 	res.EquivalentCommands = m.equivCommands(s.ProxyEngine, s.Name)
 
@@ -783,10 +843,11 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 		}
 		res.Messages = append(res.Messages, msg)
 	}
-	return res, nil
+	return res, caddyRendered, nginxRendered, sCopy, nil
 }
 
-// SaveSite validates and persists site JSON + rendered Caddyfile + Nginx conf in a single batch write.
+// SaveSite validates and persists site JSON + rendered Caddyfile + Nginx conf in a single batch write,
+// avoiding redundant renders and skipping unchanged Nginx conf rewrites.
 func (m *Manager) SaveSite(s model.Site, author, source string) (model.Site, model.Revision, model.PreviewResult, error) {
 	settings, _ := m.store.LoadSettings()
 	if s.ProxyEngine == "" {
@@ -794,45 +855,48 @@ func (m *Manager) SaveSite(s model.Site, author, source string) (model.Site, mod
 	}
 	s.LastProbe = nil
 	s.UpdatedAt = time.Now().UTC()
-	preview, err := m.PreviewSite(s, "update")
-	if err != nil {
-		return s, model.Revision{}, preview, err
-	}
-	if !preview.Valid {
-		return s, model.Revision{}, preview, errors.New(strings.Join(preview.Messages, "; "))
-	}
 
 	allSites, _ := m.ListSites()
-	merged := mergeSite(allSites, s)
-	raw, _ := json.MarshalIndent(s, "", "  ")
-	revs, err := m.store.AtomicWriteBatch([]store.WriteOp{
+	preview, caddyRendered, nginxRendered, savedSite, err := m.previewSiteWith(s, "update", settings, allSites, true)
+	if err != nil {
+		return savedSite, model.Revision{}, preview, err
+	}
+	if !preview.Valid {
+		return savedSite, model.Revision{}, preview, errors.New(strings.Join(preview.Messages, "; "))
+	}
+
+	ops := []store.WriteOp{
 		{
-			Rel:     "sites/" + s.Name + ".json",
-			Content: string(raw) + "\n",
-			Target:  "site:" + s.Name,
-			Summary: fmt.Sprintf("save site %s (%s)", s.Name, strings.Join(s.Domains, ", ")),
+			Rel:     "sites/" + savedSite.Name + ".json",
+			Content: preview.After,
+			Target:  "site:" + savedSite.Name,
+			Summary: fmt.Sprintf("save site %s (%s)", savedSite.Name, strings.Join(savedSite.Domains, ", ")),
 		},
 		{
 			Rel:     "reverse-proxy/Caddyfile",
-			Content: m.renderCaddyfile(merged),
+			Content: caddyRendered,
 			Target:  "proxy:caddy",
-			Summary: "regenerate Caddyfile for " + s.Name,
+			Summary: "regenerate Caddyfile for " + savedSite.Name,
 		},
-		{
-			Rel:     "reverse-proxy/nginx/" + s.Name + ".conf",
-			Content: m.renderNginxSite(s),
-			Target:  "proxy:nginx:" + s.Name,
-			Summary: "regenerate Nginx conf for " + s.Name,
-		},
-	}, store.WriteMeta{
+	}
+	nginxRel := "reverse-proxy/nginx/" + savedSite.Name + ".conf"
+	if existingNginx, rErr := m.store.ReadFile(nginxRel); rErr != nil || existingNginx != nginxRendered {
+		ops = append(ops, store.WriteOp{
+			Rel:     nginxRel,
+			Content: nginxRendered,
+			Target:  "proxy:nginx:" + savedSite.Name,
+			Summary: "regenerate Nginx conf for " + savedSite.Name,
+		})
+	}
+	revs, err := m.store.AtomicWriteBatch(ops, store.WriteMeta{
 		Author:  author,
 		Source:  source,
-		Summary: fmt.Sprintf("save site %s", s.Name),
+		Summary: fmt.Sprintf("save site %s", savedSite.Name),
 	})
 	if err != nil || len(revs) == 0 {
-		return s, model.Revision{}, preview, err
+		return savedSite, model.Revision{}, preview, err
 	}
-	return s, revs[0], preview, nil
+	return savedSite, revs[0], preview, nil
 }
 
 func (m *Manager) DeleteSite(name, author, source string) (model.Revision, error) {

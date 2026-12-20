@@ -104,19 +104,30 @@ type tokenRecord struct {
 }
 
 // Manager caches auth records in memory for zero-fsync hot-path validation,
-// runs PBKDF2 outside locks, guards against TOTP replays, and supports RBAC users.
+// runs PBKDF2 outside locks, serializes durable writes via persistMu outside m.mu,
+// guards against TOTP replays, and supports RBAC users.
 type Manager struct {
-	mu          sync.RWMutex
-	store       *store.Store
-	loaded      bool
-	admin       *adminRecord
-	users       map[string]*userRecord
-	sessions    map[string]*sessionRecord
-	tokens      map[string]*tokenRecord
-	tokensDirty bool
-	lastFlush   time.Time
-	sessionTTL  time.Duration
-	idleTTL     time.Duration
+	persistMu sync.Mutex // outer lock: serializes durable disk snapshots outside m.mu
+
+	mu            sync.RWMutex
+	store         *store.Store
+	loaded        bool
+	admin         *adminRecord
+	users         map[string]*userRecord
+	sessions      map[string]*sessionRecord
+	tokens        map[string]*tokenRecord
+	tokensDirty   bool
+	lastFlush     time.Time
+	sessionTTL    time.Duration
+	idleTTL       time.Duration
+	adminGen      uint64
+	adminDiskGen  uint64
+	usersGen      uint64
+	usersDiskGen  uint64
+	sessionsGen   uint64
+	sessionsDisk  uint64
+	tokensGen     uint64
+	tokensDiskGen uint64
 }
 
 func New(st *store.Store) *Manager {
@@ -132,12 +143,7 @@ func New(st *store.Store) *Manager {
 
 // Close flushes debounced token LastUsedAt timestamps to disk.
 func (m *Manager) Close() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.tokensDirty {
-		return m.saveTokensLocked()
-	}
-	return nil
+	return m.flushTokens()
 }
 
 // SetSessionPolicy configures absolute and idle session timeouts.
@@ -199,10 +205,22 @@ func (m *Manager) ensureLoadedLocked() {
 	m.loaded = true
 }
 
-func (m *Manager) IsInitialized() bool {
+func (m *Manager) ensureLoaded() {
+	m.mu.RLock()
+	loaded := m.loaded
+	m.mu.RUnlock()
+	if loaded {
+		return
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
+	m.mu.Unlock()
+}
+
+func (m *Manager) IsInitialized() bool {
+	m.ensureLoaded()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.admin != nil
 }
 
@@ -215,15 +233,15 @@ func (m *Manager) SetupAdmin(username, password string) (model.UserSummary, stri
 		return model.UserSummary{}, "", Identity{}, errors.New("password must be 8-128 characters")
 	}
 
-	m.mu.Lock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
+	m.mu.RLock()
 	already := m.admin != nil
-	m.mu.Unlock()
+	m.mu.RUnlock()
 	if already {
 		return model.UserSummary{}, "", Identity{}, ErrAlreadyInitialized
 	}
 
-	// Compute expensive PBKDF2 outside lock.
+	// Compute expensive PBKDF2 outside all locks.
 	var salt [16]byte
 	if _, err := rand.Read(salt[:]); err != nil {
 		return model.UserSummary{}, "", Identity{}, err
@@ -237,18 +255,27 @@ func (m *Manager) SetupAdmin(username, password string) (model.UserSummary, stri
 		CreatedAt:  time.Now().UTC(),
 	}
 
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if m.admin != nil {
+		m.mu.Unlock()
 		return model.UserSummary{}, "", Identity{}, ErrAlreadyInitialized
 	}
 	m.admin = &rec
-	if err := m.saveAdminLocked(); err != nil {
+	snap, gen := m.snapshotAdminLocked()
+	m.mu.Unlock()
+
+	if err := m.writeAdminSnapshot(snap, gen); err != nil {
+		m.mu.Lock()
 		m.admin = nil
+		m.adminGen++
+		m.mu.Unlock()
 		return model.UserSummary{}, "", Identity{}, err
 	}
-	rawSess, id, err := m.createSessionLocked(rec.Username, model.RoleAdmin, "", "")
+	rawSess, id, err := m.createSessionPersistHeld(rec.Username, model.RoleAdmin, "", "")
 	if err != nil {
 		return model.UserSummary{}, "", Identity{}, err
 	}
@@ -256,9 +283,9 @@ func (m *Manager) SetupAdmin(username, password string) (model.UserSummary, stri
 }
 
 func (m *Manager) UserSummary() (model.UserSummary, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if m.admin == nil {
 		return model.UserSummary{}, store.ErrNotFound
 	}
@@ -279,10 +306,10 @@ func (m *Manager) Login(username, password, totpCode string) (string, Identity, 
 func (m *Manager) LoginWithMeta(username, password, totpCode, ip, userAgent string) (string, Identity, error) {
 	username = strings.TrimSpace(username)
 
-	m.mu.Lock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
+	m.mu.RLock()
 	if m.admin == nil {
-		m.mu.Unlock()
+		m.mu.RUnlock()
 		return "", Identity{}, ErrNotInitialized
 	}
 	isAdmin := subtle.ConstantTimeCompare([]byte(username), []byte(m.admin.Username)) == 1
@@ -296,7 +323,7 @@ func (m *Manager) LoginWithMeta(username, password, totpCode, ip, userAgent stri
 		// Still run dummy PBKDF2 with admin salt to blunt username-enumeration timing leaks.
 		saltHex, hashHex, iters = m.admin.SaltHex, m.admin.HashHex, m.admin.Iterations
 	}
-	m.mu.Unlock()
+	m.mu.RUnlock()
 
 	salt, _ := hex.DecodeString(saltHex)
 	wantHash, _ := hex.DecodeString(hashHex)
@@ -306,38 +333,58 @@ func (m *Manager) LoginWithMeta(username, password, totpCode, ip, userAgent stri
 	gotHash := pbkdf2SHA256([]byte(password), salt, iters, len(wantHash))
 	passMatch := subtle.ConstantTimeCompare(gotHash, wantHash) == 1
 
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if m.admin == nil {
+		m.mu.Unlock()
 		return "", Identity{}, ErrNotInitialized
 	}
 	if !isAdmin {
 		u, ok := m.users[username]
 		if !ok || !passMatch {
+			m.mu.Unlock()
 			return "", Identity{}, ErrInvalidCredentials
 		}
-		return m.createSessionLocked(u.Username, u.Role, ip, userAgent)
+		uName, uRole := u.Username, u.Role
+		m.mu.Unlock()
+		return m.createSessionPersistHeld(uName, uRole, ip, userAgent)
 	}
 	if !passMatch {
+		m.mu.Unlock()
 		return "", Identity{}, ErrInvalidCredentials
 	}
+	var adminSnap *adminRecord
+	var adminGen uint64
+	adminName := m.admin.Username
 	if m.admin.TOTPEnabled {
 		code := strings.TrimSpace(totpCode)
 		if code == "" {
+			m.mu.Unlock()
 			return "", Identity{}, ErrTOTPRequired
 		}
 		step, ok := verifyTOTPStep(m.admin.TOTPSecret, code, time.Now())
 		if !ok {
+			m.mu.Unlock()
 			return "", Identity{}, ErrInvalidTOTP
 		}
 		if step <= m.admin.LastTOTPStep {
+			m.mu.Unlock()
 			return "", Identity{}, ErrTOTPReplayed
 		}
 		m.admin.LastTOTPStep = step
-		_ = m.saveAdminLocked()
+		snap, gen := m.snapshotAdminLocked()
+		adminSnap = &snap
+		adminGen = gen
 	}
-	return m.createSessionLocked(m.admin.Username, role, ip, userAgent)
+	m.mu.Unlock()
+
+	if adminSnap != nil {
+		_ = m.writeAdminSnapshot(*adminSnap, adminGen)
+	}
+	return m.createSessionPersistHeld(adminName, role, ip, userAgent)
 }
 
 func (m *Manager) ValidateSession(rawToken string) (Identity, bool) {
@@ -347,33 +394,57 @@ func (m *Manager) ValidateSession(rawToken string) (Identity, bool) {
 	tokenHash := sha256Hex(rawToken)
 	now := time.Now().UTC()
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
+	m.mu.RLock()
 	s, ok := m.sessions[tokenHash]
 	if !ok {
+		m.mu.RUnlock()
 		return Identity{}, false
 	}
-	if !now.Before(s.ExpiresAt) || (m.idleTTL > 0 && !s.LastSeenAt.IsZero() && now.Sub(s.LastSeenAt) > m.idleTTL) {
-		delete(m.sessions, tokenHash)
-		_ = m.saveSessionsLocked()
-		return Identity{}, false
-	}
-	if s.LastSeenAt.IsZero() || now.Sub(s.LastSeenAt) > time.Minute {
-		s.LastSeenAt = now
-	}
+	expired := !now.Before(s.ExpiresAt) || (m.idleTTL > 0 && !s.LastSeenAt.IsZero() && now.Sub(s.LastSeenAt) > m.idleTTL)
+	needTouch := !expired && (s.LastSeenAt.IsZero() || now.Sub(s.LastSeenAt) > time.Minute)
 	role := s.Role
 	if role == "" {
 		role = model.RoleAdmin
 	}
-	return Identity{
+	id := Identity{
 		Kind:      "session",
 		SessionID: s.ID,
 		Username:  s.Username,
 		Role:      role,
 		Scope:     RoleToScope(role),
 		CSRFToken: s.CSRFToken,
-	}, true
+	}
+	m.mu.RUnlock()
+
+	if expired {
+		m.persistMu.Lock()
+		m.mu.Lock()
+		s2, exists := m.sessions[tokenHash]
+		stillExpired := exists && (!now.Before(s2.ExpiresAt) || (m.idleTTL > 0 && !s2.LastSeenAt.IsZero() && now.Sub(s2.LastSeenAt) > m.idleTTL))
+		var snap []sessionRecord
+		var gen uint64
+		if stillExpired {
+			delete(m.sessions, tokenHash)
+			snap, gen = m.snapshotSessionsLocked()
+		}
+		m.mu.Unlock()
+		if stillExpired {
+			_ = m.writeSessionsSnapshot(snap, gen)
+		}
+		m.persistMu.Unlock()
+		return Identity{}, false
+	}
+	if needTouch {
+		m.mu.Lock()
+		if s2, exists := m.sessions[tokenHash]; exists {
+			if s2.LastSeenAt.IsZero() || now.Sub(s2.LastSeenAt) > time.Minute {
+				s2.LastSeenAt = now
+			}
+		}
+		m.mu.Unlock()
+	}
+	return id, true
 }
 
 func (m *Manager) Logout(rawToken string) error {
@@ -381,14 +452,19 @@ func (m *Manager) Logout(rawToken string) error {
 		return nil
 	}
 	tokenHash := sha256Hex(rawToken)
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if _, ok := m.sessions[tokenHash]; !ok {
+		m.mu.Unlock()
 		return nil
 	}
 	delete(m.sessions, tokenHash)
-	return m.saveSessionsLocked()
+	snap, gen := m.snapshotSessionsLocked()
+	m.mu.Unlock()
+	return m.writeSessionsSnapshot(snap, gen)
 }
 
 // ChangePassword rotates the primary admin password and revokes all other active sessions.
@@ -396,14 +472,14 @@ func (m *Manager) ChangePassword(currentPass, newPass string, keepRawSession ...
 	if len(newPass) < 8 || len(newPass) > 128 {
 		return errors.New("new password must be 8-128 characters")
 	}
-	m.mu.Lock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
+	m.mu.RLock()
 	if m.admin == nil {
-		m.mu.Unlock()
+		m.mu.RUnlock()
 		return ErrNotInitialized
 	}
 	saltHex, hashHex, iters := m.admin.SaltHex, m.admin.HashHex, m.admin.Iterations
-	m.mu.Unlock()
+	m.mu.RUnlock()
 
 	salt, _ := hex.DecodeString(saltHex)
 	wantHash, _ := hex.DecodeString(hashHex)
@@ -420,24 +496,39 @@ func (m *Manager) ChangePassword(currentPass, newPass string, keepRawSession ...
 	}
 	newHash := pbkdf2SHA256([]byte(newPass), newSalt[:], pbkdf2Iterations, 32)
 
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if m.admin == nil {
+		m.mu.Unlock()
 		return ErrNotInitialized
 	}
+	prev := *m.admin
 	m.admin.SaltHex = hex.EncodeToString(newSalt[:])
 	m.admin.HashHex = hex.EncodeToString(newHash)
 	m.admin.Iterations = pbkdf2Iterations
-	if err := m.saveAdminLocked(); err != nil {
+	adminSnap, adminGen := m.snapshotAdminLocked()
+	adminName := m.admin.Username
+	m.mu.Unlock()
+
+	if err := m.writeAdminSnapshot(adminSnap, adminGen); err != nil {
+		m.mu.Lock()
+		*m.admin = prev
+		m.adminGen++
+		m.mu.Unlock()
 		return err
 	}
 	keepHash := ""
 	if len(keepRawSession) > 0 && keepRawSession[0] != "" {
 		keepHash = sha256Hex(keepRawSession[0])
 	}
-	m.revokeUserSessionsLocked(m.admin.Username, keepHash)
-	return m.saveSessionsLocked()
+	m.mu.Lock()
+	m.revokeUserSessionsLocked(adminName, keepHash)
+	sessSnap, sessGen := m.snapshotSessionsLocked()
+	m.mu.Unlock()
+	return m.writeSessionsSnapshot(sessSnap, sessGen)
 }
 
 // ResetPassword resets the password for admin or a named RBAC user (for CLI recovery)
@@ -454,31 +545,58 @@ func (m *Manager) ResetPassword(username, newPass string) error {
 	}
 	newHash := pbkdf2SHA256([]byte(newPass), newSalt[:], pbkdf2Iterations, 32)
 
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if m.admin != nil && (username == "" || username == m.admin.Username) {
+		prev := *m.admin
 		m.admin.SaltHex = hex.EncodeToString(newSalt[:])
 		m.admin.HashHex = hex.EncodeToString(newHash)
 		m.admin.Iterations = pbkdf2Iterations
-		if err := m.saveAdminLocked(); err != nil {
+		adminSnap, adminGen := m.snapshotAdminLocked()
+		adminName := m.admin.Username
+		m.mu.Unlock()
+
+		if err := m.writeAdminSnapshot(adminSnap, adminGen); err != nil {
+			m.mu.Lock()
+			*m.admin = prev
+			m.adminGen++
+			m.mu.Unlock()
 			return err
 		}
-		m.revokeUserSessionsLocked(m.admin.Username, "")
-		return m.saveSessionsLocked()
+		m.mu.Lock()
+		m.revokeUserSessionsLocked(adminName, "")
+		sessSnap, sessGen := m.snapshotSessionsLocked()
+		m.mu.Unlock()
+		return m.writeSessionsSnapshot(sessSnap, sessGen)
 	}
 	u, ok := m.users[username]
 	if !ok {
+		m.mu.Unlock()
 		return store.ErrNotFound
 	}
+	prevUser := *u
 	u.SaltHex = hex.EncodeToString(newSalt[:])
 	u.HashHex = hex.EncodeToString(newHash)
 	u.Iterations = pbkdf2Iterations
-	if err := m.saveUsersLocked(); err != nil {
+	uName := u.Username
+	usersSnap, usersGen := m.snapshotUsersLocked()
+	m.mu.Unlock()
+
+	if err := m.writeUsersSnapshot(usersSnap, usersGen); err != nil {
+		m.mu.Lock()
+		*u = prevUser
+		m.usersGen++
+		m.mu.Unlock()
 		return err
 	}
-	m.revokeUserSessionsLocked(u.Username, "")
-	return m.saveSessionsLocked()
+	m.mu.Lock()
+	m.revokeUserSessionsLocked(uName, "")
+	sessSnap, sessGen := m.snapshotSessionsLocked()
+	m.mu.Unlock()
+	return m.writeSessionsSnapshot(sessSnap, sessGen)
 }
 
 // ---- Multi-user RBAC ----
@@ -500,10 +618,13 @@ func (m *Manager) CreateUser(username, password, role string) (model.UserSummary
 	}
 	hash := pbkdf2SHA256([]byte(password), salt[:], pbkdf2Iterations, 32)
 
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if (m.admin != nil && m.admin.Username == username) || m.users[username] != nil {
+		m.mu.Unlock()
 		return model.UserSummary{}, ErrUserExists
 	}
 	u := &userRecord{
@@ -515,17 +636,23 @@ func (m *Manager) CreateUser(username, password, role string) (model.UserSummary
 		CreatedAt:  time.Now().UTC(),
 	}
 	m.users[username] = u
-	if err := m.saveUsersLocked(); err != nil {
+	snap, gen := m.snapshotUsersLocked()
+	m.mu.Unlock()
+
+	if err := m.writeUsersSnapshot(snap, gen); err != nil {
+		m.mu.Lock()
 		delete(m.users, username)
+		m.usersGen++
+		m.mu.Unlock()
 		return model.UserSummary{}, err
 	}
 	return model.UserSummary{Username: u.Username, Role: u.Role, CreatedAt: u.CreatedAt}, nil
 }
 
 func (m *Manager) ListUsers() []model.UserSummary {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	out := make([]model.UserSummary, 0, len(m.users)+1)
 	if m.admin != nil {
 		out = append(out, model.UserSummary{
@@ -547,16 +674,23 @@ func (m *Manager) ListUsers() []model.UserSummary {
 }
 
 func (m *Manager) DeleteUser(username string) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if _, ok := m.users[username]; !ok {
+		m.mu.Unlock()
 		return store.ErrNotFound
 	}
 	delete(m.users, username)
 	m.revokeUserSessionsLocked(username, "")
-	_ = m.saveSessionsLocked()
-	return m.saveUsersLocked()
+	sessSnap, sessGen := m.snapshotSessionsLocked()
+	usersSnap, usersGen := m.snapshotUsersLocked()
+	m.mu.Unlock()
+
+	_ = m.writeSessionsSnapshot(sessSnap, sessGen)
+	return m.writeUsersSnapshot(usersSnap, usersGen)
 }
 
 func RoleToScope(role string) string {
@@ -571,14 +705,14 @@ func RoleToScope(role string) string {
 // ---- Sessions ----
 
 func (m *Manager) ListSessions(currentRawToken string) []model.SessionSummary {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
 	curHash := ""
 	if currentRawToken != "" {
 		curHash = sha256Hex(currentRawToken)
 	}
 	now := time.Now().UTC()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	out := make([]model.SessionSummary, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		if !now.Before(s.ExpiresAt) {
@@ -601,15 +735,20 @@ func (m *Manager) ListSessions(currentRawToken string) []model.SessionSummary {
 }
 
 func (m *Manager) RevokeSession(sessionID string) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	for hash, s := range m.sessions {
 		if s.ID == sessionID {
 			delete(m.sessions, hash)
-			return m.saveSessionsLocked()
+			snap, gen := m.snapshotSessionsLocked()
+			m.mu.Unlock()
+			return m.writeSessionsSnapshot(snap, gen)
 		}
 	}
+	m.mu.Unlock()
 	return store.ErrNotFound
 }
 
@@ -618,8 +757,10 @@ func (m *Manager) RevokeOtherSessions(currentRawToken string) (int, error) {
 		return 0, ErrUnauthorized
 	}
 	curHash := sha256Hex(currentRawToken)
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	removed := 0
 	for hash := range m.sessions {
@@ -628,7 +769,10 @@ func (m *Manager) RevokeOtherSessions(currentRawToken string) (int, error) {
 			removed++
 		}
 	}
-	if err := m.saveSessionsLocked(); err != nil {
+	snap, gen := m.snapshotSessionsLocked()
+	m.mu.Unlock()
+
+	if err := m.writeSessionsSnapshot(snap, gen); err != nil {
 		return 0, err
 	}
 	return removed, nil
@@ -645,25 +789,40 @@ func (m *Manager) revokeUserSessionsLocked(username, keepHash string) {
 // ---- TOTP ----
 
 func (m *Manager) BeginTOTPSetup(issuer string) (secret, otpauthURL string, err error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLoadedLocked()
-	if m.admin == nil {
-		return "", "", ErrNotInitialized
-	}
 	var raw [20]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", "", err
 	}
 	secret = base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
+
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	m.mu.Lock()
+	m.ensureLoadedLocked()
+	if m.admin == nil {
+		m.mu.Unlock()
+		return "", "", ErrNotInitialized
+	}
+	prevPending := m.admin.TOTPPending
+	adminUser := m.admin.Username
 	m.admin.TOTPPending = secret
-	if err := m.saveAdminLocked(); err != nil {
+	snap, gen := m.snapshotAdminLocked()
+	m.mu.Unlock()
+
+	if err := m.writeAdminSnapshot(snap, gen); err != nil {
+		m.mu.Lock()
+		if m.admin != nil {
+			m.admin.TOTPPending = prevPending
+			m.adminGen++
+		}
+		m.mu.Unlock()
 		return "", "", err
 	}
 	if issuer == "" {
 		issuer = "Keel"
 	}
-	label := url.PathEscape(issuer + ":" + m.admin.Username)
+	label := url.PathEscape(issuer + ":" + adminUser)
 	otpauthURL = fmt.Sprintf("otpauth://totp/%s?secret=%s&issuer=%s&digits=6&period=30",
 		label, url.QueryEscape(secret), url.QueryEscape(issuer))
 	return secret, otpauthURL, nil
@@ -671,60 +830,94 @@ func (m *Manager) BeginTOTPSetup(issuer string) (secret, otpauthURL string, err 
 
 // EnableTOTP activates TOTP after verifying a valid code and revokes all other sessions.
 func (m *Manager) EnableTOTP(code string, keepRawSession ...string) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if m.admin == nil {
+		m.mu.Unlock()
 		return ErrNotInitialized
 	}
 	if m.admin.TOTPPending == "" {
+		m.mu.Unlock()
 		return errors.New("totp setup has not been started")
 	}
 	if !VerifyTOTP(m.admin.TOTPPending, code, time.Now()) {
+		m.mu.Unlock()
 		return ErrInvalidTOTP
 	}
+	prev := *m.admin
 	m.admin.TOTPSecret = m.admin.TOTPPending
 	m.admin.TOTPPending = ""
 	m.admin.TOTPEnabled = true
 	m.admin.LastTOTPStep = 0
-	if err := m.saveAdminLocked(); err != nil {
+	adminName := m.admin.Username
+	adminSnap, adminGen := m.snapshotAdminLocked()
+	m.mu.Unlock()
+
+	if err := m.writeAdminSnapshot(adminSnap, adminGen); err != nil {
+		m.mu.Lock()
+		*m.admin = prev
+		m.adminGen++
+		m.mu.Unlock()
 		return err
 	}
 	keepHash := ""
 	if len(keepRawSession) > 0 && keepRawSession[0] != "" {
 		keepHash = sha256Hex(keepRawSession[0])
 	}
-	m.revokeUserSessionsLocked(m.admin.Username, keepHash)
-	return m.saveSessionsLocked()
+	m.mu.Lock()
+	m.revokeUserSessionsLocked(adminName, keepHash)
+	sessSnap, sessGen := m.snapshotSessionsLocked()
+	m.mu.Unlock()
+	return m.writeSessionsSnapshot(sessSnap, sessGen)
 }
 
 // DisableTOTP disables TOTP after verifying a valid code and revokes all other sessions.
 func (m *Manager) DisableTOTP(code string, keepRawSession ...string) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	if m.admin == nil {
+		m.mu.Unlock()
 		return ErrNotInitialized
 	}
 	if !m.admin.TOTPEnabled {
+		m.mu.Unlock()
 		return nil
 	}
 	if !VerifyTOTP(m.admin.TOTPSecret, code, time.Now()) {
+		m.mu.Unlock()
 		return ErrInvalidTOTP
 	}
+	prev := *m.admin
 	m.admin.TOTPSecret = ""
 	m.admin.TOTPPending = ""
 	m.admin.TOTPEnabled = false
 	m.admin.LastTOTPStep = 0
-	if err := m.saveAdminLocked(); err != nil {
+	adminName := m.admin.Username
+	adminSnap, adminGen := m.snapshotAdminLocked()
+	m.mu.Unlock()
+
+	if err := m.writeAdminSnapshot(adminSnap, adminGen); err != nil {
+		m.mu.Lock()
+		*m.admin = prev
+		m.adminGen++
+		m.mu.Unlock()
 		return err
 	}
 	keepHash := ""
 	if len(keepRawSession) > 0 && keepRawSession[0] != "" {
 		keepHash = sha256Hex(keepRawSession[0])
 	}
-	m.revokeUserSessionsLocked(m.admin.Username, keepHash)
-	return m.saveSessionsLocked()
+	m.mu.Lock()
+	m.revokeUserSessionsLocked(adminName, keepHash)
+	sessSnap, sessGen := m.snapshotSessionsLocked()
+	m.mu.Unlock()
+	return m.writeSessionsSnapshot(sessSnap, sessGen)
 }
 
 // ---- API Tokens (in-memory cache, debounced LastUsedAt flush, optional expiry) ----
@@ -762,21 +955,29 @@ func (m *Manager) CreateAPITokenWithExpiry(name, scope string, ttl time.Duration
 		ExpiresAt: exp,
 	}
 
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	m.tokens[hash] = rec
-	if err := m.saveTokensLocked(); err != nil {
+	snap, gen := m.snapshotTokensLocked()
+	m.mu.Unlock()
+
+	if err := m.writeTokensSnapshot(snap, gen); err != nil {
+		m.mu.Lock()
 		delete(m.tokens, hash)
+		m.tokensGen++
+		m.mu.Unlock()
 		return model.APIToken{}, "", err
 	}
 	return toPublicToken(*rec), raw, nil
 }
 
 func (m *Manager) ListAPITokens() []model.APIToken {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	out := make([]model.APIToken, 0, len(m.tokens))
 	for _, t := range m.tokens {
 		out = append(out, toPublicToken(*t))
@@ -786,28 +987,37 @@ func (m *Manager) ListAPITokens() []model.APIToken {
 }
 
 func (m *Manager) RevokeAPIToken(id string) error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	for hash, t := range m.tokens {
 		if t.ID == id {
 			delete(m.tokens, hash)
-			return m.saveTokensLocked()
+			snap, gen := m.snapshotTokensLocked()
+			m.mu.Unlock()
+			return m.writeTokensSnapshot(snap, gen)
 		}
 	}
+	m.mu.Unlock()
 	return store.ErrNotFound
 }
 
 func (m *Manager) RevokeAllTokens() error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	m.ensureLoadedLocked()
 	m.tokens = make(map[string]*tokenRecord)
-	return m.saveTokensLocked()
+	snap, gen := m.snapshotTokensLocked()
+	m.mu.Unlock()
+	return m.writeTokensSnapshot(snap, gen)
 }
 
-// ValidateAPIToken validates against the in-memory cache with zero per-request fsync.
-// LastUsedAt is debounced and flushed to disk at most once per tokenFlushInterval.
+// ValidateAPIToken validates against the in-memory cache under RLock with zero per-request fsync.
+// LastUsedAt updates are throttled to once per minute and flushed outside m.mu.
 func (m *Manager) ValidateAPIToken(raw string) (Identity, bool) {
 	if !strings.HasPrefix(raw, "keel_") {
 		return Identity{}, false
@@ -815,30 +1025,58 @@ func (m *Manager) ValidateAPIToken(raw string) (Identity, bool) {
 	gotHash := sha256Hex(raw)
 	now := time.Now().UTC()
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.ensureLoadedLocked()
+	m.ensureLoaded()
+	m.mu.RLock()
 	t, ok := m.tokens[gotHash]
 	if !ok || subtle.ConstantTimeCompare([]byte(t.HashHex), []byte(gotHash)) != 1 {
+		m.mu.RUnlock()
 		return Identity{}, false
 	}
-	if t.ExpiresAt != nil && !now.Before(*t.ExpiresAt) {
-		delete(m.tokens, gotHash)
-		_ = m.saveTokensLocked()
-		return Identity{}, false
-	}
-	tCopy := now
-	t.LastUsedAt = &tCopy
-	m.tokensDirty = true
-	if now.Sub(m.lastFlush) >= tokenFlushInterval {
-		_ = m.saveTokensLocked()
-	}
-	return Identity{
+	expired := t.ExpiresAt != nil && !now.Before(*t.ExpiresAt)
+	needTouch := !expired && (t.LastUsedAt == nil || now.Sub(*t.LastUsedAt) > time.Minute)
+	needFlush := !expired && (m.tokensDirty || needTouch) && now.Sub(m.lastFlush) >= tokenFlushInterval
+	id := Identity{
 		Kind:      "token",
 		TokenID:   t.ID,
 		TokenName: t.Name,
 		Scope:     t.Scope,
-	}, true
+	}
+	m.mu.RUnlock()
+
+	if expired {
+		m.persistMu.Lock()
+		m.mu.Lock()
+		t2, exists := m.tokens[gotHash]
+		stillExpired := exists && t2.ExpiresAt != nil && !now.Before(*t2.ExpiresAt)
+		var snap []tokenRecord
+		var gen uint64
+		if stillExpired {
+			delete(m.tokens, gotHash)
+			snap, gen = m.snapshotTokensLocked()
+		}
+		m.mu.Unlock()
+		if stillExpired {
+			_ = m.writeTokensSnapshot(snap, gen)
+		}
+		m.persistMu.Unlock()
+		return Identity{}, false
+	}
+	if needTouch {
+		m.mu.Lock()
+		if t2, exists := m.tokens[gotHash]; exists {
+			if t2.LastUsedAt == nil || now.Sub(*t2.LastUsedAt) > time.Minute {
+				tCopy := now
+				t2.LastUsedAt = &tCopy
+				m.tokensDirty = true
+				needFlush = needFlush || now.Sub(m.lastFlush) >= tokenFlushInterval
+			}
+		}
+		m.mu.Unlock()
+	}
+	if needFlush {
+		_ = m.flushTokens()
+	}
+	return id, true
 }
 
 // ---- Scope Matrix ----
@@ -1032,9 +1270,9 @@ func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
 	return out[:keyLen]
 }
 
-// ---- Persistence helpers (called with mu held) ----
+// ---- Persistence helpers (lock order: persistMu -> mu; disk I/O runs outside mu) ----
 
-func (m *Manager) createSessionLocked(username, role, ip, ua string) (string, Identity, error) {
+func (m *Manager) createSessionPersistHeld(username, role, ip, ua string) (string, Identity, error) {
 	var rawBuf, csrfBuf [32]byte
 	if _, err := rand.Read(rawBuf[:]); err != nil {
 		return "", Identity{}, err
@@ -1046,11 +1284,6 @@ func (m *Manager) createSessionLocked(username, role, ip, ua string) (string, Id
 	csrf := base64.RawURLEncoding.EncodeToString(csrfBuf[:])
 	hash := sha256Hex(raw)
 	now := time.Now().UTC()
-	for h, s := range m.sessions {
-		if !now.Before(s.ExpiresAt) {
-			delete(m.sessions, h)
-		}
-	}
 	if role == "" {
 		role = model.RoleAdmin
 	}
@@ -1066,9 +1299,22 @@ func (m *Manager) createSessionLocked(username, role, ip, ua string) (string, Id
 		LastSeenAt: now,
 		ExpiresAt:  now.Add(m.sessionTTL),
 	}
+
+	m.mu.Lock()
+	for h, s := range m.sessions {
+		if !now.Before(s.ExpiresAt) {
+			delete(m.sessions, h)
+		}
+	}
 	m.sessions[hash] = rec
-	if err := m.saveSessionsLocked(); err != nil {
+	snap, gen := m.snapshotSessionsLocked()
+	m.mu.Unlock()
+
+	if err := m.writeSessionsSnapshot(snap, gen); err != nil {
+		m.mu.Lock()
 		delete(m.sessions, hash)
+		m.sessionsGen++
+		m.mu.Unlock()
 		return "", Identity{}, err
 	}
 	return raw, Identity{
@@ -1081,44 +1327,116 @@ func (m *Manager) createSessionLocked(username, role, ip, ua string) (string, Id
 	}, nil
 }
 
-func (m *Manager) saveAdminLocked() error {
-	raw, err := json.MarshalIndent(m.admin, "", "  ")
+func (m *Manager) snapshotAdminLocked() (adminRecord, uint64) {
+	m.adminGen++
+	return *m.admin, m.adminGen
+}
+
+// Caller must hold m.persistMu and must NOT hold m.mu.
+func (m *Manager) writeAdminSnapshot(rec adminRecord, gen uint64) error {
+	m.mu.RLock()
+	stale := gen <= m.adminDiskGen
+	m.mu.RUnlock()
+	if stale {
+		return nil
+	}
+	raw, err := json.MarshalIndent(&rec, "", "  ")
 	if err != nil {
 		return err
 	}
-	return m.store.WritePrivate(adminRelPath, string(raw)+"\n")
+	if err := m.store.WritePrivate(adminRelPath, string(raw)+"\n"); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if gen > m.adminDiskGen {
+		m.adminDiskGen = gen
+	}
+	m.mu.Unlock()
+	return nil
 }
 
-func (m *Manager) saveUsersLocked() error {
+func (m *Manager) snapshotUsersLocked() ([]userRecord, uint64) {
+	m.usersGen++
 	list := make([]userRecord, 0, len(m.users))
 	for _, u := range m.users {
 		list = append(list, *u)
+	}
+	return list, m.usersGen
+}
+
+// Caller must hold m.persistMu and must NOT hold m.mu.
+func (m *Manager) writeUsersSnapshot(list []userRecord, gen uint64) error {
+	m.mu.RLock()
+	stale := gen <= m.usersDiskGen
+	m.mu.RUnlock()
+	if stale {
+		return nil
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Username < list[j].Username })
 	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
 	}
-	return m.store.WritePrivate(usersRelPath, string(raw)+"\n")
+	if err := m.store.WritePrivate(usersRelPath, string(raw)+"\n"); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if gen > m.usersDiskGen {
+		m.usersDiskGen = gen
+	}
+	m.mu.Unlock()
+	return nil
 }
 
-func (m *Manager) saveSessionsLocked() error {
+func (m *Manager) snapshotSessionsLocked() ([]sessionRecord, uint64) {
+	m.sessionsGen++
 	list := make([]sessionRecord, 0, len(m.sessions))
 	for _, s := range m.sessions {
 		list = append(list, *s)
+	}
+	return list, m.sessionsGen
+}
+
+// Caller must hold m.persistMu and must NOT hold m.mu.
+func (m *Manager) writeSessionsSnapshot(list []sessionRecord, gen uint64) error {
+	m.mu.RLock()
+	stale := gen <= m.sessionsDisk
+	m.mu.RUnlock()
+	if stale {
+		return nil
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt.After(list[j].CreatedAt) })
 	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
 	}
-	return m.store.WritePrivate(sessionsRelPath, string(raw)+"\n")
+	if err := m.store.WritePrivate(sessionsRelPath, string(raw)+"\n"); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if gen > m.sessionsDisk {
+		m.sessionsDisk = gen
+	}
+	m.mu.Unlock()
+	return nil
 }
 
-func (m *Manager) saveTokensLocked() error {
+func (m *Manager) snapshotTokensLocked() ([]tokenRecord, uint64) {
+	m.tokensGen++
 	list := make([]tokenRecord, 0, len(m.tokens))
 	for _, t := range m.tokens {
 		list = append(list, *t)
+	}
+	return list, m.tokensGen
+}
+
+// Caller must hold m.persistMu and must NOT hold m.mu.
+func (m *Manager) writeTokensSnapshot(list []tokenRecord, gen uint64) error {
+	m.mu.RLock()
+	stale := gen <= m.tokensDiskGen
+	m.mu.RUnlock()
+	if stale {
+		return nil
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt.After(list[j].CreatedAt) })
 	raw, err := json.MarshalIndent(list, "", "  ")
@@ -1128,9 +1446,37 @@ func (m *Manager) saveTokensLocked() error {
 	if err := m.store.WritePrivate(tokensRelPath, string(raw)+"\n"); err != nil {
 		return err
 	}
-	m.tokensDirty = false
-	m.lastFlush = time.Now().UTC()
+	now := time.Now().UTC()
+	m.mu.Lock()
+	if gen > m.tokensDiskGen {
+		m.tokensDiskGen = gen
+	}
+	if m.tokensGen == gen {
+		m.tokensDirty = false
+	}
+	m.lastFlush = now
+	m.mu.Unlock()
 	return nil
+}
+
+func (m *Manager) flushTokens() error {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
+	m.mu.RLock()
+	dirty := m.tokensDirty
+	m.mu.RUnlock()
+	if !dirty {
+		return nil
+	}
+	m.mu.Lock()
+	if !m.tokensDirty {
+		m.mu.Unlock()
+		return nil
+	}
+	snap, gen := m.snapshotTokensLocked()
+	m.mu.Unlock()
+	return m.writeTokensSnapshot(snap, gen)
 }
 
 func toPublicToken(t tokenRecord) model.APIToken {

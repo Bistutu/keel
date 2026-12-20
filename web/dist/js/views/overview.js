@@ -137,13 +137,16 @@ export async function mount(el, ctx) {
     disposeChild();
   });
 
-  const ageTimer = setInterval(() => {
+  const updateAge = () => {
+    if (typeof document !== 'undefined' && document.hidden) return;
     const ageEl = el.querySelector('#ov-age');
     const sec = Math.max(0, Math.floor((Date.now() - lastUpdatedMs) / 1000));
     if (ageEl) ageEl.textContent = t('liveUpdated', { n: sec });
     const staleBanner = el.querySelector('#ov-stale-msg');
     if (staleBanner) staleBanner.textContent = `${t('common.disconnected')} · ${t('common.staleData', { age: t('liveUpdated', { n: sec }) })}`;
-  }, 1000);
+  };
+  const ageTimer = setInterval(updateAge, 1000);
+  if (typeof document !== 'undefined') ctx.scope.addListener(document, 'visibilitychange', updateAge);
   ctx.scope.onCleanup(() => clearInterval(ageTimer));
 
   const bindGo = (scopeEl) => {
@@ -282,9 +285,11 @@ export async function mount(el, ctx) {
     host.appendChild(listWrap);
   };
 
-  const loadDoctor = async (signal) => {
+  const loadDoctor = async (signal, fresh = false) => {
     try {
-      doctorData = await keelAPI.doctor(signal);
+      doctorData = fresh
+        ? await api('/api/v1/meta/doctor?fresh=1', { signal })
+        : await keelAPI.doctor(signal);
     } catch {
       doctorData = null;
     }
@@ -404,7 +409,7 @@ export async function mount(el, ctx) {
       renderDoctorCard();
     });
     body.querySelector('#ov-doctor-recheck')?.addEventListener('click', (e) =>
-      withBusy(e.currentTarget, () => loadDoctor(ctx.scope.signal))
+      withBusy(e.currentTarget, () => loadDoctor(ctx.scope.signal, true))
     );
     body.querySelector('#ov-interval')?.addEventListener('change', (e) => {
       intervalMs = Number(e.target.value) || 0;
@@ -457,9 +462,16 @@ export async function mount(el, ctx) {
     const h = overview.host || snap?.host || {};
     const att = asArray(overview.attention || snap?.attention);
     const counts = overview.counts || snap?.counts || {};
-    const hist = asArray(snap?.history || overview.history);
+    const hist = asArray(
+      Array.isArray(snap?.history) && snap.history.length > 0
+        ? snap.history
+        : (overview.history ?? snap?.history)
+    );
     const audit = asArray(overview.recent_audit || snap?.recent_audit);
     const topo = snap?.topology || {};
+    const measuredWidths = chartsMounted && chartHandles.length > 0
+      ? chartHandles.map((h) => (typeof h.measure === 'function' ? h.measure() : null))
+      : null;
 
     lastUpdatedMs = Date.now();
     const ageLabel = t('liveUpdated', { n: 0 });
@@ -603,7 +615,7 @@ export async function mount(el, ctx) {
         chartsMounted = true;
       } else {
         cfgs.forEach((cfg, idx) => {
-          chartHandles[idx].update(cfg.series, cfg.timestamps, ageLabel);
+          chartHandles[idx].update(cfg.series, cfg.timestamps, ageLabel, measuredWidths ? measuredWidths[idx] : null);
         });
       }
     }
@@ -947,7 +959,7 @@ export async function mount(el, ctx) {
       return;
     }
     if (activeTab === 'processes' || activeTab === 'topology') {
-      childScope = createViewScope(ctx.scope.signal);
+      childScope = createViewScope();
       const childCtx = {
         ...ctx,
         embedded: true,

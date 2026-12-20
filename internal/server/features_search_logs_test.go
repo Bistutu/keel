@@ -345,3 +345,120 @@ func TestSaveAlertChannelNoOrphanSecretOnInvalid(t *testing.T) {
 		t.Fatalf("expected stored secret keep-me, got %q (err=%v)", got, err)
 	}
 }
+
+func TestDashboardSnapshotDeduplicatedAndNoTopLevelHistory(t *testing.T) {
+	srv := newTestServer(t, nil)
+	defer srv.Close()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/snapshot?range=1h", nil)
+	srv.handleDashboardSnapshot(rec, req, auth.Identity{Kind: "session", Username: "admin", Scope: model.ScopeReadOnly})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dashboard/snapshot status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var env struct {
+		OK   bool                       `json:"ok"`
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if !env.OK {
+		t.Fatalf("expected ok=true, body=%s", rec.Body.String())
+	}
+	if _, dup := env.Data["history"]; dup {
+		t.Fatalf("top-level duplicate history field must be omitted")
+	}
+	for _, key := range []string{"overview", "sites_count", "stacks_count", "pending_plans", "drift_count", "cert_warnings", "topology", "active_alerts", "capabilities", "collected_at"} {
+		if _, ok := env.Data[key]; !ok {
+			t.Fatalf("missing snapshot field %q", key)
+		}
+	}
+	var ov map[string]json.RawMessage
+	if err := json.Unmarshal(env.Data["overview"], &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if _, ok := ov["history"]; !ok {
+		t.Fatalf("expected overview.history to be present")
+	}
+}
+
+func TestMetaDoctorAndCapabilitiesCacheFreshBypass(t *testing.T) {
+	binEmpty := t.TempDir()
+	binWithGit := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binWithGit, "git"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", binEmpty)
+	srv := newTestServer(t, nil)
+	defer srv.Close()
+
+	checkDoctorGit := func(target string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		srv.handleMetaDoctor(rec, req, auth.Identity{Kind: "session", Username: "admin", Scope: model.ScopeReadOnly})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", target, rec.Code, rec.Body.String())
+		}
+		var env struct {
+			Data struct {
+				Checks []doctorCheck `json:"checks"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode doctor: %v", err)
+		}
+		for _, c := range env.Data.Checks {
+			if c.Name == "git" {
+				return c.Status
+			}
+		}
+		t.Fatalf("missing git check in %s", rec.Body.String())
+		return ""
+	}
+
+	checkCapsGit := func(target string) bool {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		srv.handleCapabilities(rec, req, auth.Identity{Kind: "session", Username: "admin", Scope: model.ScopeReadOnly})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", target, rec.Code, rec.Body.String())
+		}
+		var env struct {
+			Data struct {
+				Git bool `json:"git"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode caps: %v", err)
+		}
+		return env.Data.Git
+	}
+
+	if got := checkDoctorGit("/api/v1/meta/doctor"); got != "warn" {
+		t.Fatalf("initial doctor git status=%q, want warn", got)
+	}
+	if got := checkCapsGit("/api/v1/meta/capabilities"); got {
+		t.Fatalf("initial capabilities git=true, want false")
+	}
+
+	// Switch PATH: cached responses should keep previous probe result until ?fresh=1.
+	t.Setenv("PATH", binWithGit)
+	if got := checkDoctorGit("/api/v1/meta/doctor"); got != "warn" {
+		t.Fatalf("cached doctor git status=%q, want warn", got)
+	}
+	if got := checkCapsGit("/api/v1/meta/capabilities"); got {
+		t.Fatalf("cached capabilities git=true, want false")
+	}
+
+	if got := checkDoctorGit("/api/v1/meta/doctor?fresh=1"); got != "ok" {
+		t.Fatalf("fresh doctor git status=%q, want ok", got)
+	}
+	if got := checkCapsGit("/api/v1/meta/capabilities?fresh=1"); !got {
+		t.Fatalf("fresh capabilities git=false, want true")
+	}
+}

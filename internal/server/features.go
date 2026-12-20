@@ -45,7 +45,27 @@ var (
 
 // ---- Capabilities, Snapshot, History & Global Search ----
 
+const metaCacheTTL = 5 * time.Minute
+
 func (s *Server) capabilities() model.Capabilities {
+	caps, _ := s.capabilitiesCached(false)
+	return caps
+}
+
+func (s *Server) capabilitiesCached(fresh bool) (model.Capabilities, map[string]bool) {
+	if !fresh {
+		s.capsCacheMu.RLock()
+		if !s.capsCacheAt.IsZero() && time.Since(s.capsCacheAt) < metaCacheTTL {
+			caps := s.capsCacheVal
+			bins := s.capsCacheBins
+			s.capsCacheMu.RUnlock()
+			caps.GitEnabled = s.store.IsGitEnabled()
+			caps.AllowShell = s.cfg.AllowShell && s.cachedSettings().AllowShell
+			return caps, bins
+		}
+		s.capsCacheMu.RUnlock()
+	}
+
 	initSys := "other"
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		initSys = "systemd"
@@ -54,28 +74,46 @@ func (s *Server) capabilities() model.Capabilities {
 	} else if runtime.GOOS == "darwin" {
 		initSys = "launchd"
 	}
+	dockerAvail := s.runtime.DockerAvailable()
 	composeEngine := s.runtime.ComposeEngine()
 	if composeEngine == "" {
 		composeEngine = "none"
 	}
 	fwDriver := s.firewall.DriverName()
-	settings, _ := s.store.LoadSettings()
-	return model.Capabilities{
+	proxyEngine := s.proxy.DetectEngine()
+	ptyAvail := platformPTYAvailable()
+	bins := map[string]bool{
+		"caddy":    binExists("caddy"),
+		"nginx":    binExists("nginx"),
+		"nftables": binExists("nft"),
+		"ufw":      binExists("ufw"),
+		"git":      binExists("git"),
+	}
+	caps := model.Capabilities{
 		OS:             runtime.GOOS,
 		Arch:           runtime.GOARCH,
 		InitSystem:     initSys,
-		Docker:         s.runtime.DockerAvailable(),
+		Docker:         dockerAvail,
 		ComposeEngine:  composeEngine,
-		ProxyEngine:    s.proxy.DetectEngine(),
+		ProxyEngine:    proxyEngine,
 		FirewallDriver: fwDriver,
-		GitEnabled:     s.store.IsGitEnabled(),
-		PTYAvailable:   platformPTYAvailable(),
-		AllowShell:     s.cfg.AllowShell && settings.AllowShell,
+		PTYAvailable:   ptyAvail,
 	}
+
+	s.capsCacheMu.Lock()
+	s.capsCacheVal = caps
+	s.capsCacheBins = bins
+	s.capsCacheAt = time.Now()
+	s.capsCacheMu.Unlock()
+
+	caps.GitEnabled = s.store.IsGitEnabled()
+	caps.AllowShell = s.cfg.AllowShell && s.cachedSettings().AllowShell
+	return caps, bins
 }
 
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	caps := s.capabilities()
+	fresh := r.URL.Query().Get("fresh") == "1"
+	caps, bins := s.capabilitiesCached(fresh)
 	writeOK(w, http.StatusOK, map[string]any{
 		"os":              caps.OS,
 		"arch":            caps.Arch,
@@ -89,11 +127,11 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request, id a
 		"pty_available":   caps.PTYAvailable,
 		"allow_shell":     caps.AllowShell,
 		"systemd":         caps.InitSystem == "systemd",
-		"caddy":           binExists("caddy"),
-		"nginx":           binExists("nginx"),
-		"nftables":        binExists("nft"),
-		"ufw":             binExists("ufw"),
-		"git":             binExists("git"),
+		"caddy":           bins["caddy"],
+		"nginx":           bins["nginx"],
+		"nftables":        bins["nftables"],
+		"ufw":             bins["ufw"],
+		"git":             bins["git"],
 		"version":         s.cfg.Version,
 		"bind_addr":       s.cfg.BindAddr,
 		"non_loopback":    sysinfo.IsNonLoopbackBind(s.cfg.BindAddr),
@@ -113,10 +151,8 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 	if rng == "" {
 		rng = "1h"
 	}
-	ov := s.buildOverview(rng)
-	sites, _ := s.proxy.ListSites()
-	stacks, _ := s.runtime.ListStacks()
-	services, _ := s.runtime.ListServices()
+	b := s.buildOverviewData(rng)
+	ov := b.overview
 	certs := s.loadCertMeta()
 	certWarn := 0
 	for _, c := range certs {
@@ -125,12 +161,12 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	var containers []model.DockerContainer
-	if s.runtime.DockerAvailable() {
+	if b.caps.Docker {
 		if cs, cErr := s.runtime.ListContainers(r.Context(), true); cErr == nil {
 			containers = cs
 		}
 	}
-	topo := topology.BuildWithOptions(sites, stacks, services, ov.Host.Ports, ov.ProxyEngine, topology.Options{
+	topo := topology.BuildWithOptions(b.sites, b.stacks, b.services, ov.Host.Ports, ov.ProxyEngine, topology.Options{
 		Certs:      certs,
 		Containers: containers,
 	})
@@ -142,7 +178,6 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 			}
 		}
 	}
-	caps := s.capabilities()
 	writeOK(w, http.StatusOK, map[string]any{
 		"overview":      ov,
 		"sites_count":   ov.Counts["sites"],
@@ -150,10 +185,9 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 		"pending_plans": ov.Counts["pending_plans"],
 		"drift_count":   ov.Counts["drift"],
 		"cert_warnings": certWarn,
-		"history":       ov.History,
 		"topology":      topo,
 		"active_alerts": activeAlerts,
-		"capabilities":  caps,
+		"capabilities":  b.caps,
 		"collected_at":  time.Now().UTC(),
 	})
 }
@@ -165,8 +199,19 @@ type doctorCheck struct {
 	InstallHint string `json:"install_hint,omitempty"`
 }
 
-func (s *Server) handleMetaDoctor(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	checks := make([]doctorCheck, 0, 13)
+func (s *Server) doctorCLIChecks(ctx context.Context, fresh bool) []doctorCheck {
+	if !fresh {
+		s.doctorCacheMu.RLock()
+		if !s.doctorCacheAt.IsZero() && time.Since(s.doctorCacheAt) < metaCacheTTL {
+			cached := make([]doctorCheck, len(s.doctorCacheVal))
+			copy(cached, s.doctorCacheVal)
+			s.doctorCacheMu.RUnlock()
+			return cached
+		}
+		s.doctorCacheMu.RUnlock()
+	}
+
+	checks := make([]doctorCheck, 0, 9)
 	add := func(name, status, detail, hint string) {
 		checks = append(checks, doctorCheck{Name: name, Status: status, Detail: detail, InstallHint: hint})
 	}
@@ -200,7 +245,7 @@ func (s *Server) handleMetaDoctor(w http.ResponseWriter, r *http.Request, id aut
 
 	hasCompose := lookAny("docker-compose") != ""
 	if !hasCompose && dockerBin != "" {
-		cCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		if err := exec.CommandContext(cCtx, dockerBin, "compose", "version").Run(); err == nil {
 			hasCompose = true
 		}
@@ -248,7 +293,25 @@ func (s *Server) handleMetaDoctor(w http.ResponseWriter, r *http.Request, id aut
 		add("db_clis", "warn", "no database client CLIs found in PATH", "apt install mariadb-client postgresql-client redis-tools sqlite3")
 	}
 
-	settings, _ := s.store.LoadSettings()
+	stored := make([]doctorCheck, len(checks))
+	copy(stored, checks)
+	s.doctorCacheMu.Lock()
+	s.doctorCacheVal = stored
+	s.doctorCacheAt = time.Now()
+	s.doctorCacheMu.Unlock()
+	return checks
+}
+
+func (s *Server) handleMetaDoctor(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	fresh := r.URL.Query().Get("fresh") == "1"
+	cliChecks := s.doctorCLIChecks(r.Context(), fresh)
+	checks := make([]doctorCheck, 0, len(cliChecks)+4)
+	checks = append(checks, cliChecks...)
+	add := func(name, status, detail, hint string) {
+		checks = append(checks, doctorCheck{Name: name, Status: status, Detail: detail, InstallHint: hint})
+	}
+
+	settings := s.cachedSettings()
 	if s.cfg.AllowShell && settings.AllowShell {
 		add("allow_shell", "ok", "interactive shell enabled", "")
 	} else {
@@ -308,6 +371,7 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 			hits = append(hits, h)
 		}
 	}
+	ctx := r.Context()
 	if sites, err := s.proxy.ListSites(); err == nil {
 		for _, st := range sites {
 			if strings.Contains(strings.ToLower(st.Name), q) || strings.Contains(strings.ToLower(strings.Join(st.Domains, " ")), q) {
@@ -315,48 +379,62 @@ func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id a
 			}
 		}
 	}
-	if stacks, err := s.runtime.ListStacks(); err == nil {
-		for _, st := range stacks {
-			if strings.Contains(strings.ToLower(st.Name), q) || strings.Contains(strings.ToLower(st.Description), q) {
-				add(model.SearchHit{Kind: "stack", ID: st.Name, Title: st.Name, Subtitle: st.Status, Route: "containers?tab=stacks"})
-			}
-		}
-	}
-	if svcs, err := s.runtime.ListServices(); err == nil {
-		for _, sv := range svcs {
-			if strings.Contains(strings.ToLower(sv.Name), q) || strings.Contains(strings.ToLower(sv.Description), q) {
-				add(model.SearchHit{Kind: "service", ID: sv.Name, Title: sv.Name, Subtitle: sv.ExecStart, Route: "services"})
-			}
-		}
-	}
-	if s.runtime.DockerAvailable() {
-		if cs, err := s.runtime.ListContainers(r.Context(), true); err == nil {
-			for _, c := range cs {
-				if strings.Contains(strings.ToLower(c.Name), q) || strings.Contains(strings.ToLower(c.Image), q) {
-					add(model.SearchHit{Kind: "container", ID: c.ID, Title: c.Name, Subtitle: c.Image, Route: "containers?tab=containers"})
+	if len(hits) < 40 && ctx.Err() == nil {
+		if stacks, err := s.runtime.ListStacks(); err == nil {
+			for _, st := range stacks {
+				if strings.Contains(strings.ToLower(st.Name), q) || strings.Contains(strings.ToLower(st.Description), q) {
+					add(model.SearchHit{Kind: "stack", ID: st.Name, Title: st.Name, Subtitle: st.Status, Route: "containers?tab=stacks"})
 				}
 			}
 		}
 	}
-	if plist, err := s.plans.List(""); err == nil {
-		for _, p := range plist {
-			if strings.Contains(strings.ToLower(p.Title), q) || strings.Contains(strings.ToLower(p.ResourceName), q) {
-				add(model.SearchHit{Kind: "plan", ID: p.ID, Title: p.Title, Subtitle: p.Status, Route: "plans?tab=pending"})
+	if len(hits) < 40 && ctx.Err() == nil {
+		if svcs, err := s.runtime.ListServices(); err == nil {
+			for _, sv := range svcs {
+				if strings.Contains(strings.ToLower(sv.Name), q) || strings.Contains(strings.ToLower(sv.Description), q) {
+					add(model.SearchHit{Kind: "service", ID: sv.Name, Title: sv.Name, Subtitle: sv.ExecStart, Route: "services"})
+				}
 			}
 		}
 	}
-	for _, tpl := range catalog.List("", q) {
-		add(model.SearchHit{Kind: "app", ID: tpl.ID, Title: tpl.Name, Subtitle: tpl.Category + " · " + tpl.Summary, Route: "apps"})
-	}
-	for _, c := range s.loadCertMeta() {
-		if strings.Contains(strings.ToLower(c.Host), q) || strings.Contains(strings.ToLower(c.Issuer), q) {
-			add(model.SearchHit{Kind: "cert", ID: c.ID, Title: c.Host, Subtitle: fmt.Sprintf("%dd left", c.DaysRemaining), Route: "sites?tab=certs"})
+	if len(hits) < 40 && ctx.Err() == nil {
+		if caps, _ := s.capabilitiesCached(false); caps.Docker {
+			if cs, err := s.runtime.ListContainers(ctx, true); err == nil {
+				for _, c := range cs {
+					if strings.Contains(strings.ToLower(c.Name), q) || strings.Contains(strings.ToLower(c.Image), q) {
+						add(model.SearchHit{Kind: "container", ID: c.ID, Title: c.Name, Subtitle: c.Image, Route: "containers?tab=containers"})
+					}
+				}
+			}
 		}
 	}
-	if scheds, err := s.backup.ListSchedules(); err == nil {
-		for _, sc := range scheds {
-			if strings.Contains(strings.ToLower(sc.Name), q) || strings.Contains(strings.ToLower(sc.Command), q) {
-				add(model.SearchHit{Kind: "schedule", ID: sc.ID, Title: sc.Name, Subtitle: sc.CronExpr, Route: "automation?tab=cron"})
+	if len(hits) < 40 && ctx.Err() == nil {
+		if plist, err := s.plans.ListSummaries("", 200); err == nil {
+			for _, p := range plist {
+				if strings.Contains(strings.ToLower(p.Title), q) || strings.Contains(strings.ToLower(p.ResourceName), q) {
+					add(model.SearchHit{Kind: "plan", ID: p.ID, Title: p.Title, Subtitle: p.Status, Route: "plans?tab=pending"})
+				}
+			}
+		}
+	}
+	if len(hits) < 40 {
+		for _, tpl := range catalog.List("", q) {
+			add(model.SearchHit{Kind: "app", ID: tpl.ID, Title: tpl.Name, Subtitle: tpl.Category + " · " + tpl.Summary, Route: "apps"})
+		}
+	}
+	if len(hits) < 40 {
+		for _, c := range s.loadCertMeta() {
+			if strings.Contains(strings.ToLower(c.Host), q) || strings.Contains(strings.ToLower(c.Issuer), q) {
+				add(model.SearchHit{Kind: "cert", ID: c.ID, Title: c.Host, Subtitle: fmt.Sprintf("%dd left", c.DaysRemaining), Route: "sites?tab=certs"})
+			}
+		}
+	}
+	if len(hits) < 40 && s.backup != nil {
+		if scheds, err := s.backup.ListSchedules(); err == nil {
+			for _, sc := range scheds {
+				if strings.Contains(strings.ToLower(sc.Name), q) || strings.Contains(strings.ToLower(sc.Command), q) {
+					add(model.SearchHit{Kind: "schedule", ID: sc.ID, Title: sc.Name, Subtitle: sc.CronExpr, Route: "automation?tab=cron"})
+				}
 			}
 		}
 	}

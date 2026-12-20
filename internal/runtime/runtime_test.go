@@ -343,3 +343,134 @@ esac
 		t.Fatalf("expected compose engine 'docker compose', got %q", m.ComposeEngine())
 	}
 }
+
+func TestListServicesBatchedSystemctlShowAndEmptyStacksSkipDocker(t *testing.T) {
+	binDir := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "calls.log")
+	systemctlScript := "#!/bin/sh\n" +
+		"echo \"systemctl $*\" >> " + logFile + "\n" +
+		"printf 'MainPID=4242\\nId=keel-api.service\\nActiveState=active\\nUnitFileState=enabled\\n\\n" +
+		"MainPID=0\\nId=keel-worker.service\\nActiveState=inactive\\nUnitFileState=disabled\\n\\n" +
+		"MainPID=9001\\nId=keel-cron.service\\nActiveState=activating\\nUnitFileState=enabled\\n'\n"
+	dockerScript := "#!/bin/sh\n" +
+		"echo \"docker $*\" >> " + logFile + "\n" +
+		"echo \"27.0.3\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte(systemctlScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "docker"), []byte(dockerScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+
+	// Empty stacks directory must NOT spawn docker ps or docker info.
+	stacks, err := m.ListStacks()
+	if err != nil || len(stacks) != 0 {
+		t.Fatalf("expected empty stacks, got %+v err=%v", stacks, err)
+	}
+	if raw, _ := os.ReadFile(logFile); strings.Contains(string(raw), "docker") {
+		t.Fatalf("ListStacks on empty dir unexpectedly called docker:\n%s", string(raw))
+	}
+
+	// Seed 3 services (without systemctl side effects during SaveService).
+	for _, name := range []string{"api", "worker", "cron"} {
+		if _, _, err := m.SaveService(model.ServiceSpec{
+			Name:      name,
+			ExecStart: "/bin/true",
+			Enabled:   true,
+		}, "tester", "unit"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.Remove(logFile)
+
+	svcs, err := m.ListServices()
+	if err != nil || len(svcs) != 3 {
+		t.Fatalf("ListServices failed: len=%d err=%v", len(svcs), err)
+	}
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("expected systemctl log file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], "keel-api.service") || !strings.Contains(lines[0], "keel-worker.service") || !strings.Contains(lines[0], "keel-cron.service") {
+		t.Fatalf("expected exactly 1 batched systemctl show call, got %d:\n%s", len(lines), string(rawLog))
+	}
+	byName := make(map[string]model.ServiceSpec, len(svcs))
+	for _, s := range svcs {
+		byName[s.Name] = s
+	}
+	if byName["api"].Status != "active" || byName["api"].PID != 4242 || !byName["api"].BootEnabled {
+		t.Fatalf("unexpected api state: %+v", byName["api"])
+	}
+	if byName["worker"].Status != "inactive" || byName["worker"].PID != 0 || byName["worker"].BootEnabled {
+		t.Fatalf("unexpected worker state: %+v", byName["worker"])
+	}
+	if byName["cron"].Status != "activating" || byName["cron"].PID != 9001 || !byName["cron"].BootEnabled {
+		t.Fatalf("unexpected cron state: %+v", byName["cron"])
+	}
+
+	// Verify capability cache reuses docker probe until invalidated.
+	_ = os.Remove(logFile)
+	if !m.DockerAvailable() || !m.DockerAvailable() {
+		t.Fatal("expected docker available")
+	}
+	capRaw, _ := os.ReadFile(logFile)
+	infoCount1 := strings.Count(string(capRaw), "docker info")
+	if infoCount1 != 1 {
+		t.Fatalf("expected 1 docker info probe across 2 cached calls, got %d:\n%s", infoCount1, string(capRaw))
+	}
+	m.InvalidateCapabilityCache()
+	if !m.DockerAvailable() {
+		t.Fatal("expected docker available after invalidate")
+	}
+	capRaw, _ = os.ReadFile(logFile)
+	if got := strings.Count(string(capRaw), "docker info"); got != 2 {
+		t.Fatalf("expected 2 docker info probes after invalidate, got %d:\n%s", got, string(capRaw))
+	}
+}
+
+func TestListOSUpdatesCacheAndFresh(t *testing.T) {
+	binDir := t.TempDir()
+	countFile := filepath.Join(t.TempDir(), "apt_count.txt")
+	aptScript := "#!/bin/sh\n" +
+		"echo x >> " + countFile + "\n" +
+		"echo \"Inst curl [8.0] (8.1 Debian)\"\n"
+	if err := os.WriteFile(filepath.Join(binDir, "apt-get"), []byte(aptScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	InvalidateUpdatesCache()
+	t.Cleanup(InvalidateUpdatesCache)
+
+	ctx := context.Background()
+	u1 := ListOSUpdates(ctx)
+	u2 := ListOSUpdates(ctx)
+	if u1.Manager != "apt" || u1.PendingCount != 1 || u2.PendingCount != 1 {
+		t.Fatalf("unexpected updates: u1=%+v u2=%+v", u1, u2)
+	}
+	// Mutating returned Packages slice must not corrupt cache.
+	if len(u1.Packages) > 0 {
+		u1.Packages[0] = "tampered"
+	}
+	u3 := ListOSUpdates(ctx)
+	if len(u3.Packages) != 1 || u3.Packages[0] != "curl" {
+		t.Fatalf("cache was mutated via caller slice: %+v", u3.Packages)
+	}
+	raw, _ := os.ReadFile(countFile)
+	if got := strings.Count(string(raw), "x"); got != 1 {
+		t.Fatalf("expected 1 apt-get invocation across cached calls, got %d", got)
+	}
+	_ = ListOSUpdatesFresh(ctx)
+	raw, _ = os.ReadFile(countFile)
+	if got := strings.Count(string(raw), "x"); got != 2 {
+		t.Fatalf("expected 2 apt-get invocations after ListOSUpdatesFresh, got %d", got)
+	}
+}

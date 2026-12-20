@@ -2,7 +2,10 @@ package auth
 
 import (
 	"errors"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -174,4 +177,97 @@ func TestScopeMatrix(t *testing.T) {
 	if !ScopeAllows(model.ScopeOperator, model.ScopeReadSensitive) {
 		t.Fatal("operator should allow read_sensitive")
 	}
+}
+
+func TestConcurrentValidateSessionUnderRevoke(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	m := New(st)
+	defer m.Close()
+
+	_, keepSess, _, err := m.SetupAdmin("admin", "StrongPass!2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a second session that must be durably revoked.
+	m.persistMu.Lock()
+	ephemeral, _, err := m.createSessionPersistHeld("admin", model.RoleAdmin, "127.0.0.1", "test")
+	m.persistMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawTok, err := m.CreateAPIToken("ci-token", model.ScopeReadOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stop atomic.Bool
+	var flushes atomic.Int64
+	var wwg sync.WaitGroup
+	wwg.Add(1)
+	go func() {
+		defer wwg.Done()
+		for !stop.Load() {
+			if _, err := m.RevokeOtherSessions(keepSess); err != nil {
+				t.Errorf("RevokeOtherSessions failed: %v", err)
+			}
+			flushes.Add(1)
+		}
+	}()
+
+	var lmu sync.Mutex
+	var lats []time.Duration
+	var rwg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		rwg.Add(1)
+		go func(gid int) {
+			defer rwg.Done()
+			local := make([]time.Duration, 0, 200)
+			for i := 0; i < 200; i++ {
+				t0 := time.Now()
+				if _, ok := m.ValidateSession(keepSess); !ok {
+					t.Errorf("goroutine %d: keepSess unexpectedly rejected", gid)
+				}
+				local = append(local, time.Since(t0))
+				if i%4 == 0 {
+					if _, ok := m.ValidateAPIToken(rawTok); !ok {
+						t.Errorf("goroutine %d: rawTok unexpectedly rejected", gid)
+					}
+				}
+			}
+			lmu.Lock()
+			lats = append(lats, local...)
+			lmu.Unlock()
+		}(g)
+	}
+	rwg.Wait()
+	stop.Store(true)
+	wwg.Wait()
+
+	if _, ok := m.ValidateSession(ephemeral); ok {
+		t.Fatal("expected ephemeral session to be revoked in memory")
+	}
+	// Reload from disk to confirm revocation persisted cleanly with zero lost writes.
+	m2 := New(st)
+	defer m2.Close()
+	if _, ok := m2.ValidateSession(keepSess); !ok {
+		t.Fatal("expected keepSess to remain valid on disk")
+	}
+	if _, ok := m2.ValidateSession(ephemeral); ok {
+		t.Fatal("expected ephemeral session to remain revoked on disk")
+	}
+	if _, ok := m2.ValidateAPIToken(rawTok); !ok {
+		t.Fatal("expected rawTok to remain valid on disk")
+	}
+
+	slices.Sort(lats)
+	p50 := lats[len(lats)/2]
+	p95 := lats[len(lats)*95/100]
+	p99 := lats[len(lats)*99/100]
+	t.Logf("ValidateSession(16g) during %d RevokeOtherSessions fsyncs: n=%d p50=%v p95=%v p99=%v max=%v",
+		flushes.Load(), len(lats), p50, p95, p99, lats[len(lats)-1])
 }

@@ -312,19 +312,35 @@ function renderNotifPopover() {
   });
 }
 
+let notifVisHandler = null;
+
 function stopNotifPoller() {
   if (notifTimer) {
     clearInterval(notifTimer);
     notifTimer = null;
   }
+  if (notifVisHandler && typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', notifVisHandler);
+    notifVisHandler = null;
+  }
 }
 
 function startNotifPoller() {
   stopNotifPoller();
-  notifTimer = setInterval(() => {
+  const runTick = () => {
     if (!store.get('auth')?.authenticated) return;
-    void hydrateMeta();
-  }, NOTIF_POLL_MS);
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const cur = parseRoute(typeof location !== 'undefined' ? location.hash : '');
+    const onOverviewLiveTab = cur.view === 'overview' && (!cur.params?.tab || cur.params.tab === 'overview');
+    void hydrateMeta({ skipOverview: onOverviewLiveTab });
+  };
+  notifTimer = setInterval(runTick, NOTIF_POLL_MS);
+  if (typeof document !== 'undefined') {
+    notifVisHandler = () => {
+      if (!document.hidden) runTick();
+    };
+    document.addEventListener('visibilitychange', notifVisHandler);
+  }
 }
 
 setUnauthorizedHandler(() => {
@@ -685,10 +701,10 @@ function updateShellText() {
   if (notifOpen) renderNotifPopover();
 }
 
-async function hydrateMeta() {
+async function hydrateMeta({ skipOverview = false } = {}) {
   try {
     const [ov, alertStates] = await Promise.all([
-      keelAPI.overview(),
+      skipOverview ? Promise.resolve(null) : keelAPI.overview(),
       keelAPI.alertState().catch(() => null),
     ]);
     setConnStatus(true);
@@ -703,7 +719,7 @@ async function hydrateMeta() {
       const firingCount = Object.values(alertStates).filter((st) => st && st.firing).length;
       patch.counts = { ...(patch.counts || store.get('counts') || {}), active_alerts: firingCount };
     }
-    store.set(patch);
+    if (Object.keys(patch).length > 0) store.set(patch);
     updateNavBadges();
     if (notifOpen) renderNotifPopover();
   } catch {

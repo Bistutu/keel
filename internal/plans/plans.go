@@ -164,6 +164,7 @@ type Manager struct {
 
 	cacheLoaded  bool
 	cacheDirMod  time.Time
+	cachedPlans  []model.Plan
 	summaries    []PlanSummary
 	pendingCount int
 }
@@ -656,40 +657,20 @@ func (m *Manager) prepareStepLocked(sr StepRequest) (preparedStep, error) {
 func (m *Manager) List(statusFilter string) ([]model.Plan, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	entries, err := m.store.ListFiles("plans")
-	if err != nil {
-		return nil, err
-	}
+	m.ensureSummaryCacheLocked()
 	now := time.Now().UTC()
-	var out []model.Plan
-	for _, e := range entries {
-		if e.IsDir || !strings.HasSuffix(e.Name, ".json") || strings.HasSuffix(e.Name, ".rollback.json") {
+	out := make([]model.Plan, 0, len(m.cachedPlans))
+	for _, cached := range m.cachedPlans {
+		status := cached.Status
+		if status == "pending" && cached.ExpiresAt != nil && now.After(*cached.ExpiresAt) {
+			status = "expired"
+		}
+		if statusFilter != "" && statusFilter != "all" && status != statusFilter {
 			continue
 		}
-		raw, rErr := m.store.ReadFile(e.Path)
-		if rErr != nil {
-			continue
-		}
-		var p model.Plan
-		if json.Unmarshal([]byte(raw), &p) != nil {
-			continue
-		}
-		if p.Status == "pending" && p.ExpiresAt != nil && now.After(*p.ExpiresAt) {
-			p.Status = "expired"
-		}
-		if statusFilter != "" && statusFilter != "all" && p.Status != statusFilter {
-			continue
-		}
+		p := clonePlan(cached)
+		p.Status = status
 		out = append(out, p)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
-			return out[i].ID > out[j].ID
-		}
-		return out[i].CreatedAt.After(out[j].CreatedAt)
-	})
-	if out == nil {
-		out = []model.Plan{}
 	}
 	return out, nil
 }
@@ -705,13 +686,16 @@ func (m *Manager) ListSummaries(statusFilter string, limit int) ([]PlanSummary, 
 	now := time.Now().UTC()
 	out := make([]PlanSummary, 0, min(len(m.summaries), limit))
 	for _, s := range m.summaries {
-		if s.Status == "pending" && s.ExpiresAt != nil && now.After(*s.ExpiresAt) {
-			s.Status = "expired"
+		status := s.Status
+		if status == "pending" && s.ExpiresAt != nil && now.After(*s.ExpiresAt) {
+			status = "expired"
 		}
-		if statusFilter != "" && statusFilter != "all" && s.Status != statusFilter {
+		if statusFilter != "" && statusFilter != "all" && status != statusFilter {
 			continue
 		}
-		out = append(out, s)
+		cp := clonePlanSummary(s)
+		cp.Status = status
+		out = append(out, cp)
 		if len(out) >= limit {
 			break
 		}
@@ -761,14 +745,14 @@ func (m *Manager) ensureSummaryCacheLocked() {
 	}
 	entries, err := m.store.ListFiles("plans")
 	if err != nil {
+		m.cachedPlans = []model.Plan{}
 		m.summaries = []PlanSummary{}
 		m.pendingCount = 0
 		m.cacheLoaded = true
 		m.cacheDirMod = dirMod
 		return
 	}
-	summaries := make([]PlanSummary, 0, len(entries))
-	pending := 0
+	cachedPlans := make([]model.Plan, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir || !strings.HasSuffix(e.Name, ".json") || strings.HasSuffix(e.Name, ".rollback.json") {
 			continue
@@ -781,6 +765,17 @@ func (m *Manager) ensureSummaryCacheLocked() {
 		if json.Unmarshal([]byte(raw), &p) != nil {
 			continue
 		}
+		cachedPlans = append(cachedPlans, p)
+	}
+	sort.Slice(cachedPlans, func(i, j int) bool {
+		if cachedPlans[i].CreatedAt.Equal(cachedPlans[j].CreatedAt) {
+			return cachedPlans[i].ID > cachedPlans[j].ID
+		}
+		return cachedPlans[i].CreatedAt.After(cachedPlans[j].CreatedAt)
+	})
+	summaries := make([]PlanSummary, 0, len(cachedPlans))
+	pending := 0
+	for _, p := range cachedPlans {
 		add, rem := diff.SummarizeStats(p.Diff)
 		stepCount := len(p.Steps)
 		if stepCount == 0 {
@@ -810,12 +805,7 @@ func (m *Manager) ensureSummaryCacheLocked() {
 			DecidedBy:    p.DecidedBy,
 		})
 	}
-	sort.Slice(summaries, func(i, j int) bool {
-		if summaries[i].CreatedAt.Equal(summaries[j].CreatedAt) {
-			return summaries[i].ID > summaries[j].ID
-		}
-		return summaries[i].CreatedAt.After(summaries[j].CreatedAt)
-	})
+	m.cachedPlans = cachedPlans
 	m.summaries = summaries
 	m.pendingCount = pending
 	m.cacheLoaded = true
@@ -824,6 +814,59 @@ func (m *Manager) ensureSummaryCacheLocked() {
 
 func (m *Manager) invalidateCacheLocked() {
 	m.cacheLoaded = false
+	m.cachedPlans = nil
+	m.summaries = nil
+}
+
+func clonePlan(p model.Plan) model.Plan {
+	cp := p
+	if p.RiskReasons != nil {
+		cp.RiskReasons = append([]string(nil), p.RiskReasons...)
+	}
+	if p.Payload != nil {
+		cp.Payload = append(model.RawJSON(nil), p.Payload...)
+	}
+	if p.EquivalentCommands != nil {
+		cp.EquivalentCommands = append([]string(nil), p.EquivalentCommands...)
+	}
+	if p.ValidationMessages != nil {
+		cp.ValidationMessages = append([]string(nil), p.ValidationMessages...)
+	}
+	if p.Steps != nil {
+		steps := make([]model.PlanStep, len(p.Steps))
+		for i, st := range p.Steps {
+			steps[i] = st
+			if st.Payload != nil {
+				steps[i].Payload = append(model.RawJSON(nil), st.Payload...)
+			}
+		}
+		cp.Steps = steps
+	}
+	if p.ExpiresAt != nil {
+		t := *p.ExpiresAt
+		cp.ExpiresAt = &t
+	}
+	if p.DecidedAt != nil {
+		t := *p.DecidedAt
+		cp.DecidedAt = &t
+	}
+	return cp
+}
+
+func clonePlanSummary(s PlanSummary) PlanSummary {
+	cp := s
+	if s.RiskReasons != nil {
+		cp.RiskReasons = append([]string(nil), s.RiskReasons...)
+	}
+	if s.ExpiresAt != nil {
+		t := *s.ExpiresAt
+		cp.ExpiresAt = &t
+	}
+	if s.DecidedAt != nil {
+		t := *s.DecidedAt
+		cp.DecidedAt = &t
+	}
+	return cp
 }
 
 // Approve applies a validated pending plan. High-risk plans require ApproveWithOptions.
@@ -1543,7 +1586,11 @@ func (m *Manager) saveLocked(p model.Plan) error {
 	if err != nil {
 		return err
 	}
-	return m.store.WritePrivate("plans/"+p.ID+".json", string(raw)+"\n")
+	if err := m.store.WritePrivate("plans/"+p.ID+".json", string(raw)+"\n"); err != nil {
+		return err
+	}
+	m.invalidateCacheLocked()
+	return nil
 }
 
 func decodeStrictJSON(raw []byte, dst any) error {

@@ -657,3 +657,133 @@ func TestWSComputeAcceptRFC6455Vector(t *testing.T) {
 		t.Fatalf("computeWSAccept = %q, want %q", got, want)
 	}
 }
+
+func TestMinGzipBytesAndVersionedAssetCaching(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+
+	// Tiny JSON (< 1 KiB) must NOT be gzip-compressed.
+	reqSmall := httptest.NewRequest(http.MethodGet, "/api/v1/auth/status", nil)
+	reqSmall.Header.Set("Accept-Encoding", "gzip")
+	recSmall := httptest.NewRecorder()
+	h.ServeHTTP(recSmall, reqSmall)
+	if recSmall.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/auth/status status=%d", recSmall.Code)
+	}
+	if recSmall.Body.Len() >= minGzipBytes {
+		t.Fatalf("expected small response < %d bytes, got %d", minGzipBytes, recSmall.Body.Len())
+	}
+	if enc := recSmall.Header().Get("Content-Encoding"); enc != "" {
+		t.Fatalf("tiny JSON (%d B) must not be gzip-encoded, got Content-Encoding=%q", recSmall.Body.Len(), enc)
+	}
+
+	// Versioned JS/CSS (?v=) must emit immutable Cache-Control and gzip large payloads.
+	reqVer := httptest.NewRequest(http.MethodGet, "/css/app.css?v=2.1.0", nil)
+	reqVer.Header.Set("Accept-Encoding", "gzip")
+	recVer := httptest.NewRecorder()
+	h.ServeHTTP(recVer, reqVer)
+	if recVer.Code != http.StatusOK {
+		t.Fatalf("GET /css/app.css?v=2.1.0 status=%d", recVer.Code)
+	}
+	if got := recVer.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("versioned CSS Cache-Control = %q, want immutable", got)
+	}
+	if recVer.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("large CSS should be gzip-encoded, got %q", recVer.Header().Get("Content-Encoding"))
+	}
+	etag := recVer.Header().Get("ETag")
+
+	// Versioned 304 preserves immutable Cache-Control without gzip.
+	req304 := httptest.NewRequest(http.MethodGet, "/css/app.css?v=2.1.0", nil)
+	req304.Header.Set("Accept-Encoding", "gzip")
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	h.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("expected 304, got %d", rec304.Code)
+	}
+	if got := rec304.Header().Get("Cache-Control"); got != "public, max-age=31536000, immutable" {
+		t.Fatalf("versioned 304 Cache-Control = %q, want immutable", got)
+	}
+	if rec304.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("304 must not set Content-Encoding")
+	}
+
+	// Unversioned JS/CSS keeps no-cache; index.html keeps no-store even with ?v=.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/css/app.css", "no-cache"},
+		{"/js/app.js", "no-cache"},
+		{"/js/app.js?v=2.1.0", "public, max-age=31536000, immutable"},
+		{"/index.html?v=2.1.0", "no-store"},
+		{"/vendor/xterm/LICENSE", "public, max-age=86400"},
+		{"/vendor/xterm/LICENSE?v=6.0.0", "public, max-age=86400"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d", tc.path, rec.Code)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != tc.want {
+			t.Fatalf("GET %s Cache-Control = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestTrustedProxyMiddlewareReflectsSettingsSave(t *testing.T) {
+	srv := newTestServer(t, nil)
+	h := srv.Handler()
+	sess, csrf := setupAdmin(t, h, "")
+
+	probe := func() (string, bool) {
+		var gotIP string
+		var gotHTTPS bool
+		mw := srv.trustedProxyMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotIP = clientIP(r)
+			gotHTTPS = isHTTPS(r)
+			w.WriteHeader(http.StatusOK)
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/probe", nil)
+		req.RemoteAddr = "10.0.0.5:43210"
+		req.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.5")
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		mw.ServeHTTP(rec, req)
+		return gotIP, gotHTTPS
+	}
+
+	if ip, https := probe(); ip != "10.0.0.5" || https {
+		t.Fatalf("before trusted_proxies save: got ip=%q https=%v, want 10.0.0.5/false", ip, https)
+	}
+
+	rec, resp := doJSON(t, h, http.MethodPut, "/api/v1/settings", map[string]any{
+		"proxy_engine":    "caddy",
+		"deadman_seconds": 60,
+		"language":        "en",
+		"trusted_proxies": []string{"10.0.0.0/8"},
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("PUT /api/v1/settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	if ip, https := probe(); ip != "203.0.113.9" || !https {
+		t.Fatalf("after trusted_proxies save: got ip=%q https=%v, want 203.0.113.9/true", ip, https)
+	}
+
+	rec, resp = doJSON(t, h, http.MethodPut, "/api/v1/settings", map[string]any{
+		"proxy_engine":    "caddy",
+		"deadman_seconds": 60,
+		"language":        "en",
+		"trusted_proxies": []string{},
+	}, sess, csrf, "")
+	if rec.Code != http.StatusOK || !resp.OK {
+		t.Fatalf("PUT /api/v1/settings clear failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	if ip, https := probe(); ip != "10.0.0.5" || https {
+		t.Fatalf("after clearing trusted_proxies: got ip=%q https=%v, want 10.0.0.5/false", ip, https)
+	}
+}

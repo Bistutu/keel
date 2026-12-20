@@ -115,23 +115,91 @@ func (l *limitBuffer) Truncated() bool {
 	return l.truncated
 }
 
+const capabilityCacheTTL = 5 * time.Minute
+
+type lookPathEntry struct {
+	found     bool
+	checkedAt time.Time
+}
+
 // Manager handles Docker Compose stacks, Docker Explorer APIs, native systemd
 // services, log tailing, and safe diagnostic command execution.
 type Manager struct {
 	store         *store.Store
 	mu            sync.Mutex
+	dockerProbeMu sync.Mutex
+	cachedPath    string
 	dockerChecked time.Time
 	dockerAvail   bool
 	composeEngine string
+	lookPathCache map[string]lookPathEntry
 }
 
 func New(st *store.Store) *Manager {
-	return &Manager{store: st}
+	return &Manager{
+		store:         st,
+		lookPathCache: make(map[string]lookPathEntry),
+	}
+}
+
+// InvalidateCapabilityCache clears cached Docker, Compose, and PATH binary lookups.
+func (m *Manager) InvalidateCapabilityCache() {
+	m.mu.Lock()
+	m.cachedPath = ""
+	m.dockerChecked = time.Time{}
+	m.dockerAvail = false
+	m.composeEngine = ""
+	m.lookPathCache = make(map[string]lookPathEntry)
+	m.mu.Unlock()
+}
+
+func (m *Manager) hasBinary(name string) bool {
+	curPath := os.Getenv("PATH")
+	now := time.Now()
+	m.mu.Lock()
+	if m.cachedPath != curPath {
+		m.cachedPath = curPath
+		m.dockerChecked = time.Time{}
+		m.dockerAvail = false
+		m.composeEngine = ""
+		m.lookPathCache = make(map[string]lookPathEntry)
+	}
+	if ent, ok := m.lookPathCache[name]; ok && now.Sub(ent.checkedAt) < capabilityCacheTTL {
+		m.mu.Unlock()
+		return ent.found
+	}
+	m.mu.Unlock()
+
+	_, err := exec.LookPath(name)
+	found := err == nil
+
+	m.mu.Lock()
+	if m.cachedPath == curPath {
+		if m.lookPathCache == nil {
+			m.lookPathCache = make(map[string]lookPathEntry)
+		}
+		m.lookPathCache[name] = lookPathEntry{found: found, checkedAt: time.Now()}
+	}
+	m.mu.Unlock()
+	return found
 }
 
 func (m *Manager) DockerAvailable() bool {
+	curPath := os.Getenv("PATH")
 	m.mu.Lock()
-	if time.Since(m.dockerChecked) < 15*time.Second {
+	if m.cachedPath == curPath && !m.dockerChecked.IsZero() && time.Since(m.dockerChecked) < capabilityCacheTTL {
+		avail := m.dockerAvail
+		m.mu.Unlock()
+		return avail
+	}
+	m.mu.Unlock()
+
+	m.dockerProbeMu.Lock()
+	defer m.dockerProbeMu.Unlock()
+
+	curPath = os.Getenv("PATH")
+	m.mu.Lock()
+	if m.cachedPath == curPath && !m.dockerChecked.IsZero() && time.Since(m.dockerChecked) < capabilityCacheTTL {
 		avail := m.dockerAvail
 		m.mu.Unlock()
 		return avail
@@ -140,9 +208,11 @@ func (m *Manager) DockerAvailable() bool {
 
 	avail := false
 	eng := ""
-	if _, err := exec.LookPath("docker"); err == nil {
+	_, lookErr := exec.LookPath("docker")
+	dockerFound := lookErr == nil
+	if dockerFound {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err = exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run()
+		err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run()
 		cancel()
 		if err == nil {
 			avail = true
@@ -150,9 +220,17 @@ func (m *Manager) DockerAvailable() bool {
 		}
 	}
 	m.mu.Lock()
+	if m.cachedPath != curPath {
+		m.lookPathCache = make(map[string]lookPathEntry)
+		m.cachedPath = curPath
+	}
 	m.dockerChecked = time.Now()
 	m.dockerAvail = avail
 	m.composeEngine = eng
+	if m.lookPathCache == nil {
+		m.lookPathCache = make(map[string]lookPathEntry)
+	}
+	m.lookPathCache["docker"] = lookPathEntry{found: dockerFound, checkedAt: m.dockerChecked}
 	m.mu.Unlock()
 	return avail
 }
@@ -259,6 +337,15 @@ func (m *Manager) ListStacks() ([]model.Stack, error) {
 	if err != nil {
 		return nil, err
 	}
+	stackNames := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir {
+			stackNames = append(stackNames, e.Name)
+		}
+	}
+	if len(stackNames) == 0 {
+		return []model.Stack{}, nil
+	}
 	// Single batched drift check & single batched docker ps (no N+1!).
 	driftMap := make(map[string]bool)
 	if drifts, dErr := m.store.DetectDrift(); dErr == nil {
@@ -273,12 +360,9 @@ func (m *Manager) ListStacks() ([]model.Stack, error) {
 		statusMap = m.queryAllStackStatuses()
 	}
 
-	out := make([]model.Stack, 0, len(entries))
-	for _, e := range entries {
-		if !e.IsDir {
-			continue
-		}
-		st, gErr := m.readStackMasked(e.Name, driftMap, statusMap, eng)
+	out := make([]model.Stack, 0, len(stackNames))
+	for _, name := range stackNames {
+		st, gErr := m.readStackMasked(name, driftMap, statusMap, eng)
 		if gErr != nil {
 			continue
 		}
@@ -996,12 +1080,13 @@ func RenderSystemdUnit(s model.ServiceSpec) string {
 	return sb.String()
 }
 
+const systemdShowBatchSize = 128
+
 func (m *Manager) ListServices() ([]model.ServiceSpec, error) {
 	entries, err := m.store.ListFiles("services")
 	if err != nil {
 		return nil, err
 	}
-	hasSystemctl := hasBinary("systemctl")
 	out := make([]model.ServiceSpec, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir || !strings.HasSuffix(e.Name, ".json") {
@@ -1013,11 +1098,15 @@ func (m *Manager) ListServices() ([]model.ServiceSpec, error) {
 		}
 		var spec model.ServiceSpec
 		if json.Unmarshal([]byte(raw), &spec) == nil {
-			if hasSystemctl {
-				m.populateSystemdState(&spec)
-			}
 			out = append(out, spec)
 		}
+	}
+	if len(out) > 0 && m.hasBinary("systemctl") {
+		ptrs := make([]*model.ServiceSpec, len(out))
+		for i := range out {
+			ptrs[i] = &out[i]
+		}
+		m.populateSystemdStates(ptrs)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
@@ -1035,35 +1124,108 @@ func (m *Manager) GetService(name string) (model.ServiceSpec, error) {
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
 		return model.ServiceSpec{}, err
 	}
-	if hasBinary("systemctl") {
-		m.populateSystemdState(&spec)
+	if m.hasBinary("systemctl") {
+		m.populateSystemdStates([]*model.ServiceSpec{&spec})
 	}
 	return spec, nil
 }
 
-func (m *Manager) populateSystemdState(spec *model.ServiceSpec) {
-	unit := "keel-" + spec.Name + ".service"
-	out, _, _, err := runCmdBounded(context.Background(), 2*time.Second, "", 8*1024,
-		"systemctl", "show", unit, "--property=ActiveState,MainPID,UnitFileState")
-	if err != nil {
+func (m *Manager) populateSystemdStates(specs []*model.ServiceSpec) {
+	if len(specs) == 0 {
 		return
 	}
-	for _, line := range strings.Split(out, "\n") {
-		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
+	for start := 0; start < len(specs); start += systemdShowBatchSize {
+		end := start + systemdShowBatchSize
+		if end > len(specs) {
+			end = len(specs)
+		}
+		batch := specs[start:end]
+		args := make([]string, 0, len(batch)+2)
+		args = append(args, "show", "--property=Id,ActiveState,MainPID,UnitFileState")
+		byUnit := make(map[string]*model.ServiceSpec, len(batch))
+		for _, spec := range batch {
+			unit := "keel-" + spec.Name + ".service"
+			args = append(args, unit)
+			byUnit[unit] = spec
+		}
+		maxOut := len(batch) * 512
+		if maxOut < 8*1024 {
+			maxOut = 8 * 1024
+		}
+		if maxOut > maxExecOutputBytes {
+			maxOut = maxExecOutputBytes
+		}
+		out, _, _, err := runCmdBounded(context.Background(), 3*time.Second, "", maxOut, "systemctl", args...)
+		if err != nil && strings.TrimSpace(out) == "" {
+			continue
+		}
+		parseSystemdShowOutput(out, byUnit)
+	}
+}
+
+func parseSystemdShowOutput(out string, byUnit map[string]*model.ServiceSpec) {
+	var singleFallback string
+	if len(byUnit) == 1 {
+		for u := range byUnit {
+			singleFallback = u
+		}
+	}
+	var id, activeState, unitFileState string
+	var mainPID int
+	hasFields := false
+
+	flush := func() {
+		if !hasFields {
+			return
+		}
+		key := id
+		if key == "" {
+			key = singleFallback
+		}
+		if spec, ok := byUnit[key]; ok {
+			if activeState != "" {
+				spec.Status = activeState
+			}
+			if mainPID > 0 {
+				spec.PID = mainPID
+			}
+			if unitFileState != "" {
+				spec.BootEnabled = unitFileState == "enabled"
+			}
+		}
+		id, activeState, unitFileState = "", "", ""
+		mainPID = 0
+		hasFields = false
+	}
+
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			flush()
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
 		switch k {
+		case "Id":
+			id = v
+			hasFields = true
 		case "ActiveState":
-			spec.Status = v
+			activeState = v
+			hasFields = true
 		case "MainPID":
 			if pid, pErr := strconv.Atoi(v); pErr == nil && pid > 0 {
-				spec.PID = pid
+				mainPID = pid
 			}
+			hasFields = true
 		case "UnitFileState":
-			spec.BootEnabled = v == "enabled"
+			unitFileState = v
+			hasFields = true
 		}
 	}
+	flush()
 }
 
 func (m *Manager) PreviewService(s model.ServiceSpec, action string) (model.PreviewResult, error) {
@@ -1151,7 +1313,7 @@ func (m *Manager) RunServiceAction(ctx context.Context, name, action string) (Ac
 	if action == "install" {
 		cmdStr = strings.Join(serviceEquivCommands(name)[:2], " && ")
 	}
-	if !hasBinary("systemctl") {
+	if !m.hasBinary("systemctl") {
 		return ActionResult{
 			OK:      false,
 			DryRun:  true,
@@ -1303,7 +1465,7 @@ func (m *Manager) TailLogsSince(source, target string, lines int, query, level, 
 		if err := model.ValidateName(name); err != nil {
 			return nil, err
 		}
-		if hasBinary("journalctl") {
+		if m.hasBinary("journalctl") {
 			args := []string{"-u", "keel-" + name + ".service", "-n", strconv.Itoa(lines), "--no-pager", "-o", "short-iso"}
 			if since != "" && isSafeSinceToken(since) {
 				args = append(args, "--since", since)

@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bistutu/keel/internal/acme"
@@ -89,6 +90,14 @@ type Server struct {
 	acmeStopOnce     sync.Once
 	acmeRunMu        sync.Mutex
 	acmeCfgMu        sync.Mutex
+	settingsCache    atomic.Pointer[model.Settings]
+	capsCacheMu      sync.RWMutex
+	capsCacheAt      time.Time
+	capsCacheVal     model.Capabilities
+	capsCacheBins    map[string]bool
+	doctorCacheMu    sync.RWMutex
+	doctorCacheAt    time.Time
+	doctorCacheVal   []doctorCheck
 }
 
 type ctxKey string
@@ -247,6 +256,7 @@ func New(cfg Config) (*Server, error) {
 		limiter:    auth.NewLoginGuard(2048),
 	}
 	pr.SetCertResolver(s.resolveCertPaths)
+	s.refreshSettingsCache()
 	s.wirePlanAppliers()
 	s.wireMCPProviders()
 	s.precomputeAssetETags()
@@ -364,12 +374,39 @@ func recoverJSON(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) storeSettingsCache(st model.Settings) model.Settings {
+	cp := st
+	if len(st.TrustedProxies) > 0 {
+		cp.TrustedProxies = append([]string(nil), st.TrustedProxies...)
+	}
+	s.settingsCache.Store(&cp)
+	return cp
+}
+
+func (s *Server) refreshSettingsCache() model.Settings {
+	st, err := s.store.LoadSettings()
+	if err != nil {
+		if cur := s.settingsCache.Load(); cur != nil {
+			return *cur
+		}
+		st = store.DefaultSettings()
+	}
+	return s.storeSettingsCache(st)
+}
+
+func (s *Server) cachedSettings() model.Settings {
+	if cur := s.settingsCache.Load(); cur != nil {
+		return *cur
+	}
+	return s.refreshSettingsCache()
+}
+
 func (s *Server) trustedProxyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		remoteHost := splitHost(r.RemoteAddr)
 		ip := remoteHost
 		isHTTPS := r.TLS != nil
-		if settings, err := s.store.LoadSettings(); err == nil && len(settings.TrustedProxies) > 0 {
+		if settings := s.cachedSettings(); len(settings.TrustedProxies) > 0 {
 			if ipInCIDRs(remoteHost, settings.TrustedProxies) {
 				if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 					first := strings.TrimSpace(strings.Split(xff, ",")[0])
@@ -395,6 +432,8 @@ func (s *Server) trustedProxyMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+const minGzipBytes = 1024
+
 var gzipPool = sync.Pool{
 	New: func() any {
 		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
@@ -405,8 +444,11 @@ var gzipPool = sync.Pool{
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	gz          *gzip.Writer
+	status      int
 	wroteHeader bool
+	committed   bool
 	bypass      bool
+	buf         []byte
 }
 
 func (g *gzipResponseWriter) shouldBypass(status int) bool {
@@ -415,6 +457,11 @@ func (g *gzipResponseWriter) shouldBypass(status int) bool {
 	}
 	if g.Header().Get("Content-Encoding") != "" {
 		return true
+	}
+	if cl := g.Header().Get("Content-Length"); cl != "" {
+		if n, err := strconv.Atoi(cl); err == nil && n < minGzipBytes {
+			return true
+		}
 	}
 	ct := strings.ToLower(g.Header().Get("Content-Type"))
 	switch {
@@ -431,20 +478,59 @@ func (g *gzipResponseWriter) shouldBypass(status int) bool {
 	return false
 }
 
+func (g *gzipResponseWriter) commitRaw(setContentLength bool) {
+	if g.committed {
+		return
+	}
+	g.committed = true
+	g.bypass = true
+	if !g.wroteHeader {
+		g.wroteHeader = true
+		g.status = http.StatusOK
+	}
+	if setContentLength &&
+		g.Header().Get("Content-Length") == "" &&
+		g.status != http.StatusNoContent &&
+		g.status != http.StatusNotModified &&
+		!(g.status >= 100 && g.status < 200) {
+		g.Header().Set("Content-Length", strconv.Itoa(len(g.buf)))
+	}
+	g.ResponseWriter.WriteHeader(g.status)
+	if len(g.buf) > 0 {
+		_, _ = g.ResponseWriter.Write(g.buf)
+		g.buf = nil
+	}
+}
+
+func (g *gzipResponseWriter) commitGzip() {
+	if g.committed {
+		return
+	}
+	g.committed = true
+	if !g.wroteHeader {
+		g.wroteHeader = true
+		g.status = http.StatusOK
+	}
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.Header().Del("Content-Length")
+	g.ResponseWriter.WriteHeader(g.status)
+	g.gz = gzipPool.Get().(*gzip.Writer)
+	g.gz.Reset(g.ResponseWriter)
+}
+
 func (g *gzipResponseWriter) WriteHeader(status int) {
 	if g.wroteHeader {
 		return
 	}
 	g.wroteHeader = true
+	g.status = status
 	if g.shouldBypass(status) {
 		g.bypass = true
+		g.committed = true
 		g.ResponseWriter.WriteHeader(status)
 		return
 	}
-	g.Header().Set("Content-Encoding", "gzip")
-	g.Header().Add("Vary", "Accept-Encoding")
-	g.Header().Del("Content-Length")
-	g.ResponseWriter.WriteHeader(status)
 }
 
 func (g *gzipResponseWriter) Write(p []byte) (int, error) {
@@ -455,17 +541,34 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 		g.WriteHeader(http.StatusOK)
 	}
 	if g.bypass {
+		if !g.committed {
+			g.commitRaw(false)
+		}
 		return g.ResponseWriter.Write(p)
 	}
-	if g.gz == nil {
-		g.gz = gzipPool.Get().(*gzip.Writer)
-		g.gz.Reset(g.ResponseWriter)
+	if g.gz != nil {
+		return g.gz.Write(p)
 	}
-	return g.gz.Write(p)
+	if len(g.buf) == 0 && len(p) >= minGzipBytes {
+		g.commitGzip()
+		return g.gz.Write(p)
+	}
+	g.buf = append(g.buf, p...)
+	if len(g.buf) >= minGzipBytes {
+		g.commitGzip()
+		_, err := g.gz.Write(g.buf)
+		g.buf = nil
+		if err != nil {
+			return len(p), err
+		}
+	}
+	return len(p), nil
 }
 
 func (g *gzipResponseWriter) Flush() {
-	if g.gz != nil && !g.bypass {
+	if !g.committed {
+		g.commitRaw(false)
+	} else if g.gz != nil && !g.bypass {
 		_ = g.gz.Flush()
 	}
 	if f, ok := g.ResponseWriter.(http.Flusher); ok {
@@ -479,6 +582,7 @@ func (g *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, errors.New("hijacking unsupported")
 	}
 	g.bypass = true
+	g.committed = true
 	return hj.Hijack()
 }
 
@@ -487,6 +591,9 @@ func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 func (g *gzipResponseWriter) close() {
+	if !g.committed && (g.wroteHeader || len(g.buf) > 0) {
+		g.commitRaw(true)
+	}
 	if g.gz != nil {
 		_ = g.gz.Close()
 		gzipPool.Put(g.gz)
@@ -510,7 +617,7 @@ func conditionalGzip(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		gw := &gzipResponseWriter{ResponseWriter: w}
+		gw := &gzipResponseWriter{ResponseWriter: w, status: http.StatusOK}
 		defer gw.close()
 		next.ServeHTTP(gw, r)
 	})
@@ -1088,7 +1195,19 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, id au
 
 // ---- Overview & Topology ----
 
+type overviewBundle struct {
+	overview model.Overview
+	sites    []model.Site
+	stacks   []model.Stack
+	services []model.ServiceSpec
+	caps     model.Capabilities
+}
+
 func (s *Server) buildOverview(rng string) model.Overview {
+	return s.buildOverviewData(rng).overview
+}
+
+func (s *Server) buildOverviewData(rng string) overviewBundle {
 	metrics := s.sampler.Latest()
 	sites, _ := s.proxy.ListSites()
 	stacks, _ := s.runtime.ListStacks()
@@ -1096,13 +1215,14 @@ func (s *Server) buildOverview(rng string) model.Overview {
 	drifts, _ := s.store.DetectDrift()
 	pending := s.plans.CountPending()
 	dm := s.firewall.Deadman()
+	caps, _ := s.capabilitiesCached(false)
 	bindWarn := ""
 	if sysinfo.IsNonLoopbackBind(s.cfg.BindAddr) {
 		bindWarn = fmt.Sprintf("Control plane is bound to non-loopback address %s; prefer 127.0.0.1 with SSH tunnel or Tailscale.", s.cfg.BindAddr)
 	}
 	audit, _ := s.store.ListAudit(10, "")
 	history := s.sampler.HistoryRange(rng)
-	return model.Overview{
+	ov := model.Overview{
 		Host:      metrics,
 		History:   history,
 		Attention: sysinfo.BuildAttention(metrics, sites, stacks, drifts, pending, dm, s.cfg.BindAddr),
@@ -1113,13 +1233,20 @@ func (s *Server) buildOverview(rng string) model.Overview {
 			"drift":         len(drifts),
 			"pending_plans": pending,
 		},
-		ProxyEngine:     s.proxy.DetectEngine(),
-		DockerAvailable: s.runtime.DockerAvailable(),
-		GitEnabled:      s.store.IsGitEnabled(),
+		ProxyEngine:     caps.ProxyEngine,
+		DockerAvailable: caps.Docker,
+		GitEnabled:      caps.GitEnabled,
 		Deadman:         dm,
 		BindWarning:     bindWarn,
 		RecentAudit:     audit,
 		Version:         s.cfg.Version,
+	}
+	return overviewBundle{
+		overview: ov,
+		sites:    sites,
+		stacks:   stacks,
+		services: services,
+		caps:     caps,
 	}
 }
 
@@ -2238,6 +2365,10 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request, id a
 		writeErr(w, http.StatusBadRequest, "settings_invalid", err.Error())
 		return
 	}
+	s.storeSettingsCache(saved)
+	s.capsCacheMu.Lock()
+	s.capsCacheAt = time.Time{}
+	s.capsCacheMu.Unlock()
 	s.auth.SetSessionPolicy(
 		time.Duration(saved.SessionTTLMinutes)*time.Minute,
 		time.Duration(saved.SessionIdleMinutes)*time.Minute,
@@ -2250,25 +2381,46 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request, id a
 
 // ---- SPA static server ----
 
-func setAssetHeaders(w http.ResponseWriter, reqPath, etag string) {
+func setAssetHeaders(w http.ResponseWriter, reqPath, etag string, versioned bool) {
 	w.Header().Set("ETag", etag)
+	base := path.Base(reqPath)
 	ext := strings.ToLower(path.Ext(reqPath))
 	switch ext {
 	case ".js", ".mjs":
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
+		if versioned {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 	case ".css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
+		if versioned {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 	case ".html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 	case ".svg":
 		w.Header().Set("Content-Type", "image/svg+xml")
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		if versioned {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+		}
 	default:
+		if strings.HasPrefix(strings.ToUpper(base), "LICENSE") {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			return
+		}
 		if mt := mime.TypeByExtension(ext); mt != "" {
 			w.Header().Set("Content-Type", mt)
+		}
+		if versioned {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
 	}
 }
@@ -2282,10 +2434,11 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if reqPath == "" || reqPath == "." {
 		reqPath = "index.html"
 	}
+	versioned := strings.TrimSpace(r.URL.Query().Get("v")) != ""
 	// Fast path: match precomputed immutable ETag before touching embedded FS bytes.
 	if reqPath != "index.html" {
 		if etag, ok := s.assetSum[reqPath]; ok && r.Header.Get("If-None-Match") == etag {
-			setAssetHeaders(w, reqPath, etag)
+			setAssetHeaders(w, reqPath, etag, versioned)
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -2304,13 +2457,14 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		reqPath = "index.html"
+		versioned = false
 	}
 	etag := s.assetSum[reqPath]
 	if etag == "" {
 		sum := sha256.Sum256(data)
 		etag = `W/"` + hex.EncodeToString(sum[:8]) + `"`
 	}
-	setAssetHeaders(w, reqPath, etag)
+	setAssetHeaders(w, reqPath, etag, versioned)
 	if reqPath != "index.html" && r.Header.Get("If-None-Match") == etag {
 		w.WriteHeader(http.StatusNotModified)
 		return

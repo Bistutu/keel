@@ -420,3 +420,59 @@ func TestNginxRateLimitZoneAndPresets(t *testing.T) {
 		}
 	}
 }
+
+func TestEngineCacheAndSaveSiteSkipsUnchangedNginx(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	m.InvalidateEngineCache()
+	if got := m.DetectEngine(); got != "caddy" {
+		t.Fatalf("expected fallback caddy, got %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "nginx"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Cached negative lookup holds until InvalidateEngineCache.
+	if got := m.DetectEngine(); got != "caddy" {
+		t.Fatalf("expected cached caddy before invalidate, got %q", got)
+	}
+	m.InvalidateEngineCache()
+	if got := m.DetectEngine(); got != "nginx" {
+		t.Fatalf("expected nginx after invalidate, got %q", got)
+	}
+
+	m.SetDriver(&fakeDriver{name: "dryrun", avail: false})
+	site := model.Site{
+		Name:     "docs",
+		Domains:  []string{"docs.example.com"},
+		Upstream: "http://127.0.0.1:8080",
+		Enabled:  true,
+		TLSMode:  "off",
+		Notes:    "v1",
+	}
+	if _, _, _, err := m.SaveSite(site, "admin", "api"); err != nil {
+		t.Fatal(err)
+	}
+	ngRevs1, err := st.ListRevisions("proxy:nginx:docs", 20)
+	if err != nil || len(ngRevs1) != 1 {
+		t.Fatalf("expected 1 nginx revision after first save, got %d err=%v", len(ngRevs1), err)
+	}
+	site.Notes = "v2"
+	if _, _, _, err := m.SaveSite(site, "admin", "api"); err != nil {
+		t.Fatal(err)
+	}
+	siteRevs, err := st.ListRevisions("site:docs", 20)
+	if err != nil || len(siteRevs) != 2 {
+		t.Fatalf("expected 2 site revisions after second save, got %d err=%v", len(siteRevs), err)
+	}
+	ngRevs2, err := st.ListRevisions("proxy:nginx:docs", 20)
+	if err != nil || len(ngRevs2) != 1 {
+		t.Fatalf("expected unchanged nginx conf to be skipped (still 1 rev), got %d err=%v", len(ngRevs2), err)
+	}
+}

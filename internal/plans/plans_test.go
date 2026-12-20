@@ -713,3 +713,94 @@ func TestPlansLifecycleServiceFirewallFileAndPrune(t *testing.T) {
 		t.Fatalf("expected maxBatchSteps error")
 	}
 }
+
+func TestPlansListCacheFullFieldsIsolationAndInvalidation(t *testing.T) {
+	pm, _, _, _, _ := newTestManager(t)
+
+	siteRaw, _ := json.Marshal(model.Site{Name: "cache-site", Domains: []string{"cache.example.com"}, Upstream: "http://127.0.0.1:8080", AutoHTTPS: true, Enabled: true})
+	p1, err := pm.Create(CreateRequest{
+		Title:        "Rich cached plan",
+		Rationale:    "verify full fields stay intact in cache",
+		Source:       "mcp",
+		Author:       "agent",
+		ResourceType: "site",
+		ResourceName: "cache-site",
+		Action:       "create",
+		Payload:      siteRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate cache and verify full fields match persisted plan (note saveLocked pretty-prints RawJSON).
+	diskPlan, err := pm.Get(p1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := pm.List("")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("expected 1 plan, got len=%d err=%v", len(list), err)
+	}
+	got := list[0]
+	if got.ID != diskPlan.ID || got.Title != diskPlan.Title || got.Rationale != diskPlan.Rationale ||
+		got.ProposedContent != diskPlan.ProposedContent || got.Diff != diskPlan.Diff ||
+		string(got.Payload) != string(diskPlan.Payload) || len(got.Steps) != len(diskPlan.Steps) ||
+		len(got.RiskReasons) == 0 || got.ExpiresAt == nil {
+		t.Fatalf("cached List() lost fields:\ngot:  %+v\nwant: %+v", got, diskPlan)
+	}
+
+	// Mutating returned slices/pointers must not corrupt cached state.
+	origReason := got.RiskReasons[0]
+	origPayload := string(got.Payload)
+	origStepPayload := string(got.Steps[0].Payload)
+	origExp := *got.ExpiresAt
+	got.RiskReasons[0] = "MUTATED"
+	got.Payload[0] = 'X'
+	got.Steps[0].Payload[0] = 'X'
+	*got.ExpiresAt = origExp.Add(-48 * time.Hour)
+	got.Status = "tampered"
+
+	list2, err := pm.List("pending")
+	if err != nil || len(list2) != 1 {
+		t.Fatalf("expected 1 pending plan after caller mutation, got len=%d err=%v", len(list2), err)
+	}
+	if list2[0].RiskReasons[0] != origReason || string(list2[0].Payload) != origPayload ||
+		string(list2[0].Steps[0].Payload) != origStepPayload || !list2[0].ExpiresAt.Equal(origExp) ||
+		list2[0].Status != "pending" {
+		t.Fatalf("cache was corrupted by caller mutation: %+v", list2[0])
+	}
+
+	// Approve -> cache immediately reflects applied status.
+	if _, err := pm.Approve(p1.ID, "admin", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if pend, _ := pm.List("pending"); len(pend) != 0 {
+		t.Fatalf("expected 0 pending after Approve, got %d", len(pend))
+	}
+	if app, _ := pm.List("applied"); len(app) != 1 || app[0].ID != p1.ID || app[0].DecidedBy != "admin" {
+		t.Fatalf("expected applied plan immediately after Approve, got %+v", app)
+	}
+
+	// Rollback -> cache immediately reflects rolled_back status.
+	if _, err := pm.Rollback(p1.ID, "admin", "web", false); err != nil {
+		t.Fatal(err)
+	}
+	if rb, _ := pm.List("rolled_back"); len(rb) != 1 || rb[0].ID != p1.ID {
+		t.Fatalf("expected rolled_back plan immediately after Rollback, got %+v", rb)
+	}
+
+	// Create + Reject -> cache immediately reflects rejected status.
+	p2, err := pm.Create(CreateRequest{Title: "Reject me", ResourceType: "file", TargetPath: "docs/rj.txt", ProposedContent: "v1\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all, _ := pm.List(""); len(all) != 2 {
+		t.Fatalf("expected 2 plans after Create, got %d", len(all))
+	}
+	if _, err := pm.Reject(p2.ID, "admin", "web", "no"); err != nil {
+		t.Fatal(err)
+	}
+	if rej, _ := pm.List("rejected"); len(rej) != 1 || rej[0].ID != p2.ID {
+		t.Fatalf("expected rejected plan immediately after Reject, got %+v", rej)
+	}
+}

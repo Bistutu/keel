@@ -8,6 +8,7 @@ import { downloadTextFile } from '../core/widgets.js';
 
 const MAX_LINES = 2000;
 const ERRORS_ONLY_RE = /error|fail|fatal|panic|crit|warn|5\d\d/i;
+const ERRORS_ONLY_HL_RE = new RegExp(ERRORS_ONLY_RE.source, 'gi');
 const MAX_HIGHLIGHTS_PER_TOKEN = 200;
 
 function escapeRegExp(str) {
@@ -243,8 +244,7 @@ export async function mount(el, ctx) {
     lvl.textContent = lNorm;
     const msg = document.createElement('span');
     msg.className = `log-msg${wrapLines ? ' wrap' : ''}`;
-    const hl = activeHighlightRe || (errorsOnly && !invertMatch ? ERRORS_ONLY_RE : null);
-    const hlRe = hl === ERRORS_ONLY_RE ? new RegExp(ERRORS_ONLY_RE.source, 'gi') : hl;
+    const hlRe = activeHighlightRe || (errorsOnly && !invertMatch ? ERRORS_ONLY_HL_RE : null);
     for (const tok of parseAnsi(String(entry.message || ''))) {
       if (tok.classes.length > 0) {
         const span = document.createElement('span');
@@ -310,9 +310,7 @@ export async function mount(el, ctx) {
       }
     }
     if (ring.length > MAX_LINES) {
-      ring = ring.slice(-MAX_LINES);
-      renderAll();
-      return;
+      ring.splice(0, ring.length - MAX_LINES);
     }
     if (appended > 0) {
       if (emptyNotice) emptyNotice.remove();
