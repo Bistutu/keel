@@ -114,7 +114,7 @@ Usage:
   keel drift          [--data ./data]
   keel backup         [--data ./data] [--policy pol-default] [--passphrase-env KEEL_BACKUP_KEY]
   keel token          create|list|revoke [--data ./data] [--name n] [--scope s] [--ttl 0] [id]
-  keel audit          verify [--data ./data] [--json]
+  keel audit          verify [--data ./data] [--json] [--full]
   keel seed           [--data ./data] (populate demo sites, stack, service, drift & AI plan)
   keel version        [--verbose] [--json]`)
 }
@@ -925,11 +925,12 @@ func runToken(args []string) {
 
 func runAudit(args []string) {
 	if len(args) == 0 || args[0] != "verify" {
-		fatalf("usage: keel audit verify [--data ./data] [--json]")
+		fatalf("usage: keel audit verify [--data ./data] [--json] [--full]")
 	}
 	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
 	dataDir := fs.String("data", envOr("KEEL_DATA_DIR", "./data"), "data directory")
 	asJSON := fs.Bool("json", false, "output JSON")
+	full := fs.Bool("full", false, "force full scan from byte 0 without checkpoint")
 	parseFlags(fs, args[1:])
 
 	st, err := store.New(*dataDir)
@@ -938,9 +939,17 @@ func runAudit(args []string) {
 	}
 	defer st.Close()
 
-	report, err := st.VerifyAuditChain()
-	if err != nil {
-		fatalf("verify audit chain: %v", err)
+	var (
+		report store.AuditChainReport
+		verr   error
+	)
+	if *full {
+		report, verr = st.VerifyAuditChainFull()
+	} else {
+		report, verr = st.VerifyAuditChain()
+	}
+	if verr != nil {
+		fatalf("verify audit chain: %v", verr)
 	}
 	if *asJSON {
 		printJSON(report)

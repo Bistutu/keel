@@ -5,7 +5,6 @@
 package alerts
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -159,7 +158,7 @@ type Event struct {
 
 // Engine evaluates alert rules, persists state/history, and dispatches alerts.
 type Engine struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	dir      string
 	client   *http.Client
 	secrets  SecretResolver
@@ -224,10 +223,29 @@ func (e *Engine) loadLocked() {
 
 func writeAtomic(path string, data []byte) error {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func (e *Engine) saveJSONLocked(path string, v any) error {
@@ -240,8 +258,8 @@ func (e *Engine) saveJSONLocked(path string, v any) error {
 
 // ListRules returns a copy of all configured alert rules.
 func (e *Engine) ListRules() []Rule {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	out := make([]Rule, len(e.rules))
 	for i, r := range e.rules {
 		r.ChannelIDs = append([]string(nil), r.ChannelIDs...)
@@ -307,8 +325,8 @@ func (e *Engine) DeleteRule(id string) error {
 
 // ListChannels returns all channels with HasSecret computed dynamically; secrets are never included.
 func (e *Engine) ListChannels() []Channel {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	out := make([]Channel, len(e.channels))
 	for i, ch := range e.channels {
 		ch.HasSecret = e.hasSecret(ch.SecretKey)
@@ -370,8 +388,8 @@ func (e *Engine) DeleteChannel(id string) error {
 
 // State returns a snapshot of all per-rule runtime states.
 func (e *Engine) State() map[string]RuleState {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	cp := make(map[string]RuleState, len(e.states))
 	for k, v := range e.states {
 		cp[k] = v
@@ -379,34 +397,73 @@ func (e *Engine) State() map[string]RuleState {
 	return cp
 }
 
-// ListEvents returns the most recent alert events (newest first).
+// ListEvents returns the most recent alert events (newest first) using a tail-seek
+// fast path under RLock instead of scanning the entire events.jsonl from byte 0.
 func (e *Engine) ListEvents(limit int) []Event {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	f, err := os.Open(e.eventsPath())
 	if err != nil {
 		return []Event{}
 	}
 	defer f.Close()
-	all := make([]Event, 0)
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 4096), 256*1024)
-	for sc.Scan() {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return []Event{}
+	}
+	size := info.Size()
+	var chunkSize int64 = 32 * 1024
+	for {
+		if chunkSize > size {
+			chunkSize = size
+		}
+		offset := size - chunkSize
+		buf := make([]byte, chunkSize)
+		n, rErr := f.ReadAt(buf, offset)
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			return []Event{}
+		}
+		buf = buf[:n]
+		if offset > 0 {
+			// Drop leading partial line when reading mid-file.
+			nl := bytes.IndexByte(buf, '\n')
+			if nl < 0 {
+				if chunkSize >= size {
+					return []Event{}
+				}
+				chunkSize *= 2
+				continue
+			}
+			buf = buf[nl+1:]
+		}
+		out := parseTailEvents(buf, limit)
+		if len(out) >= limit || offset == 0 {
+			return out
+		}
+		chunkSize *= 2
+	}
+}
+
+func parseTailEvents(buf []byte, limit int) []Event {
+	out := make([]Event, 0, min(limit, 16))
+	end := len(buf)
+	for end > 0 && len(out) < limit {
+		start := bytes.LastIndexByte(buf[:end], '\n')
+		lineStart := start + 1
+		line := bytes.TrimSpace(buf[lineStart:end])
+		end = start
+		if len(line) == 0 {
+			continue
+		}
 		var ev Event
-		if json.Unmarshal(sc.Bytes(), &ev) == nil {
-			all = append(all, ev)
+		if json.Unmarshal(line, &ev) == nil {
+			out = append(out, ev)
 		}
 	}
-	if len(all) > limit {
-		all = all[len(all)-limit:]
-	}
-	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
-		all[i], all[j] = all[j], all[i]
-	}
-	return all
+	return out
 }
 
 // Evaluate checks all enabled rules against snap, updates sustain/cooldown state,
@@ -511,9 +568,9 @@ func (e *Engine) EvaluateTypes(ctx context.Context, snap Snapshot, types map[str
 			}
 		}
 
+		// Update live LastValue/LastMessage in memory without marking state.json dirty on jitter alone.
 		if st != prev {
 			e.states[r.ID] = st
-			dirty = true
 		}
 	}
 	if dirty {

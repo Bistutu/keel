@@ -5,14 +5,25 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/model"
 	"github.com/Bistutu/keel/internal/probes"
+	"github.com/Bistutu/keel/internal/store"
 )
 
 func (s *Server) handleVerifyAuditChain(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	rep, err := s.store.VerifyAuditChain()
+	full := r.URL.Query().Get("full")
+	var (
+		rep store.AuditChainReport
+		err error
+	)
+	if full == "1" || strings.EqualFold(full, "true") {
+		rep, err = s.store.VerifyAuditChainFull()
+	} else {
+		rep, err = s.store.VerifyAuditChain()
+	}
 	if err != nil {
 		writeStoreErr(w, err)
 		return

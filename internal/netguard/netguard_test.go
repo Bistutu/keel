@@ -3,7 +3,12 @@ package netguard
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -86,5 +91,60 @@ func TestNewSafeClientDisablesProxyAndRedirects(t *testing.T) {
 	}
 	if err := c.CheckRedirect(nil, nil); err == nil {
 		t.Fatal("expected redirects to be refused")
+	}
+}
+
+func TestPooledTransportKeepAliveReuseAndSSRF(t *testing.T) {
+	var newConns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	// Two separate NewSafeClient calls with same allowPrivate share the pooled Transport.
+	c1 := NewSafeClient(2*time.Second, true)
+	c2 := NewSafeClient(5*time.Second, true)
+	cPub := NewSafeClient(2*time.Second, false)
+	if c1.Transport != c2.Transport {
+		t.Fatal("expected identical pooled Transport for same allowPrivate=true")
+	}
+	if c1.Transport == cPub.Transport {
+		t.Fatal("expected distinct pooled Transports for allowPrivate=true vs false")
+	}
+
+	for i, c := range []*http.Client{c1, c2} {
+		resp, err := c.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("req %d failed: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("req %d status=%d", i, resp.StatusCode)
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 keep-alive TCP connection reused across 2 clients, got %d", got)
+	}
+
+	// Public client still blocks loopback; private client still blocks metadata IP.
+	if resp, err := cPub.Get(srv.URL); !errors.Is(err, ErrBlockedAddress) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("expected public client to block loopback, got err=%v", err)
+	}
+	if resp, err := c1.Get("http://169.254.169.254/latest/meta-data/"); !errors.Is(err, ErrBlockedAddress) {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatalf("expected private client to block metadata IP, got err=%v", err)
 	}
 }

@@ -582,3 +582,140 @@ func TestProbeDownRuleAndIsolation(t *testing.T) {
 		t.Fatalf("expected cpu-hi and bk-fail still firing after probe recovery, got %+v", st)
 	}
 }
+
+func TestEvaluateNoWriteOnValueJitter(t *testing.T) {
+	now := time.Date(2026, 12, 20, 17, 0, 0, 0, time.UTC)
+	dataDir := t.TempDir()
+	eng, err := New(Options{
+		DataDir: dataDir,
+		Now:     func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.SaveRule(Rule{
+		ID: "cpu-jit", Name: "CPU Jitter", Type: TypeCPUHigh, Threshold: 80,
+		ForSeconds: 60, CooldownMinutes: 30, Severity: "warning", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stateFile := filepath.Join(dataDir, "alerts", "state.json")
+	ctx := context.Background()
+
+	// Normal float jitter below threshold must NOT create or rewrite state.json.
+	for _, cpu := range []float64{10.1, 22.4, 35.9, 41.2, 18.7} {
+		if _, err := eng.Evaluate(ctx, Snapshot{CPU: cpu}); err != nil {
+			t.Fatal(err)
+		}
+		if _, statErr := os.Stat(stateFile); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no state.json write on non-transition jitter cpu=%.1f, statErr=%v", cpu, statErr)
+		}
+	}
+	if got := eng.State()["cpu-jit"].LastValue; got != 18.7 {
+		t.Fatalf("expected in-memory LastValue=18.7, got %v", got)
+	}
+
+	// Entering PendingSince MUST persist state.json.
+	if _, err := eng.Evaluate(ctx, Snapshot{CPU: 85.0}); err != nil {
+		t.Fatal(err)
+	}
+	info1, err := os.Stat(stateFile)
+	if err != nil {
+		t.Fatalf("expected state.json persisted on pending transition: %v", err)
+	}
+	// Additional jitter while pending (before sustain window elapses) must NOT rewrite state.json.
+	sentinel := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(stateFile, sentinel, sentinel); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(10 * time.Second)
+	for _, cpu := range []float64{86.1, 88.4, 83.2} {
+		if _, err := eng.Evaluate(ctx, Snapshot{CPU: cpu}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info2, err := os.Stat(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info2.ModTime().Equal(sentinel) {
+		t.Fatalf("state.json was rewritten during pending jitter (before=%v after=%v size1=%d size2=%d)", sentinel, info2.ModTime(), info1.Size(), info2.Size())
+	}
+	// Live memory value still tracks latest jitter.
+	if got := eng.State()["cpu-jit"].LastValue; got != 83.2 {
+		t.Fatalf("expected live LastValue=83.2 while pending, got %v", got)
+	}
+
+	// Firing transition MUST rewrite state.json.
+	now = now.Add(60 * time.Second)
+	evs, err := eng.Evaluate(ctx, Snapshot{CPU: 90.5})
+	if err != nil || len(evs) != 1 || evs[0].Status != "firing" {
+		t.Fatalf("expected firing event, got evs=%+v err=%v", evs, err)
+	}
+	info3, err := os.Stat(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info3.ModTime().Equal(sentinel) {
+		t.Fatal("expected state.json rewritten on firing transition")
+	}
+}
+
+func TestListEventsTailSeekOrderAndChunking(t *testing.T) {
+	dataDir := t.TempDir()
+	eng, err := New(Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed >64 KiB of events so tail-seek spans multiple 32 KiB chunks cleanly.
+	const total = 220
+	pad := strings.Repeat("x", 320)
+	base := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	for i := 0; i < total; i++ {
+		eng.appendEvent(Event{
+			ID:        "alt-" + strconv.Itoa(i),
+			RuleID:    "r1",
+			RuleName:  "Rule",
+			RuleType:  TypeCPUHigh,
+			Status:    "firing",
+			Severity:  "warning",
+			Message:   pad + "-" + strconv.Itoa(i),
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+		})
+	}
+	info, err := os.Stat(eng.eventsPath())
+	if err != nil || info.Size() <= 64*1024 {
+		t.Fatalf("expected >64 KiB events file, stat=%v err=%v", info, err)
+	}
+
+	// Small limit hits single tail chunk.
+	top10 := eng.ListEvents(10)
+	if len(top10) != 10 {
+		t.Fatalf("expected 10 events, got %d", len(top10))
+	}
+	for i := 0; i < 10; i++ {
+		want := "alt-" + strconv.Itoa(total-1-i)
+		if top10[i].ID != want {
+			t.Fatalf("top10[%d].ID = %s, want %s", i, top10[i].ID, want)
+		}
+	}
+
+	// Larger limit spans multiple growing chunks and returns exact newest-first order.
+	top150 := eng.ListEvents(150)
+	if len(top150) != 150 {
+		t.Fatalf("expected 150 events, got %d", len(top150))
+	}
+	for i := 0; i < 150; i++ {
+		want := "alt-" + strconv.Itoa(total-1-i)
+		if top150[i].ID != want {
+			t.Fatalf("top150[%d].ID = %s, want %s", i, top150[i].ID, want)
+		}
+	}
+
+	// Limit larger than total returns all events newest-first.
+	all := eng.ListEvents(500)
+	if len(all) != total || all[0].ID != "alt-219" || all[total-1].ID != "alt-0" {
+		t.Fatalf("unexpected full list: len=%d first=%s last=%s", len(all), all[0].ID, all[len(all)-1].ID)
+	}
+}

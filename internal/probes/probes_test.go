@@ -511,3 +511,110 @@ func TestProbeDueAndStartCloseUnderRace(t *testing.T) {
 		t.Fatalf("expected eng2 to probe stale target back to up with 2 samples, got %+v err=%v", final, err)
 	}
 }
+
+type countingProbeStore struct {
+	mu           sync.Mutex
+	inner        Store
+	resultWrites int
+}
+
+func (c *countingProbeStore) ReadPrivate(rel string) (string, error) {
+	return c.inner.ReadPrivate(rel)
+}
+
+func (c *countingProbeStore) WritePrivate(rel, content string) error {
+	if rel == resultsRelPath {
+		c.mu.Lock()
+		c.resultWrites++
+		c.mu.Unlock()
+	}
+	return c.inner.WritePrivate(rel, content)
+}
+
+func (c *countingProbeStore) writes() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.resultWrites
+}
+
+func TestCoalescedResultsFlushAndCompactJSON(t *testing.T) {
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hs.Close()
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	cs := &countingProbeStore{inner: st}
+
+	eng, err := New(Options{
+		Store:         cs,
+		FlushInterval: 10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tgt, err := eng.SaveTarget(Target{
+		Name:         "Coalesce Test",
+		Type:         TypeHTTP,
+		URLOrAddr:    hs.URL,
+		AllowPrivate: true,
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 5 probe runs must NOT rewrite results.json per sample.
+	for i := 0; i < 5; i++ {
+		if _, err := eng.ProbeTarget(context.Background(), tgt.ID); err != nil {
+			t.Fatalf("probe %d: %v", i, err)
+		}
+	}
+	if w := cs.writes(); w != 0 {
+		t.Fatalf("expected 0 results.json writes before Flush/Close, got %d", w)
+	}
+
+	// Explicit Flush writes once as compact JSON; second Flush is a no-op.
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if w := cs.writes(); w != 1 {
+		t.Fatalf("expected 1 results.json write after Flush, got %d", w)
+	}
+	raw, err := st.ReadPrivate(resultsRelPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(raw, "\n  ") {
+		t.Fatalf("expected compact JSON in results.json, got indented:\n%s", raw)
+	}
+	if err := eng.Flush(); err != nil {
+		t.Fatalf("second Flush: %v", err)
+	}
+	if w := cs.writes(); w != 1 {
+		t.Fatalf("expected clean second Flush to be a no-op, got %d writes", w)
+	}
+
+	// One more probe followed by Close() must persist on shutdown.
+	if _, err := eng.ProbeTarget(context.Background(), tgt.ID); err != nil {
+		t.Fatal(err)
+	}
+	eng.Close()
+	if w := cs.writes(); w != 2 {
+		t.Fatalf("expected Close() to flush dirty sample (2 writes total), got %d", w)
+	}
+
+	reloaded, err := New(Options{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloaded.Close()
+	hist, err := reloaded.GetHistory(tgt.ID, 10)
+	if err != nil || len(hist) != 6 {
+		t.Fatalf("expected 6 persisted samples after reload, got len=%d err=%v", len(hist), err)
+	}
+}

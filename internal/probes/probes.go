@@ -30,17 +30,18 @@ const (
 	StateUp      = "up"
 	StateDown    = "down"
 
-	DefaultTimeoutSeconds  = 5
-	MaxTimeoutSeconds      = 60
-	DefaultIntervalSeconds = 60
-	MinIntervalSeconds     = 10
-	MaxIntervalSeconds     = 86400
-	DefaultMaxHistory      = 100
-	DefaultConcurrency     = 4
-	defaultTickInterval    = 5 * time.Second
-	maxBodyDiscardBytes    = 4096
-	maxNameLen             = 120
-	maxErrorLen            = 240
+	DefaultTimeoutSeconds      = 5
+	MaxTimeoutSeconds          = 60
+	DefaultIntervalSeconds     = 60
+	MinIntervalSeconds         = 10
+	MaxIntervalSeconds         = 86400
+	DefaultMaxHistory          = 100
+	DefaultConcurrency         = 4
+	defaultTickInterval        = 5 * time.Second
+	defaultResultFlushInterval = 30 * time.Second
+	maxBodyDiscardBytes        = 4096
+	maxNameLen                 = 120
+	maxErrorLen                = 240
 
 	targetsRelPath = "probes/targets.json"
 	resultsRelPath = "probes/results.json"
@@ -111,6 +112,7 @@ type Options struct {
 	MaxHistory        int
 	Concurrency       int
 	TickInterval      time.Duration
+	FlushInterval     time.Duration
 	OnTransition      TransitionFunc
 	HTTPClientFactory HTTPClientFactory
 }
@@ -122,13 +124,15 @@ type Engine struct {
 	maxHistory        int
 	concurrency       int
 	tickInterval      time.Duration
+	flushInterval     time.Duration
 	onTransition      TransitionFunc
 	httpClientFactory HTTPClientFactory
 
-	mu       sync.Mutex
-	targets  []Target
-	history  map[string][]Result // targetID -> oldest-to-newest bounded ring
-	inFlight map[string]bool
+	mu           sync.Mutex
+	targets      []Target
+	history      map[string][]Result // targetID -> oldest-to-newest bounded ring
+	resultsDirty bool
+	inFlight     map[string]bool
 
 	lifeMu  sync.Mutex
 	started bool
@@ -154,6 +158,10 @@ func New(opts Options) (*Engine, error) {
 	if tick <= 0 {
 		tick = defaultTickInterval
 	}
+	flush := opts.FlushInterval
+	if flush <= 0 {
+		flush = defaultResultFlushInterval
+	}
 	factory := opts.HTTPClientFactory
 	if factory == nil {
 		factory = netguard.NewSafeClient
@@ -163,6 +171,7 @@ func New(opts Options) (*Engine, error) {
 		maxHistory:        maxHist,
 		concurrency:       conc,
 		tickInterval:      tick,
+		flushInterval:     flush,
 		onTransition:      opts.OnTransition,
 		httpClientFactory: factory,
 		history:           make(map[string][]Result),
@@ -201,11 +210,25 @@ func (e *Engine) saveTargetsLocked() error {
 }
 
 func (e *Engine) saveResultsLocked() error {
-	raw, err := json.MarshalIndent(e.history, "", "  ")
+	raw, err := json.Marshal(e.history)
 	if err != nil {
 		return err
 	}
-	return e.store.WritePrivate(resultsRelPath, string(raw)+"\n")
+	if err := e.store.WritePrivate(resultsRelPath, string(raw)+"\n"); err != nil {
+		return err
+	}
+	e.resultsDirty = false
+	return nil
+}
+
+// Flush synchronously persists dirty in-memory probe results to probes/results.json.
+func (e *Engine) Flush() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.resultsDirty {
+		return nil
+	}
+	return e.saveResultsLocked()
 }
 
 // ListTargets returns a sorted copy of all configured probe targets.
@@ -346,8 +369,8 @@ func (e *Engine) GetHistory(id string, limit int) ([]Result, error) {
 	return out, nil
 }
 
-// ProbeTarget immediately runs a single probe for id, updates bounded history,
-// persists probes/results.json, and emits OnTransition if state changed.
+// ProbeTarget immediately runs a single probe for id, updates bounded history
+// (marked dirty for coalesced Flush/Close persistence), and emits OnTransition if state changed.
 func (e *Engine) ProbeTarget(ctx context.Context, id string) (TargetStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -494,21 +517,27 @@ func (e *Engine) Start(ctx context.Context) {
 
 	go func() {
 		defer e.wg.Done()
+		defer func() { _ = e.Flush() }()
 		_ = e.ProbeDue(runCtx)
 		ticker := time.NewTicker(e.tickInterval)
 		defer ticker.Stop()
+		flushTicker := time.NewTicker(e.flushInterval)
+		defer flushTicker.Stop()
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-ticker.C:
 				_ = e.ProbeDue(runCtx)
+			case <-flushTicker.C:
+				_ = e.Flush()
 			}
 		}
 	}()
 }
 
-// Close cancels the background loop and waits for all probe goroutines to finish.
+// Close cancels the background loop, waits for all probe goroutines to finish,
+// and synchronously flushes any dirty in-memory probe results to disk.
 func (e *Engine) Close() {
 	if e == nil {
 		return
@@ -521,6 +550,7 @@ func (e *Engine) Close() {
 		cancel()
 	}
 	e.wg.Wait()
+	_ = e.Flush()
 }
 
 func (e *Engine) recordResult(targetID string, res Result) (TargetStatus, string, bool) {
@@ -546,8 +576,8 @@ func (e *Engine) recordResult(targetID string, res Result) (TargetStatus, string
 		hist = append([]Result(nil), hist[len(hist)-e.maxHistory:]...)
 	}
 	e.history[targetID] = hist
+	e.resultsDirty = true
 	next := computeStatus(target, hist)
-	_ = e.saveResultsLocked()
 	return next, prev.State, true
 }
 

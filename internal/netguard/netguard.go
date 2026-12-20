@@ -7,7 +7,17 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"sync"
 	"time"
+)
+
+const (
+	pooledDialTimeout           = 15 * time.Second
+	pooledTLSHandshakeTimeout   = 10 * time.Second
+	pooledResponseHeaderTimeout = 60 * time.Second
+	pooledIdleConnTimeout       = 90 * time.Second
+	pooledMaxIdleConns          = 64
+	pooledMaxIdleConnsPerHost   = 16
 )
 
 var (
@@ -15,6 +25,9 @@ var (
 
 	metadataPrefix = netip.MustParsePrefix("fd00:ec2::254/128")
 	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
+
+	transportOnce [2]sync.Once
+	pooledTrans   [2]*http.Transport
 )
 
 // IsBlockedIP reports whether ip violates Keel's outbound SSRF policy.
@@ -85,25 +98,38 @@ func SafeDialContext(timeout time.Duration, allowPrivate bool) func(ctx context.
 	}
 }
 
-// NewSafeClient returns an HTTP client configured with Proxy: nil, SSRF-safe dialing,
-// bounded timeout, and disabled redirects (preventing redirect-to-metadata bypasses).
+func pooledTransport(allowPrivate bool) *http.Transport {
+	idx := 0
+	if allowPrivate {
+		idx = 1
+	}
+	transportOnce[idx].Do(func() {
+		pooledTrans[idx] = &http.Transport{
+			Proxy:                 nil,
+			DialContext:           SafeDialContext(pooledDialTimeout, allowPrivate),
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          pooledMaxIdleConns,
+			MaxIdleConnsPerHost:   pooledMaxIdleConnsPerHost,
+			IdleConnTimeout:       pooledIdleConnTimeout,
+			TLSHandshakeTimeout:   pooledTLSHandshakeTimeout,
+			ResponseHeaderTimeout: pooledResponseHeaderTimeout,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	})
+	return pooledTrans[idx]
+}
+
+// NewSafeClient returns an HTTP client backed by a pooled shared SSRF-safe Transport
+// (Proxy: nil, IP-pinned dialer, keep-alive reuse keyed by allowPrivate), with per-client
+// bounded timeout and disabled redirects (preventing redirect-to-metadata bypasses).
+// Callers must NOT mutate the returned client's Transport.
 func NewSafeClient(timeout time.Duration, allowPrivate bool) *http.Client {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	tr := &http.Transport{
-		Proxy:                 nil,
-		DialContext:           SafeDialContext(timeout, allowPrivate),
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          16,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   timeout,
-		ResponseHeaderTimeout: timeout,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
 	return &http.Client{
 		Timeout:   timeout,
-		Transport: tr,
+		Transport: pooledTransport(allowPrivate),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
