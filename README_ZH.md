@@ -4,9 +4,9 @@
 
 # Keel
 
-**透明 · 可回滚 · 默认安全 · 为人与 AI Agent 协作而生**
+**透明 · 可回滚 · 默认安全 · 适合人与 AI Agent 协作**
 
-零锁定、零外部依赖的开源服务器控制面。
+基于纯文件的开源服务器控制面——无数据库锁定、无额外面板依赖，为人与 AI 自动化提供可验证的安全边界。
 
 [![CI](https://github.com/Bistutu/keel/actions/workflows/ci.yml/badge.svg)](https://github.com/Bistutu/keel/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Bistutu/keel)](https://github.com/Bistutu/keel/releases)
@@ -14,77 +14,82 @@
 [![Go](https://img.shields.io/badge/Go-1.23%2B-00ADD8.svg)](https://go.dev/)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-059669.svg)](#文档索引)
 
-[快速开始](#快速开始) · [官网](https://bistutu.github.io/keel/) · [MCP 指南](./docs/MCP.md) · [API](./docs/API.md) · [架构设计](./docs/ARCHITECTURE.md) · [安全模型](./docs/SECURITY.md) · [English](./README.md)
+[快速开始](#快速开始) · [官网](https://bistutu.github.io/keel/) · [在线文档](https://bistutu.github.io/keel/docs.html) · [入门指南](./docs/GETTING_STARTED.md) · [MCP 指南](./docs/MCP.md) · [API](./docs/API.md) · [安全模型](./docs/SECURITY.md) · [English](./README.md)
 
 </div>
 
-Keel **v1.1.2** 是一款轻量、无侵入、开源（**Apache-2.0**）的服务器运维控制面，打包为**单个静态 Go 二进制**（`CGO_ENABLED=0`，**零第三方 Go 依赖**，**零运行时 npm 依赖**）。内置严格 CSP 前端总计仅 **`125.1 KiB` gzipped**（启动壳 `52.4 KiB` + **17** 个按需懒加载 ES2022 视图，100% 中英双语并自动匹配 `navigator.language`）。所有站点、Compose 应用、systemd 服务、防火墙规则与计划任务均以人类可读的标准文件落盘——**随时停用或卸载 Keel，线上服务照常运行**。
+Keel **v1.1.2** 打包为单个静态 Go 二进制（`CGO_ENABLED=0`），**零第三方 Go 依赖**，**零运行时 npm 依赖**。运行控制面本身不需要额外安装 Postgres、Redis、Python 或其他后台守护进程。所有站点、Compose 应用、`systemd` 服务、防火墙规则和计划任务均以人类可读的标准文件落盘——**随时停用或卸载 Keel，线上服务照常运行**。
 
 <div align="center">
 <table>
   <tr>
-    <td><img src="./docs/assets/overview-light.png" alt="Keel 总览（浅色）" width="310" /></td>
-    <td><img src="./docs/assets/acme-card-ui.png" alt="Keel 卡片式 UI 与 ACME 证书（v1.1.2）" width="310" /></td>
-    <td><img src="./docs/assets/backups-drift-dark.png" alt="Keel 漂移检测与版本时间线（深色）" width="310" /></td>
+    <td><img src="./docs/assets/overview-light.png" alt="Keel 主机总览与服务关系" width="310" /></td>
+    <td><img src="./docs/assets/acme-card-ui.png" alt="Keel 站点管理与 ACME 证书签发" width="310" /></td>
+    <td><img src="./docs/assets/backups-drift-dark.png" alt="Keel SSH 漂移检测与版本回滚" width="310" /></td>
   </tr>
   <tr>
-    <td align="center"><sub>总览、分层监控与服务关系（浅色）</sub></td>
-    <td align="center"><sub>现代化卡片式 UI 与 ACME 证书（v1.1.2）</sub></td>
+    <td align="center"><sub>总览、监控指标与服务关系（浅色）</sub></td>
+    <td align="center"><sub>站点反向代理与 ACME 自动证书</sub></td>
     <td align="center"><sub>SSH 漂移检测与版本回滚（深色）</sub></td>
   </tr>
 </table>
 </div>
 
-## 为什么做 Keel？
+## 为什么选择 Keel？
 
 | 维度 | 传统面板 / 重型 PaaS | **Keel v1.1.2** |
 | :--- | :--- | :--- |
-| **真相源** | SQLite / Postgres 黑盒，难迁移 | **Config-as-Source**：标准文件 + 可选本地 Git 提交 |
+| **配置真相源** | 黑盒内部数据库，难迁移 | **纯标准文件** + 可选本地 Git 同步 |
 | **SSH 手改兼容** | 下次保存静默覆盖 | **SHA-256 漂移检测**，一键采纳或回滚 |
-| **变更安全** | 直接覆盖线上配置 | **Stage → 校验 → Diff v2 → 快照 → 原子替换** |
-| **防火墙防失联** | 易误封 SSH 锁死机器 | **真实 `nft`/`ufw`/`iptables` 驱动 + 受保护端口 + `DOCKER-USER` 防护链 + 60s Deadman 自动回滚** |
-| **AI / MCP 协作** | 请求内 `confirm: true` 自确认或仅托管容器 | **20 个分组工具 + 6 资源 + 4 模板 + 6 Prompt + 多步 LIFO 回滚审批队列** |
-| **运行时负担** | 依赖 PG / Redis / Flask / 重型前端构建 | **单静态 Go 二进制、0 外部依赖、`125.1 KiB` gz UI（启动壳 `52.4 KiB`）** |
-| **开源协议** | 常见 GPL/AGPL 强传染、商业混源或非 OSI | **纯 Apache-2.0** |
+| **变更安全** | 直接覆盖线上配置 | **校验 → Diff → 快照 → 原子替换** |
+| **防火墙防失联** | 误配规则易锁死 SSH | **受保护端口 + `keel_docker_guard` + 60s Deadman 自动回滚** |
+| **AI / MCP 协作** | 直接开放 Shell 或无审核写入 | **默认 `propose_only` 提案队列、24h 过期与 LIFO 批量回滚** |
+| **面板依赖负担** | 依赖数据库、缓存及多套运行时 | **单个静态二进制，`0` 外部依赖** |
+| **开源协议** | 常见 GPL/AGPL、商业混源或强制云登录 | **纯 Apache-2.0，无功能阉割或强制云账号** |
 
-## v1.1.2 核心特性
+## 核心亮点
 
-- **现代化卡片式 UI 与去黑话导航（17 个懒加载视图）**：通透立体卡片视觉与自然简洁侧栏（`服务关系`/`网站`/`容器`/`系统服务`/`文件`/`终端`/`SSH 与安全`/`任务与备份`/`变更审核`/`管理`），浅/深 Zinc + Teal 双主题、100% 中英双语（自动检测 `navigator.language`）、`⌘K` 检索、`g *` 快捷键与 `<=768px` 移动端卡片表格。
-- **6 类内置计划任务**：原生支持 `shell`、`backup_site`、`backup_db`、`url_curl`、`clean_logs` 与 `renew_ssl`，状态文件与声明配置解耦并记录逐次运行输出。
-- **站点高级特性与访问统计**：真实 `caddy`/`nginx` 驱动（校验+重载失败自动回滚，缺少二进制诚实回退 `dryrun`），支持多上游负载均衡、重定向、IP 黑白名单、`basic_auth`、gzip 压缩、限流、自定义片段，以及混合 Nginx combined + Caddy JSON 访问分析（`internal/proxy/accesslog.go`）。
-- **ACME / Let's Encrypt v2 自动化证书**：纯标准库 RFC 8555 ES256 JWS 客户端（`internal/acme`），原生支持 `/.well-known/acme-challenge/{token}` HTTP-01、手动 DNS-01 与 Cloudflare 保险库令牌、续签日志、实时 `crypto/tls` 探测、PEM 导入与 ECDSA 自签发。
-- **数据库管理（`#/databases`，`internal/dbmgr`）**：支持 MySQL / MariaDB / PostgreSQL / Redis / SQLite，密码隔离进 `secrets/`，SQL/Redis 工作台默认只读，支持库级账号创建与 `0600` gzip + SHA-256 导出备份（缺失客户端时诚实回退提示）。
-- **Docker 探索与 24 款离线应用商店**：全宽 Stack 行与分段 `Up`/`Restart`/`Down` 按钮、`+ 创建网络`/`+ 创建卷`、容器/镜像/卷/网络/`df`/`prune`、纯 Go `docker run` → Compose 转换器，以及**24 款双语离线模板**（新增 `mongodb`、`rabbitmq`、`traefik`、`nextcloud`、`alist`、`phpmyadmin`、`adminer`、`syncthing`）。
-- **SSH 加固、Fail2ban 与系统工具箱（`#/security`，`internal/syssec`）**：`sshd_config` Diff/备份/`sshd -t` 校验、`authorized_keys` 增删、Fail2ban 状态与解封、活跃会话、`/etc/hosts` Diff 编辑及 Hostname/DNS/Timezone/Swap/Kernel 工具箱。
-- **文件管理器完整对标**：多选批量复制/移动/压缩（`.tar.gz`/`.zip`）、`.keel-trash` 回收站恢复/清空、防 tar-slip/zip-slip 安全解压、防 SSRF 远程 URL 拉取、符号链接隔离、`409 revision_conflict` 冲突保护与 32 MiB 上传上限。
-- **纯 Go Linux PTY 与快捷命令片段**：零 CGO 原生 Linux PTY（`pty_linux.go`），非 Linux 主机优雅回退 `pipe` 模式（通过 `/api/v1/meta/capabilities` 诚实报告 `pty_available`），内置快捷命令片段栏、白名单诊断与增量 SSE 日志流。
-- **真实防火墙、告警、MCP 与流式备份**：`nft`/`ufw`/`iptables`/`dryrun` 驱动与 60s Deadman 回滚，`1m`–`24h` 联动 SVG 图表与 Webhook/Slack/Discord/Telegram 告警（IP 锁定 SSRF 防护），**20 工具 MCP**（`17`/`18`/`18`/`20`，新增只读 `keel_database` 与 `keel_security`；6 资源/4 模板/6 Prompt/LIFO 回滚），流式 `KEELENC2` 加密备份（兼容 `KEELENC1`），纯 JS 离线 TOTP 二维码与多用户 RBAC。
+- **零锁定，纯文件驱动**：反向代理配置（`Caddyfile` / Nginx server 块）、Docker Compose、`systemd` 单元、防火墙规则与定时任务都保存为标准文件，随时可用 SSH 直接查看、修改或纳入本地 Git 版本管理。
+- **变更可预览、可回滚**：所有受管配置在应用前都会执行语法校验（`caddy validate`、`nginx -t`、`nft -c`、`sshd -t -f`）、生成统一 Diff、保存内容寻址快照并原子写入；在 SSH 中手动改过的文件会通过 SHA-256 漂移检测提示，由你决定采纳还是回滚。
+- **防失联安全机制**：防火墙修改强制校验受保护端口（默认 `[22, 8090]`），通过 `keel_docker_guard` 防止容器端口绕过宿主机规则，并在生效后启动持久化的 60 秒 Deadman 定时器——未确认即自动恢复上一版本。
+- **为 AI Agent 设计的受控协作**：内置双传输 MCP 服务（`keel mcp` stdio 与 `POST /mcp` HTTP），提供 **20 个分组工具**、**6 个资源**、**4 个 URI 模板**与 **6 个 Prompt**。默认以 `propose_only` 接入，密钥读取（`read_sensitive`）与提案权限相互隔离；高风险操作需显式确认，多步变更失败时按严格 LIFO 顺序自动补偿回滚。
+- **覆盖上线到日常运维的完整工作流**：
+  - **站点与 HTTPS**：支持 Caddy/Nginx 反向代理、多上游负载均衡、重定向、IP 黑白名单、`basic_auth`、gzip、限流、访问日志统计，以及 Let's Encrypt v2 ACME 签发与续签（`http-01` / `dns-01`，默认先走 staging 环境防止误触限流）。
+  - **容器、应用与系统服务**：Docker Compose 编排、容器/镜像/卷/网络/`df`/`prune` 管理、`docker run` 转 Compose 工具、原生 `systemd` 服务管理，以及 **24 款离线内置应用模板**（覆盖 10 个分类）。
+  - **数据库管理**：支持 MySQL、MariaDB、PostgreSQL、Redis 与 SQLite，密码隔离存入保险库，查询工作台默认只读，支持库级账号创建与 `0600` gzip + SHA-256 导出备份。
+  - **安全加固与权限**：`sshd_config` Diff/备份/`sshd -t`、`authorized_keys` 管理、Fail2ban 状态与解封、活跃会话、`/etc/hosts` 编辑、多用户 RBAC（`admin`/`operator`/`viewer`）、TOTP 双因素认证及敏感接口 `sessionOnly` 隔离。
+  - **备份、计划任务与监控**：6 类内置定时任务（`shell`、`backup_site`、`backup_db`、`url_curl`、`clean_logs`、`renew_ssl`），流式分块加密备份 `KEELENC2`（兼容读取 `KEELENC1`）与两阶段安全恢复，主机监控与 **8** 类告警规则（Webhook / Slack / Discord / Telegram），隔离文件管理器（回收站、批量操作、安全解压）、白名单诊断控制台、受控 WebSocket 终端与实时 SSE 日志流。
+- **诚实的驱动探测**：当宿主机未安装 `caddy`、`nginx`、`docker`、`nft`、`ufw`、`iptables`、`systemctl` 或数据库客户端时，Keel 会明确返回 `dry_run: true`，绝不伪造成功。
+
+完整技术规格（内置资源体积、`KEELENC2` 二进制格式、SSRF 防护与代码模块分布）请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
 ## 快速开始
+
+### 从源码构建
 
 ```bash
 git clone https://github.com/Bistutu/keel.git
 cd keel
 make build
 
-# 可选：生成含演示站点、Compose Stack、SSH 漂移与待审 AI 提案的体验数据
+# 可选：生成演示数据（站点、Compose 应用、SSH 漂移与待审 AI 提案）
 ./dist/keel seed --data ./data
 
-# 环境体检（驱动检测、权限、TLS 目录与端口占用）
+# 环境体检（检查驱动、权限、TLS 目录与端口占用）
 ./dist/keel doctor --data ./data
 
-# 默认仅绑定本机回环地址，远程建议走 SSH 隧道或 Tailscale
+# 默认仅绑定本机回环地址，远程建议通过 SSH 隧道或 Tailscale 访问
 ./dist/keel serve --data ./data --addr 127.0.0.1:8090
 ```
 
-或通过 Go 安装：
+或使用 `go install`：
 
 ```bash
 go install github.com/Bistutu/keel/cmd/keel@latest
 keel serve --data ./data --addr 127.0.0.1:8090
 ```
 
-打开 `http://127.0.0.1:8090` 初始化管理员。若绑定非回环地址，需提供 `KEEL_SETUP_TOKEN`（未设置时启动时会向 `stderr` 输出一次性随机初始化令牌）。
+打开 `http://127.0.0.1:8090` 创建管理员账号（无弱默认密码）。若绑定到非回环地址，需提供 `KEEL_SETUP_TOKEN`（未设置时启动会向 `stderr` 输出一次性随机初始化令牌）。
 
 ### 接入 Claude Code / Cursor / Codex / Antigravity（MCP）
 
@@ -99,34 +104,48 @@ keel serve --data ./data --addr 127.0.0.1:8090
 }
 ```
 
-### 一键脚本与 Docker
+HTTP Bearer 令牌配置及全部 **20 个工具**、**6 个资源**、**4 个 URI 模板**与 **6 个 Prompt** 说明见 [docs/MCP.md](./docs/MCP.md)。
+
+### Docker
+
+```bash
+# 默认 Alpine 运行镜像（含 ca-certificates、tzdata、git；非 root UID 10001）
+docker build -t keel:local .
+docker run -d --name keel -p 127.0.0.1:8090:8090 -v keel-data:/data keel:local
+
+# 精简 scratch 镜像
+docker build --target runtime-minimal -t keel:minimal .
+```
+
+推荐参考加固版 [docker-compose.yml](./docker-compose.yml)（`read_only: true`、`cap_drop: [ALL]`、默认仅映射回环地址）。
+
+### 一键安装脚本（Linux / macOS）
 
 ```bash
 sh scripts/install.sh --dry-run
 sh scripts/install.sh --service systemd --profile safe --dry-run
-sh scripts/install.sh --uninstall   # 保留所有已托管站点/Stack/服务配置
-
-docker build -t keel:local .
-docker run -d --name keel -p 127.0.0.1:8090:8090 -v keel-data:/data keel:local
+sh scripts/install.sh --uninstall   # 保留受管数据与正在运行的服务
 ```
+
+更多安装方式与反向代理配置请查看 [docs/GETTING_STARTED.md](./docs/GETTING_STARTED.md) 和 [docs/CONFIGURATION.md](./docs/CONFIGURATION.md)。
 
 ## CLI 命令一览
 
 ```text
-keel serve          [--data ./data] [--addr 127.0.0.1:8090] [--allow-shell] [--deadman 60]
-keel mcp            [--data ./data] [--scope propose_only|read_only|read_sensitive|operator]
+keel serve          [--data ./data] [--addr 127.0.0.1:8090] [--allow-shell] [--deadman 60] [--setup-token ...]
+keel mcp            [--data ./data] [--scope propose_only|read_only|read_sensitive|operator] [--addr ...]
 keel status         [--data ./data] [--json]
 keel doctor         [--data ./data] [--addr 127.0.0.1:8090] [--json]
+keel healthcheck    [--addr 127.0.0.1:8090] [--timeout 3s]
+keel reset-password [--data ./data] [--user admin] [--password-env KEEL_NEW_PASSWORD]
+keel service        print-unit [--data /etc/keel] [--addr 127.0.0.1:8090] [--user root] [--profile safe|operator]
+keel upgrade        [--version latest] [--install-dir /usr/local/bin] [--repo Bistutu/keel] [--dry-run]
 keel plan           list|show|approve|reject|rollback [--data ./data] [--confirm-high-risk] [id] [reason]
 keel revisions      [--data ./data] [--target ...]
 keel rollback       <revision-id> [--data ./data]
 keel drift          [--data ./data]
-keel backup         [--data ./data] [--policy <id>] [--passphrase-env KEEL_BACKUP_KEY]
-keel token          create|list|revoke [--data ./data] [--name n] [--scope s] [--ttl ...]
-keel reset-password [--data ./data] [--user admin] [--password-env KEEL_NEW_PASSWORD]
-keel healthcheck    [--addr 127.0.0.1:8090] [--timeout 3s]
-keel service        print-unit [--data ./data] [--addr 127.0.0.1:8090] [--user root] [--profile safe|operator]
-keel upgrade        [--version latest] [--install-dir ...] [--repo ...] [--dry-run]
+keel backup         [--data ./data] [--policy pol-default] [--passphrase-env KEEL_BACKUP_KEY]
+keel token          create|list|revoke [--data ./data] [--name n] [--scope s] [--ttl 0] [id]
 keel seed           [--data ./data]
 keel version        [--verbose|--json]
 ```
@@ -134,19 +153,30 @@ keel version        [--verbose|--json]
 ## 测试与回归
 
 ```bash
+# 一键回归（零依赖检查、CSP/链接校验、gofmt、go vet、-race 测试、前端单测、install.sh 演练、跨平台构建）
 ./scripts/regression.sh
 ```
 
-一键执行：零第三方依赖检查、严格 CSP/零 CDN/本地链接检查、`gofmt`、`go vet`、`go test -race -count=1 ./...`、`node --test --test-concurrency=1 web/tests/*.test.mjs`、`install.sh` 演练与跨平台静态构建。
+- **Go 包**：共 `22` 个包（`cmd/keel`、`web` 与 `20` 个 `internal/*` 包），全部通过 `-race` 测试且零第三方依赖。
+- **前端测试**：`node --test --test-concurrency=1 web/tests/*.test.mjs`
+- **基准测试**：`make bench`
 
 ## 文档索引
 
-- [架构设计 (docs/ARCHITECTURE.md)](./docs/ARCHITECTURE.md)
-- [REST / SSE / WS API 参考 (docs/API.md)](./docs/API.md)
-- [MCP 接入指南 (docs/MCP.md)](./docs/MCP.md)
-- [安全模型 (docs/SECURITY.md)](./docs/SECURITY.md)
-- [贡献指南 (CONTRIBUTING.md)](./CONTRIBUTING.md) · [更新日志 (CHANGELOG.md)](./CHANGELOG.md)
+可通过 [Keel 在线文档门户](https://bistutu.github.io/keel/docs.html) 或直接点击下方仓库文档阅读：
 
-## 开源许可
+- [docs/README.md](./docs/README.md) — 文档导航与角色阅读路径
+- [docs/GETTING_STARTED.md](./docs/GETTING_STARTED.md) — 安装与前 10 分钟快速上手
+- [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) — CLI 参数、环境变量、数据目录与反向代理配置
+- [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Config-as-Source 架构、变更流水线、`KEELENC2` 与技术规格
+- [docs/API.md](./docs/API.md) — 完整 REST / SSE / WebSocket API 参考
+- [docs/MCP.md](./docs/MCP.md) — MCP 接入、20 个工具、6 个资源、4 个模板与 6 个 Prompt
+- [docs/SECURITY.md](./docs/SECURITY.md) — 安全模型、`sessionOnly` 边界、SSRF 防护与威胁模型
+- [docs/OPERATIONS.md](./docs/OPERATIONS.md) — `systemd`、升级、加密备份、漂移与告警运维手册
+- [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) — 故障排查与常见问题
 
-本项目采用 [Apache License 2.0](./LICENSE) 许可协议开源。
+## 参与贡献与许可
+
+欢迎提交 Issue 与 Pull Request，详见 [CONTRIBUTING.md](./CONTRIBUTING.md)、[CHANGELOG.md](./CHANGELOG.md) 与 [SECURITY.md](./SECURITY.md)。
+
+本项目基于 [Apache License 2.0](./LICENSE) 开源。

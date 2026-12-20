@@ -3,152 +3,683 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Keel — Transparent, Reversible, Agent-Ready Server Control Plane</title>
-  <meta name="description" content="A zero-dependency, Apache-2.0 server control plane shipped as a single static Go binary. 125.1 KiB gz UI (17 views), 24 offline apps, DB manager, ACME v2, SSH/Fail2ban, 6 cron types & 20-tool MCP." />
+  <title>Keel — Server control without lock-in</title>
+  <meta name="description" content="Open-source server control plane shipped as a single binary. Manage websites, HTTPS certificates, Docker Compose, databases, cron jobs, SSH, and firewall rules as plain files on disk with reviewable AI/MCP proposals." />
+  <meta name="theme-color" content="#fbfcfd" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)" />
+  <link rel="canonical" href="https://bistutu.github.io/keel/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Keel — Server control without lock-in" />
+  <meta property="og:description" content="Open-source server control plane shipped as a single binary. Manage websites, HTTPS certificates, Docker Compose, databases, cron jobs, SSH, and firewall rules as plain files on disk with reviewable AI/MCP proposals." />
+  <meta property="og:url" content="https://bistutu.github.io/keel/" />
+  <meta property="og:image" content="https://bistutu.github.io/keel/assets/overview-light.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Keel — Server control without lock-in" />
+  <meta name="twitter:description" content="Open-source server control plane shipped as a single binary. Plain files on disk, reversible changes, and scoped AI/MCP proposals." />
+  <meta name="twitter:image" content="https://bistutu.github.io/keel/assets/overview-light.png" />
   <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('keel-site-theme');
+        if (t !== 'light' && t !== 'dark') {
+          t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.dataset.theme = t;
+        var l = localStorage.getItem('keel-site-lang');
+        if (l === 'zh' || (!l && (navigator.language || '').toLowerCase().indexOf('zh') === 0)) {
+          document.documentElement.lang = 'zh-CN';
+        }
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
+  <a class="skip-link" href="#main" data-i18n="nav.skip">Skip to main content</a>
+
   <header class="nav">
     <div class="container nav-inner">
-      <a class="brand" href="#top">
-        <img src="./assets/logo.svg" width="26" height="26" alt="Keel logo" />
-        <span>Keel</span>
-      </a>
-      <nav class="links">
-        <a href="#features">Features</a>
-        <a href="#compare">Compare</a>
-        <a href="#mcp">MCP</a>
-        <a href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer">GitHub</a>
-        <button class="btn-icon" id="lang-btn" type="button">中文</button>
-        <button class="btn-icon" id="theme-btn" type="button" aria-label="Toggle theme">◐</button>
-      </nav>
+      <div class="nav-left">
+        <a class="brand" href="#top" aria-label="Keel home">
+          <img src="./assets/logo.svg" width="26" height="26" alt="Keel logo" />
+          <span>Keel</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="#features" data-i18n="nav.features">Features</a>
+          <a href="#showcase" data-i18n="nav.showcase">Screenshots</a>
+          <a href="#compare" data-i18n="nav.compare">Compare</a>
+          <a href="#quickstart" data-i18n="nav.quickstart">Quick Start</a>
+          <a href="#mcp" data-i18n="nav.mcp">MCP</a>
+          <a href="./docs.html" data-i18n="nav.docs">Docs</a>
+        </nav>
+      </div>
+
+      <div class="nav-actions">
+        <a class="btn-icon hide-xs" href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/>
+          </svg>
+        </a>
+        <button class="btn-icon" id="lang-btn" type="button" data-action="toggle-lang" data-i18n="nav.langToggle" data-i18n-aria="nav.langAria" aria-label="Switch language to Chinese">中文</button>
+        <button class="btn-icon" id="theme-btn" type="button" data-action="toggle-theme" data-i18n-aria="nav.themeAria" aria-label="Toggle light and dark theme">
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+        <button class="btn-icon nav-mobile-toggle" id="menu-open-btn" type="button" aria-expanded="false" aria-controls="mobile-drawer" data-i18n-aria="nav.menuOpenAria" aria-label="Open navigation menu">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16"/>
+          </svg>
+        </button>
+      </div>
     </div>
   </header>
 
-  <main id="top">
-    <section class="hero container">
-      <div class="pill">v1.1.2 · Apache-2.0 · 0 External Dependencies · 125.1 KiB gz UI</div>
-      <h1 data-i18n="heroTitle">Transparent. Reversible. Agent-ready.</h1>
-      <p class="lead" data-i18n="heroSub">
-        A single static Go server control plane with 17 elevated-card lazy views (52.4 KiB gz boot shell) where every site, Compose stack, database, cron job, and firewall rule stays clear, reversible, and jargon-free on disk.
-      </p>
-      <div class="cta-row">
-        <a class="btn primary" href="#quickstart" data-i18n="ctaStart">Quick Start</a>
-        <a class="btn" href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer">View on GitHub →</a>
+  <!-- Mobile Navigation Drawer -->
+  <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop"></div>
+  <aside class="mobile-drawer" id="mobile-drawer" aria-hidden="true" aria-label="Mobile navigation">
+    <div class="mobile-drawer-head">
+      <a class="brand" href="#top">
+        <img src="./assets/logo.svg" width="24" height="24" alt="Keel logo" />
+        <span data-i18n="nav.menuTitle">Navigation</span>
+      </a>
+      <button class="btn-icon" id="menu-close-btn" type="button" data-i18n-aria="nav.menuCloseAria" aria-label="Close navigation menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12"/>
+        </svg>
+      </button>
+    </div>
+    <nav class="mobile-drawer-links" aria-label="Mobile primary navigation">
+      <a href="#features" data-i18n="nav.features">Features</a>
+      <a href="#showcase" data-i18n="nav.showcase">Screenshots</a>
+      <a href="#compare" data-i18n="nav.compare">Compare</a>
+      <a href="#quickstart" data-i18n="nav.quickstart">Quick Start</a>
+      <a href="#mcp" data-i18n="nav.mcp">MCP</a>
+      <div class="mobile-drawer-divider"></div>
+      <a href="./docs.html" data-i18n="nav.docs">Docs</a>
+      <a href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer" data-i18n="nav.github">GitHub</a>
+    </nav>
+    <div class="mobile-drawer-actions">
+      <div class="mobile-drawer-controls">
+        <button class="btn-icon" type="button" data-action="toggle-lang" data-i18n="nav.langToggle" data-i18n-aria="nav.langAria" aria-label="Switch language to Chinese">中文</button>
+        <button class="btn-icon" type="button" data-action="toggle-theme" data-i18n-aria="nav.themeAria" aria-label="Toggle light and dark theme">
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
       </div>
+    </div>
+  </aside>
 
-      <div class="shot-grid">
-        <figure class="shot">
-          <img src="./assets/acme-card-ui.png" alt="Keel Elevated Card UI and ACME Certificates" />
-          <figcaption data-i18n="capLight">Elevated card UI &amp; ACME / Let's Encrypt v2 (v1.1.2)</figcaption>
-        </figure>
-        <figure class="shot">
-          <img src="./assets/backups-drift-dark.png" alt="Keel Drift & Revisions in Dark Theme" />
-          <figcaption data-i18n="capDark">SSH drift detection &amp; revision timeline (Dark)</figcaption>
-        </figure>
-      </div>
-    </section>
+  <main id="main">
+    <!-- Hero -->
+    <section id="top" class="hero">
+      <div class="container">
+        <div class="hero-top">
+          <a class="hero-eyebrow" href="docs.html#changelog">
+            <span data-i18n="hero.eyebrowVersion">Keel 1.1.2</span>
+            <span class="hero-eyebrow-sep" aria-hidden="true">·</span>
+            <span data-i18n="hero.eyebrowLicense">Apache-2.0</span>
+            <span class="hero-eyebrow-sep" aria-hidden="true">·</span>
+            <span class="hero-eyebrow-accent" data-i18n="hero.eyebrowNotes">Release notes →</span>
+          </a>
 
-    <section id="features" class="section container">
-      <h2 data-i18n="featHeading">Built to eliminate the pain of legacy panels</h2>
-      <div class="cards">
-        <article class="card">
-          <h3>Sites, ACME v2 &amp; Access Stats</h3>
-          <p data-i18n="f1">Real Caddy/Nginx drivers, multi-upstream LB, IP rules, basic_auth, gzip, rate-limit, pure-stdlib Let's Encrypt v2 (HTTP-01 &amp; DNS-01/Cloudflare), and Nginx/Caddy analytics.</p>
-        </article>
-        <article class="card">
-          <h3>Databases &amp; 24-App Store</h3>
-          <p data-i18n="f2">MySQL/MariaDB/Postgres/Redis/SQLite manager with vaulted passwords, read-only default workbench, gzip SHA-256 dumps, docker run converter &amp; 24 bilingual templates.</p>
-        </article>
-        <article class="card">
-          <h3>AI Proposals (20-Tool MCP)</h3>
-          <p data-i18n="f3">20 grouped tools (incl. read-only database &amp; security), 6 Resources, 4 URI templates &amp; 6 Prompts over stdio/HTTP with 24h TTL and LIFO rollback.</p>
-        </article>
-        <article class="card">
-          <h3>SSH, Fail2ban &amp; Firewall</h3>
-          <p data-i18n="f4">sshd_config diff/backup/sshd -t, authorized_keys CRUD, Fail2ban unban, /etc/hosts editor, toolbox, nft/ufw/iptables drivers &amp; 60s Deadman rollback.</p>
-        </article>
-        <article class="card">
-          <h3>Monitoring, Certs &amp; Alerts</h3>
-          <p data-i18n="f5">Synced 1m–24h SVG charts, processes &amp; OS updates, SSL/TLS expiry inspection, Docker network/volume create, and Webhook/Slack/Discord/Telegram alerts.</p>
-        </article>
-        <article class="card">
-          <h3>Files, Linux PTY &amp; KEELENC2</h3>
-          <p data-i18n="f6">Batch file ops, .keel-trash, safe tar/zip extract, SSRF-guarded fetch, zero-CGO Linux PTY (pipe fallback), Quick Snippets &amp; streaming AES-256-GCM backups.</p>
-        </article>
-      </div>
-    </section>
+          <h1 data-i18n="hero.title">Server control without lock-in.</h1>
+          <p class="lead hero-lead" data-i18n="hero.lead">
+            Manage websites, HTTPS certificates, Docker Compose, databases, cron jobs, SSH, and firewall rules from one lightweight binary. Every configuration stays as plain files on disk, every change can be reviewed and rolled back, and AI agents propose changes through MCP instead of running raw shell commands.
+          </p>
 
-    <section id="compare" class="section container">
-      <h2 data-i18n="cmpHeading">How Keel compares</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Dimension</th>
-              <th>Legacy / Heavy Panels</th>
-              <th class="hi">Keel v1.1.2</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr><td>Runtime footprint</td><td>Postgres + Redis / Flask / heavy SPA bundle</td><td class="hi">Single static Go binary, 0 deps, 125.1 KiB gz UI</td></tr>
-            <tr><td>Source of truth</td><td>Opaque DB; panel lock-in</td><td class="hi">Plain files + secrets vault + optional Git</td></tr>
-            <tr><td>SSH manual edits</td><td>Silently overwritten</td><td class="hi">SHA-256 drift detection + one-click adopt</td></tr>
-            <tr><td>Firewall safety</td><td>Easy to lock out SSH</td><td class="hi">Real nft/ufw/iptables + protected ports + 60s Deadman</td></tr>
-            <tr><td>AI / MCP security</td><td>Self-confirmed tool calls or container hosting</td><td class="hi">20 scoped tools + 6 resources + LIFO batch approval</td></tr>
-            <tr><td>License</td><td>GPL, AGPL, proprietary split, or non-OSI</td><td class="hi">Pure Apache-2.0</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="quickstart" class="section container">
-      <h2 data-i18n="qsHeading">Quick start in 30 seconds</h2>
-      <div class="code-card">
-        <div class="code-head">
-          <span>Shell</span>
-          <button class="btn-sm" type="button" data-copy="git clone https://github.com/Bistutu/keel.git && cd keel && make build && ./dist/keel doctor --data ./data && ./dist/keel serve --data ./data">Copy</button>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="#quickstart" data-i18n="hero.ctaStart">Quick Start</a>
+            <a class="btn" href="./docs.html" data-i18n="hero.ctaDocs">Read Docs</a>
+            <a class="cta-link" href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer" data-i18n="hero.ctaGithub">View on GitHub →</a>
+          </div>
         </div>
-        <pre><code>git clone https://github.com/Bistutu/keel.git
-cd keel
-make build
-./dist/keel seed --data ./data      # optional demo data
-./dist/keel doctor --data ./data    # inspect drivers &amp; permissions
-./dist/keel serve --data ./data     # binds 127.0.0.1:8090 by default</code></pre>
+
+        <div class="metrics-strip" role="list">
+          <div class="metric-item" role="listitem">
+            <div class="metric-value" data-i18n="metrics.m1Val">Plain files on disk</div>
+            <div class="metric-label" data-i18n="metrics.m1Lbl">Uninstall anytime; services keep running</div>
+          </div>
+          <div class="metric-item" role="listitem">
+            <div class="metric-value" data-i18n="metrics.m2Val">Single binary</div>
+            <div class="metric-label" data-i18n="metrics.m2Lbl">No Postgres, Redis, or Python required</div>
+          </div>
+          <div class="metric-item" role="listitem">
+            <div class="metric-value" data-i18n="metrics.m3Val">20 MCP tools</div>
+            <div class="metric-label" data-i18n="metrics.m3Lbl">Scoped permissions &amp; human review queue</div>
+          </div>
+          <div class="metric-item" role="listitem">
+            <div class="metric-value" data-i18n="metrics.m4Val">Apache-2.0</div>
+            <div class="metric-label" data-i18n="metrics.m4Lbl">Open source, no cloud account or telemetry</div>
+          </div>
+        </div>
+
+        <!-- Interactive Showcase (all 6 screenshots) -->
+        <div id="showcase" class="showcase-wrap">
+          <div class="showcase-tabs" role="tablist" data-i18n-aria="showcase.tabsAria" aria-label="Keel interface screenshots">
+            <button class="showcase-tab" type="button" role="tab" data-slide="0" aria-selected="true" data-i18n="showcase.items.acme.label">Sites &amp; HTTPS</button>
+            <button class="showcase-tab" type="button" role="tab" data-slide="1" aria-selected="false" tabindex="-1" data-i18n="showcase.items.overview.label">Overview</button>
+            <button class="showcase-tab" type="button" role="tab" data-slide="2" aria-selected="false" tabindex="-1" data-i18n="showcase.items.drift.label">Drift &amp; Rollback</button>
+            <button class="showcase-tab" type="button" role="tab" data-slide="3" aria-selected="false" tabindex="-1" data-i18n="showcase.items.apps.label">App Catalog</button>
+            <button class="showcase-tab" type="button" role="tab" data-slide="4" aria-selected="false" tabindex="-1" data-i18n="showcase.items.plans.label">AI Proposals</button>
+            <button class="showcase-tab" type="button" role="tab" data-slide="5" aria-selected="false" tabindex="-1" data-i18n="showcase.items.mobile.label">Mobile</button>
+          </div>
+
+          <figure class="showcase-frame">
+            <div class="showcase-chrome">
+              <div class="showcase-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+              <div class="showcase-url" id="showcase-url">keel.local/#/sites · acme</div>
+              <button class="showcase-zoom-btn" id="showcase-zoom-btn" type="button" data-i18n-aria="showcase.zoomAria" aria-label="Open screenshot in lightbox">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
+                </svg>
+                <span data-i18n="showcase.zoom">Enlarge</span>
+              </button>
+            </div>
+            <div class="showcase-stage" id="showcase-stage">
+              <button class="showcase-nav-btn showcase-nav-prev" id="showcase-prev" type="button" data-i18n-aria="showcase.prevAria" aria-label="Previous screenshot">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m15 18-6-6 6-6"/>
+                </svg>
+              </button>
+              <img id="showcase-img" src="./assets/acme-card-ui.png" alt="Keel automatic HTTPS and Let's Encrypt certificate management screen" />
+              <button class="showcase-nav-btn showcase-nav-next" id="showcase-next" type="button" data-i18n-aria="showcase.nextAria" aria-label="Next screenshot">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m9 18 6-6-6-6"/>
+                </svg>
+              </button>
+            </div>
+            <figcaption class="showcase-caption-bar">
+              <span class="showcase-caption-text" id="showcase-caption">Manage reverse proxy sites and automate Let's Encrypt HTTP-01 and DNS-01 certificates.</span>
+              <span class="showcase-caption-meta">
+                <a class="showcase-doc-link" id="showcase-doc-link" href="docs.html#operations" data-i18n="showcase.openGuide">Read guide →</a>
+              </span>
+            </figcaption>
+          </figure>
+        </div>
       </div>
     </section>
 
-    <section id="mcp" class="section container">
-      <h2 data-i18n="mcpHeading">Connect Claude Code, Cursor, Codex, or Antigravity</h2>
-      <div class="code-card">
-        <div class="code-head">
-          <span>mcp.json (propose_only)</span>
-          <button class="btn-sm" type="button" data-copy='{"mcpServers":{"keel":{"command":"keel","args":["mcp","--data","./data","--scope","propose_only"]}}}'>Copy</button>
+    <!-- How Keel Works -->
+    <section id="how-it-works" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="arch.kicker">How It Works</span>
+          <h2 data-i18n="arch.heading">A safety layer between you, your agents, and real server files</h2>
+          <p class="section-desc" data-i18n="arch.desc">Keel never traps state inside a proprietary database. It writes standard configs you already know how to read and debug over SSH.</p>
         </div>
-        <pre><code>{
-  "mcpServers": {
-    "keel": {
-      "command": "keel",
-      "args": ["mcp", "--data", "./data", "--scope", "propose_only"]
-    }
-  }
-}</code></pre>
+
+        <div class="arch-panel">
+          <div class="arch-flow">
+            <div class="arch-node">
+              <div>
+                <div class="arch-node-step" data-i18n="arch.s1Step">01 · Entry</div>
+                <h3 data-i18n="arch.s1Title">Operators &amp; AI Agents</h3>
+                <p data-i18n="arch.s1Desc">Work through the browser console, the CLI, or your MCP coding assistant with explicit permission scopes.</p>
+              </div>
+              <ul class="arch-node-list" data-i18n-list="arch.s1List">
+                <li>Web console (cookie + CSRF)</li>
+                <li>CLI (keel serve / plan / doctor)</li>
+                <li>MCP (stdio or HTTP Bearer)</li>
+              </ul>
+            </div>
+
+            <div class="arch-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12h14m-5-5 5 5-5 5"/>
+              </svg>
+            </div>
+
+            <div class="arch-node arch-node-core">
+              <div>
+                <div class="arch-node-step" data-i18n="arch.s2Step">02 · Control Layer</div>
+                <h3 data-i18n="arch.s2Title">Validation, Vault &amp; Revisions</h3>
+                <p data-i18n="arch.s2Desc">Every change is checked before writing, secrets stay isolated from configs, and prior states are snapshotted.</p>
+              </div>
+              <ul class="arch-node-list" data-i18n-list="arch.s2List">
+                <li>Diff preview &amp; syntax check</li>
+                <li>Isolated 0600 secrets vault</li>
+                <li>Change queue &amp; LIFO rollback</li>
+              </ul>
+            </div>
+
+            <div class="arch-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12h14m-5-5 5 5-5 5"/>
+              </svg>
+            </div>
+
+            <div class="arch-node">
+              <div>
+                <div class="arch-node-step" data-i18n="arch.s3Step">03 · Disk State</div>
+                <h3 data-i18n="arch.s3Title">Plain Files &amp; Native Drivers</h3>
+                <p data-i18n="arch.s3Desc">Standard configs land directly on disk and reload real OS tools—or report dry-run mode honestly when absent.</p>
+              </div>
+              <ul class="arch-node-list" data-i18n-list="arch.s3List">
+                <li>Caddyfile / Nginx · Compose</li>
+                <li>nftables / ufw / iptables</li>
+                <li>sshd_config · cron · systemd</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="arch-guarantees">
+            <div class="arch-guarantee">
+              <span class="arch-guarantee-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v3m0 12v3M3 12h3m12 0h3"/>
+                  <circle cx="12" cy="12" r="5"/>
+                </svg>
+              </span>
+              <div class="arch-guarantee-body">
+                <h4 data-i18n="arch.g1Title">SHA-256 Drift Detection</h4>
+                <p data-i18n="arch.g1Desc">If you edit a config over SSH during an incident, Keel detects the mismatch instead of overwriting it. Review the diff and adopt or roll back.</p>
+              </div>
+            </div>
+            <div class="arch-guarantee">
+              <span class="arch-guarantee-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  <path d="M12 8v4l2.5 2"/>
+                </svg>
+              </span>
+              <div class="arch-guarantee-body">
+                <h4 data-i18n="arch.g2Title">60s Deadman Firewall Rollback</h4>
+                <p data-i18n="arch.g2Desc">Protected SSH and panel ports stay pinned, and a persisted 60-second Deadman timer automatically reverts unconfirmed firewall changes.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="arch-foot">
+            <span data-i18n="arch.footNote">Need the full data directory layout and mutation pipeline?</span>
+            <div class="arch-foot-links">
+              <a class="inline-link" href="docs.html#architecture" data-i18n="arch.linkArch">Architecture guide →</a>
+              <a class="inline-link" href="docs.html#security" data-i18n="arch.linkSec">Security model →</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head-row">
+          <div class="section-head">
+            <span class="section-kicker" data-i18n="features.kicker">Capabilities</span>
+            <h2 data-i18n="features.heading">Everyday server operations, kept clear and reversible</h2>
+            <p class="section-desc" data-i18n="features.desc">Everything a solo operator or small team needs to run production Linux servers—without fragile scripts or black-box abstractions.</p>
+          </div>
+          <div class="feature-filters" role="group" data-i18n-aria="features.filterAria" aria-label="Filter capabilities by category">
+            <button class="filter-btn" type="button" data-filter="all" aria-pressed="true" data-i18n="features.filters.all">All</button>
+            <button class="filter-btn" type="button" data-filter="infra" aria-pressed="false" data-i18n="features.filters.infra">Infrastructure</button>
+            <button class="filter-btn" type="button" data-filter="safety" aria-pressed="false" data-i18n="features.filters.safety">Safety &amp; Access</button>
+            <button class="filter-btn" type="button" data-filter="ai" aria-pressed="false" data-i18n="features.filters.ai">Automation &amp; AI</button>
+          </div>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card" data-category="infra">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>
+              </svg>
+            </div>
+            <h3 data-i18n="features.items.sites.title">Websites, Reverse Proxy &amp; HTTPS</h3>
+            <p data-i18n="features.items.sites.desc">Real Caddy and Nginx drivers with multi-upstream load balancing, redirects, IP allow/deny rules, basic auth, gzip, rate limiting, access log analytics, and Let's Encrypt v2 automation (HTTP-01 &amp; DNS-01 with Cloudflare).</p>
+            <a class="feature-link" href="docs.html#configuration" data-i18n="features.readGuide">Read guide →</a>
+          </article>
+
+          <article class="feature-card" data-category="infra">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3 3 7.5 12 12l9-4.5L12 3Z"/>
+                <path d="m3 12 9 4.5 9-4.5M3 16.5 12 21l9-4.5"/>
+              </svg>
+            </div>
+            <h3 data-i18n="features.items.apps.title">Containers, App Catalog &amp; Databases</h3>
+            <p data-i18n="features.items.apps.desc">Manage Docker Compose stacks, networks, volumes, and images. Convert docker run commands to Compose, deploy 24 offline bilingual templates, and inspect MySQL, MariaDB, PostgreSQL, Redis, and SQLite with a read-only default workbench and gzip dumps.</p>
+            <a class="feature-link" href="docs.html#getting-started" data-i18n="features.readGuide">Read guide →</a>
+          </article>
+
+          <article class="feature-card" data-category="safety">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                <path d="m9 12 2 2 4-4"/>
+              </svg>
+            </div>
+            <h3 data-i18n="features.items.security.title">SSH, Fail2ban &amp; Firewall Guardrails</h3>
+            <p data-i18n="features.items.security.desc">Edit sshd_config with backup and sshd -t validation, manage authorized_keys, inspect active sessions and Fail2ban bans, edit /etc/hosts, and apply nftables/ufw/iptables rules with protected ports and 60s Deadman rollback.</p>
+            <a class="feature-link" href="docs.html#security" data-i18n="features.readGuide">Read guide →</a>
+          </article>
+
+          <article class="feature-card" data-category="safety">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/>
+              </svg>
+            </div>
+            <h3 data-i18n="features.items.files.title">Files, Terminal &amp; Encrypted Backups</h3>
+            <p data-i18n="features.items.files.desc">Batch file operations with .keel-trash soft delete, safe archive extraction, and SSRF-guarded URL downloads. Opt-in web terminal with saved snippets, plus streaming AES-256-GCM (KEELENC2) backups with integrity checks and restore previews.</p>
+            <a class="feature-link" href="docs.html#operations" data-i18n="features.readGuide">Read guide →</a>
+          </article>
+
+          <article class="feature-card" data-category="ai">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 12h4l3-7 4 14 3-7h4"/>
+              </svg>
+            </div>
+            <h3 data-i18n="features.items.ops.title">Monitoring, Cron &amp; Alerts</h3>
+            <p data-i18n="features.items.ops.desc">Track CPU, memory, disk, network, processes, and OS updates (apt/dnf/apk). Inspect live TLS expiry, schedule 6 cron task types (shell, site/DB backups, URL check, log cleanup, SSL renewal), and alert via Webhook, Slack, Discord, or Telegram.</p>
+            <a class="feature-link" href="docs.html#operations" data-i18n="features.readGuide">Read guide →</a>
+          </article>
+
+          <article class="feature-card" data-category="ai">
+            <div class="feature-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m7 8-4 4 4 4M17 8l4 4-4 4M14 4l-4 16"/>
+              </svg>
+            </div>
+            <h3 data-i18n="features.items.mcp.title">AI Proposals &amp; Scoped MCP Access</h3>
+            <p data-i18n="features.items.mcp.desc">Connect Claude Code, Cursor, Codex, or Antigravity over stdio or HTTP. Give agents read-only visibility or propose_only access to draft diffs and multi-step change plans with 24h TTL and LIFO rollback—never blind root shell execution.</p>
+            <a class="feature-link" href="docs.html#mcp" data-i18n="features.readGuide">Read guide →</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Comparison -->
+    <section id="compare" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="compare.kicker">Comparison</span>
+          <h2 data-i18n="compare.heading">How Keel compares to traditional panels</h2>
+          <p class="section-desc" data-i18n="compare.desc">Built for people who still care about SSH access, clean filesystems, and understanding what is actually running on their host.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col" data-i18n="compare.colDim">Area</th>
+                <th scope="col" data-i18n="compare.colLegacy">Traditional / Heavy Panels</th>
+                <th scope="col" class="is-keel" data-i18n="compare.colKeel">Keel</th>
+              </tr>
+            </thead>
+            <tbody id="compare-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="specs-note">
+          <span data-i18n="compare.specsNote">Specs: Go 1.23+ static binary (Linux amd64/arm64/armv7 &amp; macOS amd64/arm64) · 0 third-party dependencies · 127.5 KiB gzipped embedded web assets.</span>
+          <a class="inline-link" href="docs.html#architecture" data-i18n="compare.specsLink">View architecture &amp; specs →</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start -->
+    <section id="quickstart" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="quickstart.kicker">Quick Start</span>
+          <h2 data-i18n="quickstart.heading">Up and running in under a minute</h2>
+          <p class="section-desc" data-i18n="quickstart.desc">Starts bound to 127.0.0.1:8090 by default with no weak preset password. Reach it remotely over SSH tunnel, Tailscale, WireGuard, or a TLS reverse proxy.</p>
+        </div>
+
+        <div class="quickstart-grid">
+          <div class="code-card">
+            <div class="code-head">
+              <div class="code-tabs" role="tablist" data-i18n-aria="quickstart.tabsAria" aria-label="Installation methods">
+                <button class="code-tab" type="button" role="tab" data-qs-tab="script" aria-selected="true" data-i18n="quickstart.tabs.script">Install Script</button>
+                <button class="code-tab" type="button" role="tab" data-qs-tab="source" aria-selected="false" tabindex="-1" data-i18n="quickstart.tabs.source">Build from Source</button>
+                <button class="code-tab" type="button" role="tab" data-qs-tab="docker" aria-selected="false" tabindex="-1" data-i18n="quickstart.tabs.docker">Docker Compose</button>
+                <button class="code-tab" type="button" role="tab" data-qs-tab="systemd" aria-selected="false" tabindex="-1" data-i18n="quickstart.tabs.systemd">Systemd</button>
+              </div>
+              <button class="btn-sm" id="qs-copy-btn" type="button" data-i18n="quickstart.copy">Copy</button>
+            </div>
+            <div class="code-body">
+              <span class="sr-only" id="qs-title">install.sh</span>
+              <pre><code id="qs-code"></code></pre>
+            </div>
+            <div class="code-note">
+              <span id="qs-note"></span>
+              <a class="inline-link" href="docs.html#getting-started" data-i18n="quickstart.docLink">Full installation guide →</a>
+            </div>
+          </div>
+
+          <aside class="qs-steps">
+            <h3 data-i18n="quickstart.stepsTitle">First 3 steps after install</h3>
+            <div class="qs-step">
+              <span class="qs-step-num" aria-hidden="true">1</span>
+              <div class="qs-step-body">
+                <strong data-i18n="quickstart.step1Title">Run host diagnostics</strong>
+                <span data-i18n="quickstart.step1Desc">Check which drivers (Caddy, Nginx, Docker, nftables, ufw) and permissions are available.</span>
+              </div>
+            </div>
+            <div class="qs-step">
+              <span class="qs-step-num" aria-hidden="true">2</span>
+              <div class="qs-step-body">
+                <strong data-i18n="quickstart.step2Title">Create your admin account</strong>
+                <span data-i18n="quickstart.step2Desc">Open http://127.0.0.1:8090. Non-loopback binds require KEEL_SETUP_TOKEN for first-run setup.</span>
+              </div>
+            </div>
+            <div class="qs-step">
+              <span class="qs-step-num" aria-hidden="true">3</span>
+              <div class="qs-step-body">
+                <strong data-i18n="quickstart.step3Title">Put HTTPS in front</strong>
+                <span data-i18n="quickstart.step3Desc">Bind remotely only behind a TLS reverse proxy or private VPN. See the configuration guide for Caddy and Nginx snippets.</span>
+              </div>
+            </div>
+            <a class="inline-link" href="docs.html#configuration" data-i18n="quickstart.configLink">Reverse proxy config →</a>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- MCP Integration -->
+    <section id="mcp" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="mcp.kicker">AI / MCP Integration</span>
+          <h2 data-i18n="mcp.heading">Let agents inspect and propose—you approve</h2>
+          <p class="section-desc" data-i18n="mcp.desc">Connect Claude Code, Cursor, Codex, or Antigravity using standard MCP transports. Unauthorized tools are hidden automatically and every privileged read or write is audit-logged.</p>
+        </div>
+
+        <div class="mcp-grid">
+          <div>
+            <div class="mcp-controls">
+              <span class="sr-only" data-i18n="mcp.scopeLabel">Scope:</span>
+              <div class="scope-toggle" role="group" data-i18n-aria="mcp.scopesAria" aria-label="MCP token permission scope">
+                <button class="scope-btn" type="button" data-mcp-scope="read_only" aria-pressed="false">read_only</button>
+                <button class="scope-btn" type="button" data-mcp-scope="read_sensitive" aria-pressed="false">read_sensitive</button>
+                <button class="scope-btn" type="button" data-mcp-scope="propose_only" aria-pressed="true">propose_only</button>
+                <button class="scope-btn" type="button" data-mcp-scope="operator" aria-pressed="false">operator</button>
+              </div>
+            </div>
+
+            <div class="code-card">
+              <div class="code-head">
+                <div class="code-tabs" role="tablist" data-i18n-aria="mcp.clientsAria" aria-label="MCP client configuration">
+                  <button class="code-tab" type="button" role="tab" data-mcp-client="claude" aria-selected="true">Claude Code</button>
+                  <button class="code-tab" type="button" role="tab" data-mcp-client="cursor" aria-selected="false" tabindex="-1">Cursor</button>
+                  <button class="code-tab" type="button" role="tab" data-mcp-client="codex" aria-selected="false" tabindex="-1">Codex</button>
+                  <button class="code-tab" type="button" role="tab" data-mcp-client="antigravity" aria-selected="false" tabindex="-1">Antigravity</button>
+                  <button class="code-tab" type="button" role="tab" data-mcp-client="http" aria-selected="false" tabindex="-1">HTTP</button>
+                </div>
+                <button class="btn-sm" id="mcp-copy-btn" type="button" data-copy-context="mcp" data-i18n="mcp.copy">Copy</button>
+              </div>
+              <div class="code-body">
+                <span class="sr-only" id="mcp-title">Terminal (Claude Code)</span>
+                <pre><code id="mcp-code"></code></pre>
+              </div>
+              <div class="code-note">
+                <span id="mcp-note"></span>
+              </div>
+            </div>
+
+            <p class="scope-desc" id="mcp-scope-desc"></p>
+          </div>
+
+          <aside class="mcp-summary">
+            <h3 data-i18n="mcp.summaryTitle">Included in the MCP server</h3>
+            <div class="mcp-stats">
+              <div class="mcp-stat">
+                <strong>20</strong>
+                <span data-i18n="mcp.statTools">Grouped tools</span>
+              </div>
+              <div class="mcp-stat">
+                <strong>6</strong>
+                <span data-i18n="mcp.statResources">Static resources</span>
+              </div>
+              <div class="mcp-stat">
+                <strong>4</strong>
+                <span data-i18n="mcp.statTemplates">URI templates</span>
+              </div>
+              <div class="mcp-stat">
+                <strong>6</strong>
+                <span data-i18n="mcp.statPrompts">Operator prompts</span>
+              </div>
+            </div>
+            <ul class="mcp-points" id="mcp-points"></ul>
+            <a class="btn" href="docs.html#mcp" data-i18n="mcp.docLink">Read full MCP guide →</a>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section id="faq" class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker" data-i18n="faq.kicker">FAQ</span>
+          <h2 data-i18n="faq.heading">Common questions</h2>
+        </div>
+        <div class="faq-list" id="faq-list"></div>
+      </div>
+    </section>
+
+    <!-- Bottom CTA -->
+    <section class="section">
+      <div class="container">
+        <div class="cta-band">
+          <div>
+            <h2 data-i18n="cta.heading">Ready to try a calmer way to manage servers?</h2>
+            <p data-i18n="cta.desc">Install in under a minute, seed demo data to explore locally, or read the full documentation right here on the site.</p>
+          </div>
+          <div class="cta-band-actions">
+            <a class="btn btn-primary" href="#quickstart" data-i18n="cta.primary">Quick Start</a>
+            <a class="btn" href="./docs.html" data-i18n="cta.secondary">Browse Docs →</a>
+          </div>
+        </div>
       </div>
     </section>
   </main>
 
-  <footer class="footer container">
-    <span>Keel v1.1.2 · Apache License 2.0</span>
-    <div class="links">
-      <a href="https://github.com/Bistutu/keel/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noreferrer">Architecture</a>
-      <a href="https://github.com/Bistutu/keel/blob/main/docs/API.md" target="_blank" rel="noreferrer">API</a>
-      <a href="https://github.com/Bistutu/keel/blob/main/docs/MCP.md" target="_blank" rel="noreferrer">MCP</a>
-      <a href="https://github.com/Bistutu/keel/blob/main/docs/SECURITY.md" target="_blank" rel="noreferrer">Security</a>
-      <a href="https://github.com/Bistutu/keel/releases" target="_blank" rel="noreferrer">Releases</a>
+  <!-- Structured Footer -->
+  <footer class="footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="#top">
+            <img src="./assets/logo.svg" width="24" height="24" alt="Keel logo" />
+            <span>Keel</span>
+          </a>
+          <p data-i18n="footer.tagline">Transparent, reversible server control for operators and AI agents—stored as plain files on disk.</p>
+          <div class="footer-meta" data-i18n="footer.meta">Keel 1.1.2 · Apache License 2.0</div>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="footer.colProduct">Product</h3>
+          <ul>
+            <li><a href="#features" data-i18n="nav.features">Features</a></li>
+            <li><a href="#showcase" data-i18n="nav.showcase">Screenshots</a></li>
+            <li><a href="#compare" data-i18n="nav.compare">Compare</a></li>
+            <li><a href="#quickstart" data-i18n="nav.quickstart">Quick Start</a></li>
+            <li><a href="#mcp" data-i18n="nav.mcp">MCP</a></li>
+            <li><a href="#faq" data-i18n="faq.kicker">FAQ</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="footer.colDocs">Documentation</h3>
+          <ul>
+            <li><a href="./docs.html" data-i18n="footer.docHome">Docs Overview</a></li>
+            <li><a href="docs.html#getting-started" data-i18n="footer.docStart">Getting Started</a></li>
+            <li><a href="docs.html#configuration" data-i18n="footer.docConfig">Configuration</a></li>
+            <li><a href="docs.html#architecture" data-i18n="footer.docArch">Architecture</a></li>
+            <li><a href="docs.html#api" data-i18n="footer.docApi">HTTP API</a></li>
+            <li><a href="docs.html#mcp" data-i18n="footer.docMcp">MCP Guide</a></li>
+            <li><a href="docs.html#security" data-i18n="footer.docSec">Security</a></li>
+            <li><a href="docs.html#operations" data-i18n="footer.docOps">Operations</a></li>
+            <li><a href="docs.html#troubleshooting" data-i18n="footer.docTrouble">Troubleshooting</a></li>
+            <li><a href="docs.html#changelog" data-i18n="footer.docChangelog">Changelog</a></li>
+          </ul>
+        </div>
+
+        <div class="footer-col">
+          <h3 data-i18n="footer.colProject">Project</h3>
+          <ul>
+            <li><a href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer" data-i18n="footer.projRepo">GitHub Repository</a></li>
+            <li><a href="https://github.com/Bistutu/keel/releases" target="_blank" rel="noreferrer" data-i18n="footer.projReleases">Releases</a></li>
+            <li><a href="https://github.com/Bistutu/keel/issues" target="_blank" rel="noreferrer" data-i18n="footer.projIssues">Issues</a></li>
+            <li><a href="https://github.com/Bistutu/keel/blob/main/SECURITY.md" target="_blank" rel="noreferrer" data-i18n="footer.projSecurity">Security Policy</a></li>
+            <li><a href="https://github.com/Bistutu/keel/blob/main/LICENSE" target="_blank" rel="noreferrer" data-i18n="footer.projLicense">License (Apache-2.0)</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span data-i18n="footer.bottomLeft">© Keel Contributors · Released under Apache-2.0.</span>
+        <span data-i18n="footer.bottomRight">Zero external runtime CDNs · English / 中文</span>
+      </div>
     </div>
   </footer>
 
+  <!-- Lightbox Modal -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-caption" hidden>
+    <div class="lightbox-backdrop" id="lightbox-backdrop"></div>
+    <div class="lightbox-dialog">
+      <div class="lightbox-stage">
+        <img class="lightbox-img" id="lightbox-img" src="./assets/acme-card-ui.png" alt="" />
+      </div>
+      <div class="lightbox-bar">
+        <span class="lightbox-caption" id="lightbox-caption"></span>
+        <div class="lightbox-controls">
+          <span class="lightbox-counter" id="lightbox-counter">1 / 6</span>
+          <button class="lightbox-btn" id="lightbox-prev" type="button" data-i18n-aria="showcase.prevAria" aria-label="Previous screenshot">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m15 18-6-6 6-6"/>
+            </svg>
+          </button>
+          <button class="lightbox-btn" id="lightbox-next" type="button" data-i18n-aria="showcase.nextAria" aria-label="Next screenshot">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m9 18 6-6-6-6"/>
+            </svg>
+          </button>
+          <button class="lightbox-btn" id="lightbox-close" type="button" data-i18n-aria="showcase.closeAria" aria-label="Close lightbox">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M18 6 6 18M6 6l12 12"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./i18n.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

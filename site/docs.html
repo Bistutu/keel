@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Keel Documentation</title>
+  <meta name="description" content="Official documentation for Keel — installation, configuration, CLI flags, HTTP API, MCP integration, security model, operations runbook, and troubleshooting." />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="Keel Documentation" />
+  <meta property="og:description" content="Installation, CLI and environment reference, HTTP API, MCP integration, security model, operations runbook, and troubleshooting for Keel." />
+  <meta property="og:image" content="https://bistutu.github.io/keel/assets/overview-light.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('keel-site-theme');
+        if (t !== 'light' && t !== 'dark') {
+          t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.dataset.theme = t;
+        var l = localStorage.getItem('keel-site-lang');
+        if (l === 'zh' || (!l && (navigator.language || '').toLowerCase().indexOf('zh') === 0)) {
+          document.documentElement.lang = 'zh-CN';
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./style.css" />
+  <link rel="stylesheet" href="./docs.css" />
+</head>
+<body class="docs-body">
+  <a id="skip-link" class="skip-link" href="#docs-main">Skip to content</a>
+
+  <header class="nav">
+    <div class="container nav-inner docs-nav-inner">
+      <div class="nav-left">
+        <a class="brand" href="./index.html">
+          <img src="./assets/logo.svg" width="26" height="26" alt="Keel logo" />
+          <span>Keel</span>
+        </a>
+        <nav class="nav-links docs-nav-links" aria-label="Primary">
+          <a id="nav-home" href="./index.html">Home</a>
+          <a id="nav-docs" href="./docs.html" aria-current="page">Docs</a>
+        </nav>
+      </div>
+
+      <div class="nav-actions">
+        <button class="docs-menu-btn" id="docs-menu-btn" type="button" aria-controls="docs-sidebar" aria-expanded="false" aria-label="Browse docs">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <path d="M2 4h12M2 8h12M2 12h12" />
+          </svg>
+          <span id="docs-menu-label">Browse docs</span>
+        </button>
+
+        <button class="docs-search-trigger" id="nav-search-btn" type="button" aria-label="Search documentation">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.5" />
+            <path d="m10.5 10.5 3 3" />
+          </svg>
+          <span id="nav-search-text">Search</span>
+          <kbd class="docs-search-kbd" id="nav-search-kbd">⌘K</kbd>
+        </button>
+
+        <a class="btn-icon" id="nav-github" href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer">GitHub</a>
+        <button class="btn-icon" id="lang-btn" type="button">中文</button>
+        <button class="btn-icon" id="theme-btn" type="button" aria-label="Toggle light/dark theme">
+          <svg class="icon-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.2 10.2A5.5 5.5 0 0 1 5.8 2.8a5.5 5.5 0 1 0 7.4 7.4Z" />
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="2.8" />
+            <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="docs-backdrop" id="docs-backdrop" hidden></div>
+
+  <div class="docs-shell">
+    <aside class="docs-sidebar" id="docs-sidebar" aria-label="Documentation navigation">
+      <div class="docs-search-box">
+        <svg class="docs-search-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" />
+          <path d="m10.5 10.5 3 3" />
+        </svg>
+        <input
+          id="docs-search"
+          class="docs-search-input"
+          type="search"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Search docs..."
+          aria-label="Search docs..."
+        />
+        <button id="docs-search-clear" class="docs-search-clear" type="button" hidden aria-label="Clear search">×</button>
+      </div>
+
+      <div id="docs-search-results" class="docs-search-results" role="region" aria-live="polite" hidden></div>
+      <nav id="docs-nav-tree" aria-label="Documentation sections"></nav>
+    </aside>
+
+    <main id="docs-main" class="docs-main" tabindex="-1">
+      <div class="docs-content-wrap">
+        <nav id="docs-breadcrumb" class="docs-breadcrumb" aria-label="Breadcrumb"></nav>
+        <div id="docs-meta-bar" class="docs-meta-bar"></div>
+
+        <details id="docs-mobile-toc" class="docs-mobile-toc" hidden>
+          <summary id="docs-mobile-toc-summary">On this page</summary>
+          <ul id="docs-mobile-toc-list" class="toc-list"></ul>
+        </details>
+
+        <article id="docs-article" class="doc-prose"></article>
+
+        <nav id="docs-pager" class="docs-pager" aria-label="Previous and next pages"></nav>
+      </div>
+    </main>
+
+    <aside class="docs-toc" aria-label="On this page">
+      <h2 id="docs-toc-title" class="docs-toc-title">On this page</h2>
+      <ul id="docs-toc-list" class="toc-list"></ul>
+      <button id="docs-back-top" class="docs-back-top" type="button">↑ Back to top</button>
+    </aside>
+  </div>
+
+  <footer class="docs-footer">
+    <div class="docs-footer-inner">
+      <span id="footer-copy">Keel · Apache License 2.0</span>
+      <div class="docs-footer-links">
+        <a id="footer-home" href="./index.html">Home</a>
+        <a id="footer-repo" href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer">GitHub Repository</a>
+        <a id="footer-releases" href="https://github.com/Bistutu/keel/releases" target="_blank" rel="noreferrer">Releases</a>
+        <a id="footer-issues" href="https://github.com/Bistutu/keel/issues" target="_blank" rel="noreferrer">Issues</a>
+      </div>
+    </div>
+  </footer>
+
+  <div id="docs-lightbox" class="lightbox" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="docs-lightbox-caption" hidden>
+    <div class="lightbox-backdrop"></div>
+    <div class="lightbox-dialog">
+      <div class="lightbox-stage">
+        <img id="docs-lightbox-img" class="lightbox-img" src="" alt="" />
+      </div>
+      <div class="lightbox-bar">
+        <div id="docs-lightbox-caption" class="lightbox-caption"></div>
+        <div class="lightbox-controls">
+          <button id="docs-lightbox-close" class="lightbox-btn" type="button" aria-label="Close image preview">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./docs-data.js"></script>
+  <script src="./docs.js"></script>
+</body>
+</html>
