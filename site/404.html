@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Page not found — Keel</title>
+  <meta name="description" content="The requested page could not be found on the Keel documentation and project site." />
+  <meta name="robots" content="noindex" />
+  <meta name="theme-color" content="#fbfcfd" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)" />
+  <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('keel-site-theme');
+        if (t !== 'light' && t !== 'dark') {
+          t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.dataset.theme = t;
+        var l = localStorage.getItem('keel-site-lang');
+        if (l === 'zh' || (!l && (navigator.language || '').toLowerCase().indexOf('zh') === 0)) {
+          document.documentElement.lang = 'zh-CN';
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body data-page="404">
+  <header class="nav">
+    <div class="container nav-inner">
+      <div class="nav-left">
+        <a class="brand" href="./index.html" aria-label="Keel home">
+          <img src="./assets/logo.svg" width="26" height="26" alt="Keel logo" />
+          <span>Keel</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary navigation">
+          <a href="./index.html#features" data-i18n="nav.features">Features</a>
+          <a href="./index.html#quickstart" data-i18n="nav.quickstart">Quick Start</a>
+          <a href="./index.html#mcp" data-i18n="nav.mcp">MCP</a>
+          <a href="./docs.html" data-i18n="nav.docs">Docs</a>
+        </nav>
+      </div>
+      <div class="nav-actions">
+        <button class="btn-icon" type="button" data-action="toggle-lang" data-i18n="nav.langToggle" data-i18n-aria="nav.langAria" aria-label="Switch language to Chinese">中文</button>
+        <button class="btn-icon" type="button" data-action="toggle-theme" data-i18n-aria="nav.themeAria" aria-label="Toggle light and dark theme">
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="not-found container">
+    <div class="not-found-inner">
+      <div class="not-found-code" data-i18n="notFound.code">404</div>
+      <h1 data-i18n="notFound.title">Page not found</h1>
+      <p data-i18n="notFound.desc">The link you followed may be outdated or moved. Head back to the home page or browse the built-in documentation.</p>
+      <div class="cta-row">
+        <a class="btn btn-primary" href="./index.html" data-i18n="notFound.home">Back to Home</a>
+        <a class="btn" href="./docs.html" data-i18n="notFound.docs">Open Docs</a>
+      </div>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span data-i18n="footer.bottomLeft">© Keel Contributors · Released under Apache-2.0.</span>
+        <span data-i18n="footer.bottomRight">Zero external runtime CDNs · English / 中文</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./i18n.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>
