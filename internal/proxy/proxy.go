@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -96,18 +97,26 @@ func (nginxDriver) Validate(ctx context.Context, cfgPath string) error {
 	}
 	target := cfgPath
 	if !strings.Contains(string(raw), "events") {
-		tmp, tErr := os.CreateTemp("", "keel-nginx-test-*.conf")
-		if tErr != nil {
-			return tErr
+		tmpDir, dErr := os.MkdirTemp("", "keel-nginx-test-*")
+		if dErr != nil {
+			return dErr
 		}
-		defer os.Remove(tmp.Name())
-		wrapped := "events {}\nhttp {\n" + string(raw) + "\n}\n"
-		if _, wErr := tmp.WriteString(wrapped); wErr != nil {
-			_ = tmp.Close()
+		defer os.RemoveAll(tmpDir)
+		cfgFile := filepath.Join(tmpDir, "nginx.conf")
+		pidFile := filepath.Join(tmpDir, "nginx.pid")
+		errLog := filepath.Join(tmpDir, "error.log")
+		wrapped := fmt.Sprintf(
+			"pid %q;\nerror_log %q;\nevents {}\nhttp {\n    access_log off;\n    client_body_temp_path %q;\n    proxy_temp_path %q;\n%s\n}\n",
+			pidFile,
+			errLog,
+			tmpDir,
+			tmpDir,
+			string(raw),
+		)
+		if wErr := os.WriteFile(cfgFile, []byte(wrapped), 0o600); wErr != nil {
 			return wErr
 		}
-		_ = tmp.Close()
-		target = tmp.Name()
+		target = cfgFile
 	}
 	rctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
