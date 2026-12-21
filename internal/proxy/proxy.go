@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -89,6 +90,41 @@ func (nginxDriver) Available() bool {
 	_, err := exec.LookPath("nginx")
 	return err == nil
 }
+
+var (
+	nginxListenPortRe = regexp.MustCompile(`(?m)^(\s*listen\s+)(?:(?:\[::\]|0\.0\.0\.0|127\.0\.0\.1):)?(\d+)((?:\s+[^;]*)?;)`)
+	nginxTempOnce     sync.Once
+	nginxTempMods     []string
+)
+
+func nginxTempPathDirectives(tmpDir string) string {
+	nginxTempOnce.Do(func() {
+		out, err := exec.Command("nginx", "-V").CombinedOutput()
+		info := string(out)
+		if err != nil {
+			info = ""
+		}
+		nginxTempMods = []string{"client_body_temp_path", "proxy_temp_path"}
+		for _, opt := range []struct {
+			flag string
+			dir  string
+		}{
+			{"--without-http_fastcgi_module", "fastcgi_temp_path"},
+			{"--without-http_uwsgi_module", "uwsgi_temp_path"},
+			{"--without-http_scgi_module", "scgi_temp_path"},
+		} {
+			if !strings.Contains(info, opt.flag) {
+				nginxTempMods = append(nginxTempMods, opt.dir)
+			}
+		}
+	})
+	var sb strings.Builder
+	for _, dir := range nginxTempMods {
+		fmt.Fprintf(&sb, "    %s %q;\n", dir, tmpDir)
+	}
+	return sb.String()
+}
+
 func (nginxDriver) Validate(ctx context.Context, cfgPath string) error {
 	// Wrap single server block snippets inside a minimal events/http harness.
 	raw, err := os.ReadFile(cfgPath)
@@ -97,7 +133,7 @@ func (nginxDriver) Validate(ctx context.Context, cfgPath string) error {
 	}
 	target := cfgPath
 	if !strings.Contains(string(raw), "events") {
-		tmpDir, dErr := os.MkdirTemp("", "keel-nginx-test-*")
+		tmpDir, dErr := os.MkdirTemp("", "kn-*")
 		if dErr != nil {
 			return dErr
 		}
@@ -105,13 +141,27 @@ func (nginxDriver) Validate(ctx context.Context, cfgPath string) error {
 		cfgFile := filepath.Join(tmpDir, "nginx.conf")
 		pidFile := filepath.Join(tmpDir, "nginx.pid")
 		errLog := filepath.Join(tmpDir, "error.log")
+		// Bind syntax-check listeners to temp unix sockets so non-root runs
+		// and live hosts with :80/:443 already bound don't fail on EACCES/EADDRINUSE.
+		sockIdx := 0
+		body := nginxListenPortRe.ReplaceAllStringFunc(string(raw), func(m string) string {
+			sub := nginxListenPortRe.FindStringSubmatch(m)
+			if len(sub) != 4 {
+				return m
+			}
+			port, pErr := strconv.Atoi(sub[2])
+			if pErr != nil || port <= 0 || port >= 1024 {
+				return m
+			}
+			sockIdx++
+			return fmt.Sprintf("%sunix:%s/l%d.sock%s", sub[1], tmpDir, sockIdx, sub[3])
+		})
 		wrapped := fmt.Sprintf(
-			"pid %q;\nerror_log %q;\nevents {}\nhttp {\n    access_log off;\n    client_body_temp_path %q;\n    proxy_temp_path %q;\n%s\n}\n",
+			"pid %q;\nerror_log %q;\nevents {}\nhttp {\n    access_log off;\n%s%s\n}\n",
 			pidFile,
 			errLog,
-			tmpDir,
-			tmpDir,
-			string(raw),
+			nginxTempPathDirectives(tmpDir),
+			body,
 		)
 		if wErr := os.WriteFile(cfgFile, []byte(wrapped), 0o600); wErr != nil {
 			return wErr
