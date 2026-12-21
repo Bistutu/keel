@@ -8,6 +8,71 @@ import { icon } from '../icons.js';
 
 const QUICK_CMDS = ['uptime', 'df -h', 'uname -a', 'whoami', 'ls -la', 'git status'];
 const HIST_KEY = 'keel_term_hist';
+const XTERM_CSS_URL = '/vendor/xterm/xterm.css?v=6.0.0';
+const XTERM_JS_URL = '/vendor/xterm/xterm.js?v=6.0.0';
+const XTERM_FIT_URL = '/vendor/xterm/addon-fit.js?v=0.11.0';
+
+let xtermLoadPromise = null;
+
+function hasXtermReady() {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.Terminal === 'function' &&
+    Boolean(window.FitAddon && typeof window.FitAddon.FitAddon === 'function')
+  );
+}
+
+function loadScriptOnce(src, markerAttr) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[${markerAttr}="1"]`);
+    if (existing) {
+      if (existing.dataset.loaded === '1') {
+        resolve();
+        return;
+      }
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener('error', () => reject(new Error(`failed to load ${src}`)), { once: true });
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    script.setAttribute(markerAttr, '1');
+    script.addEventListener('load', () => {
+      script.dataset.loaded = '1';
+      resolve();
+    }, { once: true });
+    script.addEventListener('error', () => {
+      script.remove();
+      reject(new Error(`failed to load ${src}`));
+    }, { once: true });
+    document.head.appendChild(script);
+  });
+}
+
+function ensureXtermLoaded() {
+  if (hasXtermReady()) return Promise.resolve(true);
+  if (xtermLoadPromise) return xtermLoadPromise;
+  xtermLoadPromise = (async () => {
+    if (!document.querySelector('link[data-keel-xterm-css="1"]')) {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = XTERM_CSS_URL;
+      link.setAttribute('data-keel-xterm-css', '1');
+      document.head.appendChild(link);
+    }
+    await loadScriptOnce(XTERM_JS_URL, 'data-keel-xterm-js');
+    await loadScriptOnce(XTERM_FIT_URL, 'data-keel-xterm-fit');
+    if (!hasXtermReady()) {
+      throw new Error('xterm globals missing after load');
+    }
+    return true;
+  })().catch(() => {
+    xtermLoadPromise = null;
+    return false;
+  });
+  return xtermLoadPromise;
+}
 
 function clampResize(cols, rows) {
   const c = Math.max(1, Math.min(500, Math.round(Number(cols) || 80)));
@@ -282,8 +347,19 @@ export async function mount(el, ctx) {
       return;
     }
 
-    const hasXterm = typeof window.Terminal === 'function' && window.FitAddon && typeof window.FitAddon.FitAddon === 'function';
+    let xtermReady = hasXtermReady();
+    if (!xtermReady) {
+      body.innerHTML = `<div class="card"><div class="card-body"><div class="subtle text-sm">${esc(t('loading'))}</div></div></div>`;
+      void ensureXtermLoaded().then((ok) => {
+        if (ctx.scope.signal.aborted || mode !== 'pty') return;
+        mountPTY(body, ok);
+      });
+      return;
+    }
+    mountPTY(body, true);
+  };
 
+  const mountPTY = (body, hasXterm) => {
     if (hasXterm) {
       body.innerHTML = `
         <div class="card">

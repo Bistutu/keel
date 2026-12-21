@@ -313,6 +313,130 @@ function renderNotifPopover() {
 }
 
 let notifVisHandler = null;
+let eventsES = null;
+let eventsVisHandler = null;
+let eventsConsecErrors = 0;
+let eventsLive = false;
+const EVENT_FALLBACK_THRESHOLD = 3;
+const liveMetricListeners = new Set();
+
+function subscribeLiveMetric(fn) {
+  if (typeof fn !== 'function') return () => {};
+  liveMetricListeners.add(fn);
+  return () => liveMetricListeners.delete(fn);
+}
+
+function applyEventsState(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  setConnStatus(true);
+  const prevCounts = store.get('counts') || {};
+  const nextCounts = {
+    ...prevCounts,
+    ...(payload.counts && typeof payload.counts === 'object' ? payload.counts : {}),
+    active_alerts: Number(payload.alerts_firing) || 0,
+  };
+  store.set({ counts: nextCounts });
+  if (payload.deadman) setDeadman(payload.deadman);
+  updateNavBadges();
+  if (notifOpen) renderNotifPopover();
+}
+
+function closeEventsSocket() {
+  if (eventsES) {
+    eventsES.close();
+    eventsES = null;
+  }
+  eventsLive = false;
+}
+
+function openEventsSocket() {
+  closeEventsSocket();
+  if (!store.get('auth')?.authenticated) return;
+  if (typeof EventSource !== 'function') return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  try {
+    const es = new EventSource('/api/v1/events');
+    eventsES = es;
+    es.onopen = () => {
+      if (eventsES !== es) return;
+      eventsConsecErrors = 0;
+      eventsLive = true;
+      setConnStatus(true);
+    };
+    es.addEventListener('snapshot', (ev) => {
+      if (eventsES !== es) return;
+      eventsConsecErrors = 0;
+      eventsLive = true;
+      try {
+        const data = JSON.parse(ev.data);
+        applyEventsState(data);
+        if (data?.metric) {
+          for (const fn of [...liveMetricListeners]) {
+            try { fn(data.metric); } catch { /* isolate listener */ }
+          }
+        }
+      } catch { /* ignore malformed frame */ }
+    });
+    es.addEventListener('state', (ev) => {
+      if (eventsES !== es) return;
+      eventsConsecErrors = 0;
+      eventsLive = true;
+      try {
+        applyEventsState(JSON.parse(ev.data));
+      } catch { /* ignore malformed frame */ }
+    });
+    es.addEventListener('metric', (ev) => {
+      if (eventsES !== es) return;
+      eventsConsecErrors = 0;
+      eventsLive = true;
+      try {
+        const metric = JSON.parse(ev.data);
+        for (const fn of [...liveMetricListeners]) {
+          try { fn(metric); } catch { /* isolate listener */ }
+        }
+      } catch { /* ignore malformed frame */ }
+    });
+    es.addEventListener('overflow', () => {
+      if (eventsES !== es) return;
+      void hydrateMeta({ skipOverview: true });
+    });
+    es.onerror = () => {
+      if (eventsES !== es) return;
+      eventsLive = false;
+      eventsConsecErrors++;
+      if (eventsConsecErrors >= EVENT_FALLBACK_THRESHOLD) {
+        closeEventsSocket();
+      }
+    };
+  } catch {
+    eventsLive = false;
+  }
+}
+
+function stopEventsStream() {
+  closeEventsSocket();
+  eventsConsecErrors = 0;
+  if (eventsVisHandler && typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', eventsVisHandler);
+    eventsVisHandler = null;
+  }
+}
+
+function startEventsStream() {
+  stopEventsStream();
+  openEventsSocket();
+  if (typeof document !== 'undefined') {
+    eventsVisHandler = () => {
+      if (document.hidden) {
+        closeEventsSocket();
+      } else {
+        eventsConsecErrors = 0;
+        openEventsSocket();
+      }
+    };
+    document.addEventListener('visibilitychange', eventsVisHandler);
+  }
+}
 
 function stopNotifPoller() {
   if (notifTimer) {
@@ -330,6 +454,7 @@ function startNotifPoller() {
   const runTick = () => {
     if (!store.get('auth')?.authenticated) return;
     if (typeof document !== 'undefined' && document.hidden) return;
+    if (eventsLive) return;
     const cur = parseRoute(typeof location !== 'undefined' ? location.hash : '');
     const onOverviewLiveTab = cur.view === 'overview' && (!cur.params?.tab || cur.params.tab === 'overview');
     void hydrateMeta({ skipOverview: onOverviewLiveTab });
@@ -348,6 +473,7 @@ setUnauthorizedHandler(() => {
   store.set({ auth: { ...store.get('auth'), authenticated: false } });
   setCSRF('');
   clearDeadmanTimer();
+  stopEventsStream();
   stopNotifPoller();
   closeNotifPopover();
   closeAllOverlays({ restoreFocus: false });
@@ -547,6 +673,7 @@ function renderAuthScreen(saved = null) {
         toast(isSetup ? t('setupDone') : t('loginDone'), 'ok');
         mountShell();
         hydrateMeta();
+        startEventsStream();
         startNotifPoller();
         loadActiveView();
       } catch (err) {
@@ -651,6 +778,7 @@ function mountShell() {
         await keelAPI.logout();
       } catch { /* clear local session regardless */ }
       clearDeadmanTimer();
+      stopEventsStream();
       stopNotifPoller();
       closeNotifPopover();
       closeAllOverlays({ restoreFocus: false });
@@ -798,6 +926,8 @@ async function loadActiveView({ skipSkeleton = false } = {}) {
       if (notifOpen) renderNotifPopover();
     },
     lang: () => store.get('lang'),
+    onLiveMetric: subscribeLiveMetric,
+    isEventsLive: () => eventsLive,
   };
 
   try {
@@ -1060,6 +1190,7 @@ window.addEventListener('keydown', (e) => {
   if (store.get('auth')?.authenticated) {
     mountShell();
     hydrateMeta();
+    startEventsStream();
     startNotifPoller();
     loadActiveView();
   } else {

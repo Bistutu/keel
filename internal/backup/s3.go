@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Bistutu/keel/internal/netguard"
@@ -289,6 +290,12 @@ func (c *S3Client) HeadBucket(ctx context.Context) error {
 
 // PutFile streams a local file to S3 without buffering the whole archive in memory.
 func (c *S3Client) PutFile(ctx context.Context, key, filePath, contentType string) (S3Object, error) {
+	return c.PutFileWithSHA256(ctx, key, filePath, contentType, "")
+}
+
+// PutFileWithSHA256 streams a local file to S3, reusing precomputedSHA256 (64 lowercase hex chars)
+// to avoid reading the entire file twice when the digest is already known.
+func (c *S3Client) PutFileWithSHA256(ctx context.Context, key, filePath, contentType, precomputedSHA256 string) (S3Object, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return S3Object{}, err
@@ -301,11 +308,15 @@ func (c *S3Client) PutFile(ctx context.Context, key, filePath, contentType strin
 	if fi.IsDir() {
 		return S3Object{}, errors.New("cannot upload directory to S3")
 	}
-	return c.PutObject(ctx, key, f, fi.Size(), contentType)
+	return c.putObjectWithSHA256(ctx, key, f, fi.Size(), contentType, precomputedSHA256)
 }
 
 // PutObject uploads r (with known byte size) to key using streaming SHA-256 and AWS SigV4.
 func (c *S3Client) PutObject(ctx context.Context, key string, r io.ReadSeeker, size int64, contentType string) (S3Object, error) {
+	return c.putObjectWithSHA256(ctx, key, r, size, contentType, "")
+}
+
+func (c *S3Client) putObjectWithSHA256(ctx context.Context, key string, r io.ReadSeeker, size int64, contentType, precomputedSHA256 string) (S3Object, error) {
 	objKey := c.fullKey(key)
 	if objKey == "" || strings.Contains(objKey, "..") {
 		return S3Object{}, fmt.Errorf("invalid S3 object key %q", key)
@@ -319,13 +330,16 @@ func (c *S3Client) PutObject(ctx context.Context, key string, r io.ReadSeeker, s
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return S3Object{}, fmt.Errorf("seek S3 payload: %w", err)
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, r); err != nil {
-		return S3Object{}, fmt.Errorf("hash S3 payload: %w", err)
-	}
-	payloadHash := hex.EncodeToString(h.Sum(nil))
-	if _, err := r.Seek(0, io.SeekStart); err != nil {
-		return S3Object{}, fmt.Errorf("rewind S3 payload: %w", err)
+	payloadHash := strings.ToLower(strings.TrimSpace(precomputedSHA256))
+	if !isLowerHex64Str(payloadHash) {
+		h := sha256.New()
+		if _, err := io.Copy(h, r); err != nil {
+			return S3Object{}, fmt.Errorf("hash S3 payload: %w", err)
+		}
+		payloadHash = hex.EncodeToString(h.Sum(nil))
+		if _, err := r.Seek(0, io.SeekStart); err != nil {
+			return S3Object{}, fmt.Errorf("rewind S3 payload: %w", err)
+		}
 	}
 
 	if strings.TrimSpace(contentType) == "" {
@@ -678,11 +692,64 @@ func SignS3Request(req *http.Request, accessKeyID, secretAccessKey, region, payl
 	return nil
 }
 
+type sigV4CacheKey struct {
+	dateStamp  string
+	region     string
+	service    string
+	secretHash [32]byte // never stores raw secret key in cache
+}
+
+const maxSigV4CacheEntries = 64
+
+var (
+	sigV4KeyMu    sync.RWMutex
+	sigV4KeyCache = make(map[sigV4CacheKey][32]byte)
+)
+
 func deriveSigV4SigningKey(secret, dateStamp, region, service string) []byte {
+	key := sigV4CacheKey{
+		dateStamp:  dateStamp,
+		region:     region,
+		service:    service,
+		secretHash: sha256.Sum256([]byte(secret)),
+	}
+	sigV4KeyMu.RLock()
+	cached, ok := sigV4KeyCache[key]
+	sigV4KeyMu.RUnlock()
+	if ok {
+		out := make([]byte, 32)
+		copy(out, cached[:])
+		return out
+	}
+
 	kDate := hmacSHA256([]byte("AWS4"+secret), []byte(dateStamp))
 	kRegion := hmacSHA256(kDate, []byte(region))
 	kService := hmacSHA256(kRegion, []byte(service))
-	return hmacSHA256(kService, []byte("aws4_request"))
+	derived := hmacSHA256(kService, []byte("aws4_request"))
+	if len(derived) == 32 {
+		var val [32]byte
+		copy(val[:], derived)
+		sigV4KeyMu.Lock()
+		if len(sigV4KeyCache) >= maxSigV4CacheEntries {
+			clear(sigV4KeyCache)
+		}
+		sigV4KeyCache[key] = val
+		sigV4KeyMu.Unlock()
+	}
+	return derived
+}
+
+func isLowerHex64Str(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func hmacSHA256(key, data []byte) []byte {

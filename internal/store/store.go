@@ -62,6 +62,15 @@ type WriteOp struct {
 	Summary string
 }
 
+// WriteOpBytes avoids string conversions for binary or large buffered batch writes.
+type WriteOpBytes struct {
+	Rel     string
+	Content []byte
+	Mode    fs.FileMode
+	Target  string
+	Summary string
+}
+
 type FileEntry struct {
 	Path      string    `json:"path"`
 	Name      string    `json:"name"`
@@ -514,18 +523,60 @@ func (s *Store) AtomicWrite(rel, content string, meta WriteMeta) (model.Revision
 	return rev, nil
 }
 
-// AtomicWriteBatch writes multiple files under sorted per-path locks with a single
-// manifest WAL append and a single coalesced git commit.
+// AtomicWriteBatch writes multiple files under sorted per-path locks with parallel
+// per-file fsync-before-rename, deduplicated blob writes, one syncDir per unique
+// directory, one manifest WAL fsync, and one coalesced git commit.
 func (s *Store) AtomicWriteBatch(ops []WriteOp, meta WriteMeta) ([]model.Revision, error) {
+	if len(ops) == 0 {
+		return []model.Revision{}, nil
+	}
+	bops := make([]WriteOpBytes, len(ops))
+	for i, op := range ops {
+		bops[i] = WriteOpBytes{
+			Rel:     op.Rel,
+			Content: []byte(op.Content),
+			Mode:    op.Mode,
+			Target:  op.Target,
+			Summary: op.Summary,
+		}
+	}
+	return s.AtomicWriteBatchBytes(bops, meta)
+}
+
+const batchWriteWorkers = 16
+
+type batchOpResult struct {
+	rev      model.Revision
+	norm     string
+	changed  bool
+	hasWAL   bool
+	walEntry manifestEntry
+	hasRev   bool
+	audit    model.AuditEvent
+	dirs     []string
+	err      error
+}
+
+// AtomicWriteBatchBytes writes multiple byte-slice files without string copies,
+// preserving full POSIX crash durability (tmp.Sync before os.Rename per file,
+// followed by one syncDir per unique touched directory before returning).
+func (s *Store) AtomicWriteBatchBytes(ops []WriteOpBytes, meta WriteMeta) ([]model.Revision, error) {
 	if len(ops) == 0 {
 		return []model.Revision{}, nil
 	}
 	norms := make([]string, len(ops))
 	shards := make([]int, 0, len(ops))
+	seenNorms := make(map[string]bool, len(ops))
+	hasDup := false
 	for i, op := range ops {
 		norm, err := CanonicalRel(op.Rel)
 		if err != nil || norm == "" {
 			return nil, ErrPathEscape
+		}
+		if seenNorms[norm] {
+			hasDup = true
+		} else {
+			seenNorms[norm] = true
 		}
 		norms[i] = norm
 		shards = append(shards, pathShardIndex(norm))
@@ -541,26 +592,11 @@ func (s *Store) AtomicWriteBatch(ops []WriteOp, meta WriteMeta) ([]model.Revisio
 		}
 	}
 
-	revs := make([]model.Revision, 0, len(ops))
-	gitPaths := make([]string, 0, len(ops))
-	walEntries := make([]manifestEntry, 0, len(ops))
-	auditEvents := make([]model.AuditEvent, 0, len(ops))
+	results := make([]batchOpResult, len(ops))
+	var claimedBlobs sync.Map
 
-	flushWAL := func() error {
-		if len(walEntries) == 0 {
-			return nil
-		}
-		s.manifestMu.Lock()
-		for _, me := range walEntries {
-			s.manifest[me.Path] = me
-		}
-		wErr := s.appendManifestWALLocked(walEntries)
-		s.manifestMu.Unlock()
-		s.invalidateDrift()
-		return wErr
-	}
-
-	for i, op := range ops {
+	runOne := func(i int) {
+		op := ops[i]
 		m := meta
 		if op.Mode != 0 {
 			m.Mode = op.Mode
@@ -571,29 +607,268 @@ func (s *Store) AtomicWriteBatch(ops []WriteOp, meta WriteMeta) ([]model.Revisio
 		if op.Summary != "" {
 			m.Summary = op.Summary
 		}
-		rev, norm, changed, err := s.writeOneWithPathLocked(norms[i], op.Content, m, &walEntries, &auditEvents)
-		if err != nil {
-			_ = flushWAL()
-			unlockAll()
-			return revs, err
+		results[i] = s.writeOneBytesNoSync(norms[i], op.Content, m, &claimedBlobs)
+	}
+
+	if hasDup || len(ops) == 1 {
+		for i := range ops {
+			runOne(i)
+			if results[i].err != nil {
+				break
+			}
 		}
-		revs = append(revs, rev)
-		if changed && !IsSecretRel(norm) {
-			gitPaths = append(gitPaths, norm)
+	} else {
+		workers := min(batchWriteWorkers, len(ops))
+		ch := make(chan int, len(ops))
+		for i := range ops {
+			ch <- i
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range ch {
+					runOne(idx)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	// Collect unique touched directories and sync each directory ONCE.
+	touchedDirs := make(map[string]struct{}, 8)
+	revs := make([]model.Revision, 0, len(ops))
+	newRevs := make([]model.Revision, 0, len(ops))
+	walEntries := make([]manifestEntry, 0, len(ops))
+	auditEvents := make([]model.AuditEvent, 0, len(ops))
+	gitPaths := make([]string, 0, len(ops))
+	var firstErr error
+	for i := range results {
+		r := &results[i]
+		for _, d := range r.dirs {
+			touchedDirs[d] = struct{}{}
+		}
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			continue
+		}
+		revs = append(revs, r.rev)
+		if r.hasRev {
+			newRevs = append(newRevs, r.rev)
+		}
+		if r.hasWAL {
+			walEntries = append(walEntries, r.walEntry)
+		}
+		if r.audit.Action != "" {
+			auditEvents = append(auditEvents, r.audit)
+		}
+		if r.changed && !IsSecretRel(r.norm) {
+			gitPaths = append(gitPaths, r.norm)
 		}
 	}
-	wErr := flushWAL()
+	for d := range touchedDirs {
+		syncDir(d)
+	}
+
+	var wErr error
+	if len(walEntries) > 0 {
+		s.manifestMu.Lock()
+		for _, me := range walEntries {
+			s.manifest[me.Path] = me
+		}
+		wErr = s.appendManifestWALLocked(walEntries)
+		s.manifestMu.Unlock()
+		s.invalidateDrift()
+	}
+	if len(newRevs) > 0 {
+		s.recordRevIndexBatch(newRevs)
+	}
 	unlockAll()
-	if wErr != nil {
-		return revs, wErr
-	}
+
 	for _, ev := range auditEvents {
 		_ = s.AppendAudit(ev)
 	}
 	if len(gitPaths) > 0 {
 		s.enqueueGit(defaultStr(meta.Summary, fmt.Sprintf("batch update (%d files)", len(gitPaths))), gitPaths)
 	}
+	if firstErr != nil {
+		return revs, firstErr
+	}
+	if wErr != nil {
+		return revs, wErr
+	}
 	return revs, nil
+}
+
+func (s *Store) writeOneBytesNoSync(norm string, content []byte, meta WriteMeta, claimedBlobs *sync.Map) batchOpResult {
+	var res batchOpResult
+	res.norm = norm
+	abs, _, err := s.safePathWithStat(norm, nil)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		res.err = err
+		return res
+	}
+	secret := IsSecretRel(norm)
+	if secret {
+		mode := meta.Mode
+		if mode == 0 {
+			mode = 0o600
+		}
+		if err := writeFileAtomicNoDirSync(abs, content, mode); err != nil {
+			res.err = err
+			return res
+		}
+		res.dirs = append(res.dirs, filepath.Dir(abs))
+		s.cacheDelete(norm)
+		rev := model.Revision{
+			ID:        newID("rev"),
+			Target:    defaultStr(meta.Target, norm),
+			Path:      norm,
+			Summary:   defaultStr(meta.Summary, "update private file"),
+			Author:    defaultStr(meta.Author, "system"),
+			Source:    defaultStr(meta.Source, "api"),
+			SizeBytes: int64(len(content)),
+			CreatedAt: time.Now().UTC(),
+		}
+		res.rev = rev
+		res.audit = model.AuditEvent{
+			ID:        newID("aud"),
+			Timestamp: rev.CreatedAt,
+			Actor:     rev.Author,
+			Source:    rev.Source,
+			Action:    "write.private",
+			Target:    rev.Target,
+			Status:    "ok",
+			Summary:   rev.Summary,
+			Metadata:  map[string]string{"path": norm},
+		}
+		return res
+	}
+
+	newSHA := sha256HexBytes(content)
+	var (
+		prevSHA string
+		prevRaw []byte
+		hadPrev bool
+	)
+	if raw, readErr := os.ReadFile(abs); readErr == nil {
+		hadPrev = true
+		prevRaw = raw
+		prevSHA = sha256HexBytes(raw)
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		res.err = readErr
+		return res
+	}
+
+	if hadPrev && prevSHA == newSHA {
+		if me, ok := s.getManifestEntry(norm); ok && !me.Deleted && me.SHA256 == newSHA && me.LastRevisionID != "" {
+			if _, statErr := os.Stat(filepath.Join(s.root, "revisions", "blobs", newSHA)); statErr == nil {
+				res.rev = model.Revision{
+					ID:         me.LastRevisionID,
+					Target:     defaultStr(meta.Target, me.Target),
+					Path:       norm,
+					SHA256:     newSHA,
+					PrevSHA256: prevSHA,
+					Summary:    defaultStr(meta.Summary, "unchanged "+norm),
+					Author:     defaultStr(meta.Author, "system"),
+					Source:     defaultStr(meta.Source, "api"),
+					SizeBytes:  int64(len(content)),
+					CreatedAt:  me.UpdatedAt,
+				}
+				return res
+			}
+		}
+	}
+
+	blobsDir := filepath.Join(s.root, "revisions", "blobs")
+	if hadPrev {
+		if _, loaded := claimedBlobs.LoadOrStore(prevSHA, struct{}{}); !loaded {
+			if err := s.writeBlobBytesNoDirSync(prevSHA, prevRaw); err != nil {
+				res.err = err
+				return res
+			}
+			res.dirs = append(res.dirs, blobsDir)
+		}
+	}
+
+	mode := meta.Mode
+	if mode == 0 {
+		mode = 0o640
+	}
+	if err := writeFileAtomicNoDirSync(abs, content, mode); err != nil {
+		res.err = err
+		return res
+	}
+	res.dirs = append(res.dirs, filepath.Dir(abs))
+	if fi, stErr := os.Lstat(abs); stErr == nil {
+		if key, ok := fileStatKey(fi); ok {
+			if len(content) <= maxCachedFileBytes {
+				s.cacheStore(norm, key, newSHA, string(content), true)
+			} else {
+				s.cacheStore(norm, key, newSHA, "", false)
+			}
+		}
+	} else {
+		s.cacheDelete(norm)
+	}
+
+	if _, loaded := claimedBlobs.LoadOrStore(newSHA, struct{}{}); !loaded {
+		if err := s.writeBlobBytesNoDirSync(newSHA, content); err != nil {
+			res.err = err
+			return res
+		}
+		res.dirs = append(res.dirs, blobsDir)
+	}
+
+	rev := model.Revision{
+		ID:         newID("rev"),
+		Target:     defaultStr(meta.Target, norm),
+		Path:       norm,
+		SHA256:     newSHA,
+		PrevSHA256: prevSHA,
+		Summary:    defaultStr(meta.Summary, "update "+norm),
+		Author:     defaultStr(meta.Author, "system"),
+		Source:     defaultStr(meta.Source, "api"),
+		SizeBytes:  int64(len(content)),
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := s.writeRevisionMetaNoDirSync(rev); err != nil {
+		res.err = err
+		return res
+	}
+	res.dirs = append(res.dirs, filepath.Join(s.root, "revisions", "meta"))
+	res.rev = rev
+	res.changed = true
+	res.hasRev = true
+	res.hasWAL = true
+	res.walEntry = manifestEntry{
+		Target:         rev.Target,
+		Path:           norm,
+		SHA256:         newSHA,
+		LastRevisionID: rev.ID,
+		Deleted:        false,
+		UpdatedAt:      rev.CreatedAt,
+	}
+	res.audit = model.AuditEvent{
+		ID:        newID("aud"),
+		Timestamp: rev.CreatedAt,
+		Actor:     rev.Author,
+		Source:    rev.Source,
+		Action:    "write",
+		Target:    rev.Target,
+		Status:    "ok",
+		Summary:   rev.Summary,
+		Metadata: map[string]string{
+			"path":        norm,
+			"revision_id": rev.ID,
+			"sha256":      shortHash(newSHA),
+		},
+	}
+	return res
 }
 
 func pathShardIndex(norm string) int {
@@ -1937,6 +2212,14 @@ func ValidateSecretTargetChange(oldURL, newURL, incomingSecret, mask string) err
 // ---- Internal helpers ----
 
 func (s *Store) writeBlob(sha, content string) error {
+	if err := s.writeBlobBytesNoDirSync(sha, []byte(content)); err != nil {
+		return err
+	}
+	syncDir(filepath.Join(s.root, "revisions", "blobs"))
+	return nil
+}
+
+func (s *Store) writeBlobBytesNoDirSync(sha string, data []byte) error {
 	if len(sha) != 64 {
 		return fmt.Errorf("invalid sha256 %q", sha)
 	}
@@ -1944,7 +2227,7 @@ func (s *Store) writeBlob(sha, content string) error {
 	if _, err := os.Stat(abs); err == nil {
 		return nil
 	}
-	return writeFileAtomic(abs, []byte(content), 0o600)
+	return writeFileAtomicNoDirSync(abs, data, 0o600)
 }
 
 func (s *Store) readBlob(sha string) (string, error) {
@@ -1965,18 +2248,53 @@ func (s *Store) readBlob(sha string) (string, error) {
 }
 
 func (s *Store) writeRevisionMeta(rev model.Revision) error {
+	if err := s.writeRevisionMetaNoDirSync(rev); err != nil {
+		return err
+	}
+	syncDir(filepath.Join(s.root, "revisions", "meta"))
+	return nil
+}
+
+func (s *Store) writeRevisionMetaNoDirSync(rev model.Revision) error {
 	raw, err := json.MarshalIndent(rev, "", "  ")
 	if err != nil {
 		return err
 	}
 	abs := filepath.Join(s.root, "revisions", "meta", rev.ID+".json")
-	return writeFileAtomic(abs, append(raw, '\n'), 0o600)
+	return writeFileAtomicNoDirSync(abs, append(raw, '\n'), 0o600)
 }
 
 func (s *Store) recordRevIndex(rev model.Revision) {
 	s.revMu.Lock()
 	s.pushRevRingLocked(rev)
 	s.appendRevIndexFileLocked(rev)
+	s.revMu.Unlock()
+}
+
+func (s *Store) recordRevIndexBatch(revs []model.Revision) {
+	if len(revs) == 0 {
+		return
+	}
+	s.revMu.Lock()
+	if s.revIndexFile == nil {
+		abs := filepath.Join(s.root, revIndexRelPath)
+		if err := os.MkdirAll(filepath.Dir(abs), 0o750); err == nil {
+			if f, err := os.OpenFile(abs, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				s.revIndexFile = f
+			}
+		}
+	}
+	var buf []byte
+	for _, rev := range revs {
+		s.pushRevRingLocked(rev)
+		if raw, err := json.Marshal(rev); err == nil {
+			buf = append(buf, raw...)
+			buf = append(buf, '\n')
+		}
+	}
+	if s.revIndexFile != nil && len(buf) > 0 {
+		_, _ = s.revIndexFile.Write(buf)
+	}
 	s.revMu.Unlock()
 }
 
@@ -2204,6 +2522,16 @@ func (s *Store) runGitCommit(summary string, paths []string) {
 }
 
 func writeFileAtomic(dest string, data []byte, mode fs.FileMode) error {
+	if err := writeFileAtomicNoDirSync(dest, data, mode); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(dest))
+	return nil
+}
+
+// writeFileAtomicNoDirSync writes, chmods, fsyncs file contents, closes, and atomically
+// renames tmp onto dest. Callers must call syncDir(filepath.Dir(dest)) before returning.
+func writeFileAtomicNoDirSync(dest string, data []byte, mode fs.FileMode) error {
 	dir := filepath.Dir(dest)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
@@ -2237,7 +2565,6 @@ func writeFileAtomic(dest string, data []byte, mode fs.FileMode) error {
 	if err := os.Rename(tmpPath, dest); err != nil {
 		return err
 	}
-	syncDir(dir)
 	cleanup = false
 	return nil
 }

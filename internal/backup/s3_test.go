@@ -647,3 +647,63 @@ func TestS3RoundTripRestoreAndErrors(t *testing.T) {
 		t.Fatalf("expected backup.s3_auto_upload error audit event, got %+v", events)
 	}
 }
+
+func TestPutFileWithSHA256AndSigV4KeyCache(t *testing.T) {
+	var lastSHA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastSHA = r.Header.Get("x-amz-content-sha256")
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("ETag", `"etag-pre"`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := S3Config{
+		Endpoint:          srv.URL,
+		Region:            "eu-west-1",
+		Bucket:            "prehash-bucket",
+		AccessKeyID:       "AKIA_PRE",
+		SecretKeyName:     "pre_secret",
+		UsePathStyle:      true,
+		Enabled:           true,
+		AllowInsecureHTTP: true,
+	}
+	cl, err := NewS3Client(cfg, "PREHASH_SECRET", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("streaming backup payload for precomputed sha256 check")
+	sum := sha256.Sum256(payload)
+	wantHex := hex.EncodeToString(sum[:])
+
+	tmp := filepath.Join(t.TempDir(), "bkp.tar.gz")
+	if err := os.WriteFile(tmp, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cl.PutFileWithSHA256(context.Background(), "bkp.tar.gz", tmp, "application/octet-stream", wantHex); err != nil {
+		t.Fatalf("PutFileWithSHA256 failed: %v", err)
+	}
+	if lastSHA != wantHex {
+		t.Fatalf("expected x-amz-content-sha256=%s, got %s", wantHex, lastSHA)
+	}
+	// Invalid precomputed digest falls back cleanly to streaming SHA-256.
+	if _, err := cl.PutFileWithSHA256(context.Background(), "bkp.tar.gz", tmp, "application/octet-stream", "not-hex"); err != nil {
+		t.Fatalf("PutFileWithSHA256 fallback failed: %v", err)
+	}
+	if lastSHA != wantHex {
+		t.Fatalf("expected fallback SHA=%s, got %s", wantHex, lastSHA)
+	}
+
+	// SigV4 derived signing key cache: identical across calls, isolated from caller mutation, sensitive to secret rotation.
+	k1 := deriveSigV4SigningKey("SECRET_A", "20261220", "eu-west-1", "s3")
+	orig := append([]byte(nil), k1...)
+	k1[0] ^= 0xFF // mutate caller slice
+	k2 := deriveSigV4SigningKey("SECRET_A", "20261220", "eu-west-1", "s3")
+	if !bytes.Equal(k2, orig) {
+		t.Fatal("SigV4 key cache corrupted by caller mutation")
+	}
+	kRot := deriveSigV4SigningKey("SECRET_B", "20261220", "eu-west-1", "s3")
+	if bytes.Equal(kRot, orig) {
+		t.Fatal("SigV4 key cache failed to distinguish rotated secret")
+	}
+}

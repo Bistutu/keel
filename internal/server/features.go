@@ -178,7 +178,11 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 			}
 		}
 	}
-	writeOK(w, http.StatusOK, map[string]any{
+	collectedAt := ov.Host.CollectedAt
+	if collectedAt.IsZero() {
+		collectedAt = time.Now().UTC()
+	}
+	writeOKWithETag(w, r, http.StatusOK, map[string]any{
 		"overview":      ov,
 		"sites_count":   ov.Counts["sites"],
 		"stacks_count":  ov.Counts["stacks"],
@@ -188,7 +192,7 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 		"topology":      topo,
 		"active_alerts": activeAlerts,
 		"capabilities":  b.caps,
-		"collected_at":  time.Now().UTC(),
+		"collected_at":  collectedAt,
 	})
 }
 
@@ -1189,10 +1193,10 @@ func (s *Server) handleAlertHistory(w http.ResponseWriter, r *http.Request, id a
 
 func (s *Server) handleAlertState(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	if s.alerts == nil {
-		writeOK(w, http.StatusOK, map[string]alerts.RuleState{})
+		writeOKWithETag(w, r, http.StatusOK, map[string]alerts.RuleState{})
 		return
 	}
-	writeOK(w, http.StatusOK, s.alerts.State())
+	writeOKWithETag(w, r, http.StatusOK, s.alerts.State())
 }
 
 // ---- Processes, Cron Previews/Runs, OS Updates ----

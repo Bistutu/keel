@@ -304,10 +304,39 @@ export async function mount(el, ctx) {
     });
   };
 
-  const paintFileRows = (rows) => {
+  const PAGE_SIZE = 200;
+  let curPage = 0;
+  let sortedEntries = [];
+  let inSearchMode = false;
+
+  const paintPager = (total, start, shown) => {
+    const pager = el.querySelector('#fm-pager');
+    if (!pager) return;
+    if (inSearchMode || total <= PAGE_SIZE) {
+      pager.hidden = true;
+      return;
+    }
+    const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+    const page = curPage + 1;
+    const from = total === 0 ? 0 : start + 1;
+    const to = start + shown;
+    pager.hidden = false;
+    pager.innerHTML = `<button type="button" class="btn btn-sm" id="fm-prev"${curPage === 0 ? ' disabled' : ''}>${esc(t('audit.prevPage'))}</button>
+      <span class="mono text-xs subtle">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page, pages }))}</span>
+      <button type="button" class="btn btn-sm" id="fm-next"${to >= total ? ' disabled' : ''}>${esc(t('audit.nextPage'))}</button>`;
+  };
+
+  const paintFileRows = (rows, { keepPage = false } = {}) => {
     const tbody = el.querySelector('#fm-tbody');
     if (!tbody) return;
-    const parentRow = curDir
+    inSearchMode = false;
+    if (!keepPage) curPage = 0;
+    sortedEntries = rows;
+    const totalPages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
+    if (curPage >= totalPages) curPage = totalPages - 1;
+    const start = curPage * PAGE_SIZE;
+    const pageRows = rows.slice(start, start + PAGE_SIZE);
+    const parentRow = curDir && curPage === 0
       ? `<tr>
           <td></td>
           <td class="col-primary"><button type="button" class="file-item" data-fp="${esc(parentPathOf(curDir))}" data-dir="1">
@@ -322,7 +351,7 @@ export async function mount(el, ctx) {
     if (rows.length === 0) {
       tbody.innerHTML = parentRow + `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'files', title: t('filesEmpty') })}</td></tr>`;
     } else {
-      tbody.innerHTML = parentRow + rows
+      tbody.innerHTML = parentRow + pageRows
         .map((e) => {
           const isArc = !e.is_dir && isArchiveFilename(e.name);
           const isActive = activeFile?.path === e.path;
@@ -341,35 +370,7 @@ export async function mount(el, ctx) {
         })
         .join('');
     }
-
-    tbody.querySelectorAll('[data-sel]').forEach((cb) =>
-      cb.addEventListener('change', () => {
-        if (cb.checked) selected.add(cb.dataset.sel);
-        else selected.delete(cb.dataset.sel);
-        const allCb = el.querySelector('#fm-sel-all');
-        if (allCb) allCb.checked = lastEntries.length > 0 && selected.size === lastEntries.length;
-        paintBatchBar();
-      })
-    );
-    tbody.querySelectorAll('[data-ext]').forEach((b) =>
-      b.addEventListener('click', (e) => { e.stopPropagation(); openExtractModal(b.dataset.ext); })
-    );
-    tbody.querySelectorAll('[data-chmod]').forEach((b) =>
-      b.addEventListener('click', (e) => { e.stopPropagation(); openStatChmodModal(b.dataset.chmod); })
-    );
-    tbody.querySelectorAll('.file-item').forEach((b) =>
-      b.addEventListener('click', async () => {
-        if (!(await confirmDiscard())) return;
-        if (b.dataset.dir === '1') {
-          curDir = b.dataset.fp;
-          activeFile = null;
-          selected.clear();
-          await renderDir();
-        } else {
-          await openFile(b.dataset.fp);
-        }
-      })
-    );
+    paintPager(rows.length, start, pageRows.length);
   };
 
   const renderDir = async () => {
@@ -451,6 +452,7 @@ export async function mount(el, ctx) {
                     <tbody id="fm-tbody"></tbody>
                   </table>
                 </div>
+                <div class="card-foot" id="fm-pager" hidden></div>
               </div>
             </div>
             <div id="fm-editor">
@@ -461,7 +463,56 @@ export async function mount(el, ctx) {
       </div>
     </div>`;
 
-    sortCtrl = bindTableSort(el.querySelector('#fm-table'), entries, paintFileRows, { initialKey: 'name', initialDir: 'asc' });
+    const fmTbody = el.querySelector('#fm-tbody');
+    fmTbody?.addEventListener('change', (e) => {
+      const cb = e.target.closest('[data-sel]');
+      if (!cb) return;
+      if (cb.checked) selected.add(cb.dataset.sel);
+      else selected.delete(cb.dataset.sel);
+      const allCb = el.querySelector('#fm-sel-all');
+      if (allCb) allCb.checked = lastEntries.length > 0 && selected.size === lastEntries.length;
+      paintBatchBar();
+    });
+    fmTbody?.addEventListener('click', async (e) => {
+      const extBtn = e.target.closest('[data-ext]');
+      if (extBtn) {
+        e.stopPropagation();
+        openExtractModal(extBtn.dataset.ext);
+        return;
+      }
+      const chmodBtn = e.target.closest('[data-chmod]');
+      if (chmodBtn) {
+        e.stopPropagation();
+        openStatChmodModal(chmodBtn.dataset.chmod);
+        return;
+      }
+      const itemBtn = e.target.closest('.file-item');
+      if (!itemBtn) return;
+      if (inSearchMode) {
+        await openFile(itemBtn.dataset.fp);
+        return;
+      }
+      if (!(await confirmDiscard())) return;
+      if (itemBtn.dataset.dir === '1') {
+        curDir = itemBtn.dataset.fp;
+        activeFile = null;
+        selected.clear();
+        await renderDir();
+      } else {
+        await openFile(itemBtn.dataset.fp);
+      }
+    });
+    el.querySelector('#fm-pager')?.addEventListener('click', (e) => {
+      if (e.target.closest('#fm-prev') && curPage > 0) {
+        curPage--;
+        paintFileRows(sortedEntries, { keepPage: true });
+      } else if (e.target.closest('#fm-next') && (curPage + 1) * PAGE_SIZE < sortedEntries.length) {
+        curPage++;
+        paintFileRows(sortedEntries, { keepPage: true });
+      }
+    });
+
+    sortCtrl = bindTableSort(el.querySelector('#fm-table'), entries, (rows) => paintFileRows(rows), { initialKey: 'name', initialDir: 'asc' });
     paintUploadQueue();
 
     el.querySelector('#fm-root')?.addEventListener('change', async (e) => {
@@ -662,10 +713,11 @@ export async function mount(el, ctx) {
         const hits = asArray(await keelAPI.fileSearch(curRoot, q, curDir, ctx.scope.signal));
         const tbody = el.querySelector('#fm-tbody');
         if (!tbody) return;
+        inSearchMode = true;
+        paintPager(0, 0, 0);
         tbody.innerHTML = hits.length === 0
           ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'search', title: t('noResults') })}</td></tr>`
           : hits.map((h) => `<tr><td></td><td class="col-primary" colspan="4"><button type="button" class="file-item" data-fp="${esc(h.path)}" data-dir="0"><span class="file-item-name">${icon('file', 13)}<span>${esc(h.path)}</span></span><span class="num text-xs subtle">${h.line ? ':' + esc(h.line) : ''}</span></button></td></tr>`).join('');
-        tbody.querySelectorAll('.file-item').forEach((b) => b.addEventListener('click', () => openFile(b.dataset.fp)));
       } catch (err) { toast(err.message, 'error'); }
     };
     el.querySelector('#fm-search-go')?.addEventListener('click', runSearch);

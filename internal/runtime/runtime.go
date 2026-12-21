@@ -125,14 +125,18 @@ type lookPathEntry struct {
 // Manager handles Docker Compose stacks, Docker Explorer APIs, native systemd
 // services, log tailing, and safe diagnostic command execution.
 type Manager struct {
-	store         *store.Store
-	mu            sync.Mutex
-	dockerProbeMu sync.Mutex
-	cachedPath    string
-	dockerChecked time.Time
-	dockerAvail   bool
-	composeEngine string
-	lookPathCache map[string]lookPathEntry
+	store              *store.Store
+	mu                 sync.Mutex
+	dockerProbeMu      sync.Mutex
+	cachedPath         string
+	cachedDockerHost   string
+	dockerChecked      time.Time
+	dockerAvail        bool
+	composeEngine      string
+	lookPathCache      map[string]lookPathEntry
+	dockerSockOverride string
+	dockerSockSet      bool
+	dockerSock         *dockerSockClient
 }
 
 func New(st *store.Store) *Manager {
@@ -146,6 +150,7 @@ func New(st *store.Store) *Manager {
 func (m *Manager) InvalidateCapabilityCache() {
 	m.mu.Lock()
 	m.cachedPath = ""
+	m.cachedDockerHost = ""
 	m.dockerChecked = time.Time{}
 	m.dockerAvail = false
 	m.composeEngine = ""
@@ -186,8 +191,9 @@ func (m *Manager) hasBinary(name string) bool {
 
 func (m *Manager) DockerAvailable() bool {
 	curPath := os.Getenv("PATH")
+	curHost := os.Getenv("DOCKER_HOST")
 	m.mu.Lock()
-	if m.cachedPath == curPath && !m.dockerChecked.IsZero() && time.Since(m.dockerChecked) < capabilityCacheTTL {
+	if m.cachedPath == curPath && m.cachedDockerHost == curHost && !m.dockerChecked.IsZero() && time.Since(m.dockerChecked) < capabilityCacheTTL {
 		avail := m.dockerAvail
 		m.mu.Unlock()
 		return avail
@@ -198,8 +204,9 @@ func (m *Manager) DockerAvailable() bool {
 	defer m.dockerProbeMu.Unlock()
 
 	curPath = os.Getenv("PATH")
+	curHost = os.Getenv("DOCKER_HOST")
 	m.mu.Lock()
-	if m.cachedPath == curPath && !m.dockerChecked.IsZero() && time.Since(m.dockerChecked) < capabilityCacheTTL {
+	if m.cachedPath == curPath && m.cachedDockerHost == curHost && !m.dockerChecked.IsZero() && time.Since(m.dockerChecked) < capabilityCacheTTL {
 		avail := m.dockerAvail
 		m.mu.Unlock()
 		return avail
@@ -210,7 +217,13 @@ func (m *Manager) DockerAvailable() bool {
 	eng := ""
 	_, lookErr := exec.LookPath("docker")
 	dockerFound := lookErr == nil
-	if dockerFound {
+	// Prefer direct /_ping over Unix socket (zero execve).
+	if pingOK, handled := m.dockerSockPing(context.Background()); handled {
+		avail = pingOK
+		if avail && dockerFound {
+			eng = detectComposeEngine()
+		}
+	} else if dockerFound {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run()
 		cancel()
@@ -224,6 +237,7 @@ func (m *Manager) DockerAvailable() bool {
 		m.lookPathCache = make(map[string]lookPathEntry)
 		m.cachedPath = curPath
 	}
+	m.cachedDockerHost = curHost
 	m.dockerChecked = time.Now()
 	m.dockerAvail = avail
 	m.composeEngine = eng
@@ -633,8 +647,12 @@ func (m *Manager) RunStackAction(ctx context.Context, name, action string) (Acti
 	}, nil
 }
 
-// queryAllStackStatuses executes ONE batched `docker ps` call for all projects.
+// queryAllStackStatuses uses direct Unix-socket /containers/json?all=1 (0 execve),
+// falling back to one batched `docker ps` CLI call if the socket is unavailable.
 func (m *Manager) queryAllStackStatuses() map[string]string {
+	if res, err := m.dockerSockStackStatuses(); err == nil {
+		return res
+	}
 	out, _, _, err := runCmdBounded(context.Background(), 3*time.Second, "", maxExecOutputBytes,
 		"docker", "ps", "-a", "--format", `{{.Label "com.docker.compose.project"}}|{{.State}}|{{.Status}}`)
 	if err != nil {
@@ -719,6 +737,9 @@ func (m *Manager) DockerInfo(ctx context.Context) (map[string]any, error) {
 func (m *Manager) ListContainers(ctx context.Context, all bool) ([]model.DockerContainer, error) {
 	if !m.DockerAvailable() {
 		return []model.DockerContainer{}, ErrDockerUnavailable
+	}
+	if list, err := m.dockerSockListContainers(ctx, all); err == nil {
+		return list, nil
 	}
 	args := []string{"ps", "--format", "{{json .}}"}
 	if all {
@@ -810,6 +831,9 @@ func (m *Manager) ContainerStats(ctx context.Context) ([]model.DockerContainer, 
 	if !m.DockerAvailable() {
 		return []model.DockerContainer{}, ErrDockerUnavailable
 	}
+	if res, err := m.dockerSockContainerStats(ctx); err == nil {
+		return res, nil
+	}
 	out, _, _, err := runCmdBounded(ctx, 6*time.Second, "", maxExecOutputBytes, "docker", "stats", "--no-stream", "--format", "{{json .}}")
 	if err != nil {
 		return nil, err
@@ -843,6 +867,9 @@ func (m *Manager) ContainerStats(ctx context.Context) ([]model.DockerContainer, 
 func (m *Manager) ListImages(ctx context.Context) ([]model.DockerImage, error) {
 	if !m.DockerAvailable() {
 		return []model.DockerImage{}, ErrDockerUnavailable
+	}
+	if list, err := m.dockerSockListImages(ctx); err == nil {
+		return list, nil
 	}
 	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", "images", "--format", "{{json .}}")
 	if err != nil {
@@ -906,6 +933,9 @@ func (m *Manager) ListVolumes(ctx context.Context) ([]model.DockerVolume, error)
 	if !m.DockerAvailable() {
 		return []model.DockerVolume{}, ErrDockerUnavailable
 	}
+	if list, err := m.dockerSockListVolumes(ctx); err == nil {
+		return list, nil
+	}
 	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", "volume", "ls", "--format", "{{json .}}")
 	if err != nil {
 		return nil, err
@@ -944,6 +974,9 @@ func (m *Manager) ListNetworks(ctx context.Context) ([]model.DockerNetwork, erro
 	if !m.DockerAvailable() {
 		return []model.DockerNetwork{}, ErrDockerUnavailable
 	}
+	if list, err := m.dockerSockListNetworks(ctx); err == nil {
+		return list, nil
+	}
 	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", "network", "ls", "--format", "{{json .}}")
 	if err != nil {
 		return nil, err
@@ -969,6 +1002,9 @@ func (m *Manager) ListNetworks(ctx context.Context) ([]model.DockerNetwork, erro
 func (m *Manager) SystemDF(ctx context.Context) (model.DockerSystemDF, error) {
 	if !m.DockerAvailable() {
 		return model.DockerSystemDF{}, ErrDockerUnavailable
+	}
+	if df, err := m.dockerSockSystemDF(ctx); err == nil {
+		return df, nil
 	}
 	out, _, _, err := runCmdBounded(ctx, 6*time.Second, "", maxExecOutputBytes, "docker", "system", "df", "--format", "{{json .}}")
 	if err != nil {

@@ -369,3 +369,142 @@ func TestCanonicalTruthfulTaskTypes(t *testing.T) {
 		t.Fatalf("expected honest clean_keel_logs summary, got out=%q err=%v", out, err)
 	}
 }
+
+func TestChunkBufferReuseAndSinglePassRestoreIntegrity(t *testing.T) {
+	// 1. Multi-chunk KEELENC2 buffer reuse across odd partial reads.
+	var enc bytes.Buffer
+	ew, err := newChunkedEncryptWriter(&enc, "ChunkPass!2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("0123456789abcdef-KEELENC2-REUSE-"), 9000) // ~288 KB (>4 chunks)
+	if _, err := ew.Write(payload[:10000]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ew.Write(payload[10000:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := ew.Close(); err != nil {
+		t.Fatal(err)
+	}
+	encBytes := enc.Bytes()
+	if !bytes.HasPrefix(encBytes, []byte(encMagicV2)) {
+		t.Fatal("missing KEELENC2 magic")
+	}
+	dr, err := newChunkedDecryptReader(bytes.NewReader(encBytes[len(encMagicV2):]), "ChunkPass!2026")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec bytes.Buffer
+	small := make([]byte, 1337)
+	for {
+		n, rErr := dr.Read(small)
+		if n > 0 {
+			dec.Write(small[:n])
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			t.Fatalf("partial read failed: %v", rErr)
+		}
+	}
+	if !bytes.Equal(dec.Bytes(), payload) {
+		t.Fatalf("decrypted payload mismatch: got %d bytes want %d bytes", dec.Len(), len(payload))
+	}
+
+	// 2. Plain + KEELENC2 single-pass restore via AtomicWriteBatch.
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+
+	origFiles := map[string]string{
+		"sites/a.json": `{"name":"a","v":1}` + "\n",
+		"sites/b.json": strings.Repeat(`{"name":"b","line":"value"}`+"\n", 5000),
+		"sites/c.json": `{"name":"c","v":1}` + "\n",
+	}
+	for rel, content := range origFiles {
+		if _, err := st.AtomicWrite(rel, content, store.WriteMeta{Target: rel}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archEnc, err := m.RunBackup("RestorePass!2026", "pol-default", "tester", "unit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mutate live files before restoring.
+	for rel := range origFiles {
+		if _, err := st.AtomicWrite(rel, "MODIFIED\n", store.WriteMeta{Target: rel}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored, safety, err := m.RestoreArchive(archEnc.ID, "RestorePass!2026", "tester", "unit")
+	if err != nil || restored < 3 || safety.ID == "" {
+		t.Fatalf("RestoreArchive failed: restored=%d safety=%+v err=%v", restored, safety, err)
+	}
+	for rel, want := range origFiles {
+		got, rErr := st.ReadFile(rel)
+		if rErr != nil || got != want {
+			t.Fatalf("file %s mismatch after restore: err=%v len=%d want=%d", rel, rErr, len(got), len(want))
+		}
+	}
+	// No leftover .restore-stage-* directories.
+	bDir, _ := st.SafePath("backups")
+	if entries, rErr := os.ReadDir(bDir); rErr == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".restore-stage-") {
+				t.Fatalf("leaked restore staging dir: %s", e.Name())
+			}
+		}
+	}
+
+	// 3. Tampered archive MUST fail BEFORE mutating live files or creating pre-restore backup.
+	archPlain, err := m.RunBackup("", "pol-default", "tester", "unit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	absPlain, _ := m.ArchivePath(archPlain.ID)
+	rawPlain, _ := os.ReadFile(absPlain)
+	rawPlain[len(rawPlain)-1] ^= 0xFF
+	if err := os.WriteFile(absPlain, rawPlain, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AtomicWrite("sites/a.json", "SENTINEL\n", store.WriteMeta{Target: "sites/a.json"}); err != nil {
+		t.Fatal(err)
+	}
+	beforeCount, _ := m.ListArchives()
+	if _, _, err := m.RestoreArchive(archPlain.ID, "", "tester", "unit"); err == nil {
+		t.Fatal("expected RestoreArchive to reject tampered archive")
+	}
+	if got, _ := st.ReadFile("sites/a.json"); got != "SENTINEL\n" {
+		t.Fatalf("live file modified on failed restore: %q", got)
+	}
+	afterCount, _ := m.ListArchives()
+	if len(afterCount) != len(beforeCount) {
+		t.Fatalf("expected no pre-restore backup created on rejected archive: before=%d after=%d", len(beforeCount), len(afterCount))
+	}
+
+	// 4. Tar-slip traversal entry MUST fail BEFORE touching live files and clean up staging dir.
+	var slipBuf bytes.Buffer
+	gw := gzip.NewWriter(&slipBuf)
+	tw := tar.NewWriter(gw)
+	_ = tw.WriteHeader(&tar.Header{Name: "sites/a.json", Mode: 0o640, Size: 4})
+	_, _ = tw.Write([]byte("good"))
+	_ = tw.WriteHeader(&tar.Header{Name: "../escape.txt", Mode: 0o640, Size: 3})
+	_, _ = tw.Write([]byte("bad"))
+	_ = tw.Close()
+	_ = gw.Close()
+	slipPath := filepath.Join(bDir, "archives", "slip.tar.gz")
+	if err := os.WriteFile(slipPath, slipBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := m.stageValidatedArchive(model.BackupArchive{ID: "slip", Filename: "slip.tar.gz"}, slipPath, ""); err == nil {
+		t.Fatal("expected stageValidatedArchive to reject tar-slip entry")
+	}
+	if got, _ := st.ReadFile("sites/a.json"); got != "SENTINEL\n" {
+		t.Fatalf("live file modified on rejected tar-slip archive: %q", got)
+	}
+}

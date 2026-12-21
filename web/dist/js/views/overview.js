@@ -104,6 +104,8 @@ export async function mount(el, ctx) {
   } catch { /* ignore */ }
 
   let lastUpdatedMs = Date.now();
+  let lastSnapMs = 0;
+  let lastHist = [];
   let lastMetrics = { cpu: '', mem: '', disk: '', ss: '' };
   let chartSync = null;
   let chartHandles = [];
@@ -180,9 +182,95 @@ export async function mount(el, ctx) {
   const restartOverviewPoller = () => {
     if (overviewPoller) { overviewPoller.stop(); overviewPoller = null; }
     if (activeTab === 'overview' && intervalMs > 0) {
-      overviewPoller = ctx.scope.poll((signal) => loadOverview(signal), intervalMs);
+      overviewPoller = ctx.scope.poll((signal) => {
+        if (ctx.isEventsLive?.()) {
+          // While SSE pushes live metrics/counts, only refresh aggregated history periodically.
+          if (range === '1m' || range === '10m' || Date.now() - lastSnapMs < 60000) return;
+        }
+        return loadOverview(signal);
+      }, intervalMs);
     }
   };
+
+  const applyLiveMetric = (m) => {
+    if (!m || activeTab !== 'overview') return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const measuredWidths = chartsMounted && chartHandles.length > 0 && (range === '1m' || range === '10m')
+      ? chartHandles.map((h) => (typeof h.measure === 'function' ? h.measure() : null))
+      : null;
+
+    lastUpdatedMs = Date.now();
+    const ageLabel = t('liveUpdated', { n: 0 });
+    const ageEl = el.querySelector('#ov-age');
+    if (ageEl) ageEl.textContent = ageLabel;
+    const staleBanner = el.querySelector('#ov-stale-banner');
+    if (staleBanner) staleBanner.hidden = true;
+
+    const nodeSub = el.querySelector('#ov-node-sub');
+    if (nodeSub && m.hostname) nodeSub.textContent = `${m.hostname} · ${t('uptimeLabel')} ${formatUptime(m.uptime_seconds)}`;
+    const coresEl = el.querySelector('#ov-cpu-cores');
+    if (coresEl && m.cpu_cores) coresEl.textContent = `${m.cpu_cores}c`;
+    tickValue(el.querySelector('#ov-cpu-val'), `${(m.cpu_percent || 0).toFixed(1)}%`, 'cpu');
+    setMeter(el.querySelector('#ov-cpu-bar'), m.cpu_percent);
+    const cpuFoot = el.querySelector('#ov-cpu-foot');
+    if (cpuFoot) cpuFoot.textContent = `${(m.load1 || 0).toFixed(2)} / ${(m.load5 || 0).toFixed(2)} / ${(m.load15 || 0).toFixed(2)}`;
+
+    const memUsed = el.querySelector('#ov-mem-used');
+    if (memUsed) memUsed.textContent = formatBytes(m.mem_used_bytes);
+    tickValue(el.querySelector('#ov-mem-val'), `${(m.mem_percent || 0).toFixed(1)}%`, 'mem');
+    setMeter(el.querySelector('#ov-mem-bar'), m.mem_percent);
+    const memFoot = el.querySelector('#ov-mem-foot');
+    if (memFoot) memFoot.textContent = formatBytes(m.mem_total_bytes);
+
+    const diskUsed = el.querySelector('#ov-disk-used');
+    if (diskUsed) diskUsed.textContent = formatBytes(m.disk_used_bytes);
+    tickValue(el.querySelector('#ov-disk-val'), `${(m.disk_percent || 0).toFixed(1)}%`, 'disk');
+    setMeter(el.querySelector('#ov-disk-bar'), m.disk_percent);
+    const inodePct = Number(m.disk_inode_percent) || 0;
+    const diskFoot = el.querySelector('#ov-disk-foot');
+    if (diskFoot) diskFoot.textContent = `${formatBytes(m.disk_total_bytes)}${inodePct > 0 ? ` · inode ${inodePct.toFixed(0)}%` : ''}`;
+
+    const platEl = el.querySelector('#ov-plat');
+    if (platEl && m.os) platEl.textContent = `${m.os}/${m.arch || '-'}`;
+
+    if (chartsMounted && chartHandles.length === 4 && (range === '1m' || range === '10m')) {
+      const pt = {
+        timestamp: m.collected_at || new Date().toISOString(),
+        cpu_percent: m.cpu_percent || 0,
+        mem_percent: m.mem_percent || 0,
+        net_rx_bps: m.net_rx_bps || 0,
+        net_tx_bps: m.net_tx_bps || 0,
+        disk_read_bps: m.disk_read_bps || 0,
+        disk_write_bps: m.disk_write_bps || 0,
+      };
+      const cap = range === '1m' ? 24 : 120;
+      const lastTs = lastHist.length ? lastHist[lastHist.length - 1].timestamp : '';
+      if (!lastTs || lastTs !== pt.timestamp) {
+        lastHist = lastHist.length >= cap ? [...lastHist.slice(lastHist.length - cap + 1), pt] : [...lastHist, pt];
+        const timestamps = lastHist.map((p) => p.timestamp || p.ts || '');
+        const seriesList = [
+          [{ label: t('cpuLabel'), values: lastHist.map((p) => p.cpu_percent || 0) }],
+          [{ label: t('memLabel'), values: lastHist.map((p) => p.mem_percent || 0) }],
+          [
+            { label: 'RX', values: lastHist.map((p) => p.net_rx_bps || 0), color: 'var(--chart-1)' },
+            { label: 'TX', values: lastHist.map((p) => p.net_tx_bps || 0), color: 'var(--chart-2)' },
+          ],
+          [
+            { label: 'R', values: lastHist.map((p) => p.disk_read_bps || 0), color: 'var(--chart-1)' },
+            { label: 'W', values: lastHist.map((p) => p.disk_write_bps || 0), color: 'var(--chart-3)' },
+          ],
+        ];
+        seriesList.forEach((s, idx) => {
+          chartHandles[idx].update(s, timestamps, ageLabel, measuredWidths ? measuredWidths[idx] : null);
+        });
+      }
+    }
+  };
+
+  if (typeof ctx.onLiveMetric === 'function') {
+    const unsubMetric = ctx.onLiveMetric(applyLiveMetric);
+    ctx.scope.onCleanup(unsubMetric);
+  }
 
   const restartProbesPoller = () => {
     if (probesPoller) { probesPoller.stop(); probesPoller = null; }
@@ -473,7 +561,9 @@ export async function mount(el, ctx) {
       ? chartHandles.map((h) => (typeof h.measure === 'function' ? h.measure() : null))
       : null;
 
-    lastUpdatedMs = Date.now();
+    lastSnapMs = Date.now();
+    lastHist = hist;
+    lastUpdatedMs = lastSnapMs;
     const ageLabel = t('liveUpdated', { n: 0 });
     const ageEl = el.querySelector('#ov-age');
     if (ageEl) ageEl.textContent = ageLabel;

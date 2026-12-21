@@ -135,6 +135,8 @@ export async function mount(el, ctx) {
   await render();
 }
 
+const SITES_PAGE_SIZE = 200;
+
 async function renderSitesList(body, actionsEl, ctx, reload, switchToACME) {
   const t = ctx.t;
   const [sitesResp, certsResp] = await Promise.all([
@@ -143,6 +145,7 @@ async function renderSitesList(body, actionsEl, ctx, reload, switchToACME) {
   ]);
   const sites = asArray(sitesResp);
   const certs = asArray(certsResp);
+  let sitesPage = 0;
 
   if (actionsEl) {
     actionsEl.innerHTML = `<button type="button" class="btn btn-primary btn-sm" id="btn-new-site">${icon('plus', 13)}<span>${esc(t('site.createTitle'))}</span></button>`;
@@ -160,37 +163,73 @@ async function renderSitesList(body, actionsEl, ctx, reload, switchToACME) {
           <th>${esc(t('colStatus'))}</th>
           <th>${esc(t('colActions'))}</th>
         </tr></thead>
-        <tbody>
-          ${
-            sites.length === 0
-              ? `<tr><td colspan="7" class="empty-cell">${emptyState({ iconName: 'sites', title: t('sitesEmpty'), ctaLabel: t('site.createTitle'), ctaAttr: 'id="empty-new-site"' })}</td></tr>`
-              : sites
-                  .map(
-                    (s) => `<tr>
-                      <td class="col-primary mono bold">${esc(s.name)}</td>
-                      <td class="mono text-xs" data-label="${esc(t('colDomains'))}">${asArray(s.domains).map(esc).join(', ') || '-'}</td>
-                      <td class="mono text-xs truncate max-w-220" data-label="${esc(t('colUpstream'))}">${esc(s.upstream || s.static_root || '-')}</td>
-                      <td data-label="${esc(t('colEngine'))}"><span class="badge info">${esc(s.proxy_engine || 'caddy')}</span></td>
-                      <td data-label="${esc(t('colTLS'))}"><span class="badge ${s.tls_mode === 'off' || (!s.tls_mode && !s.auto_https) ? '' : 'ok'}">${esc(s.tls_mode || (s.auto_https ? 'auto' : 'off'))}</span></td>
-                      <td data-label="${esc(t('colStatus'))}">${badgeForStatus(s.enabled ? 'enabled' : 'disabled')} ${s.last_probe ? `<span class="badge ${s.last_probe.ok ? 'ok' : 'danger'} num">${esc(s.last_probe.status || t('status.error'))} · ${esc(s.last_probe.latency_ms)}ms</span>` : ''}</td>
-                      <td class="col-actions"><div class="table-actions">
-                        <button type="button" class="btn btn-sm" data-logs="${esc(s.name)}">${esc(t('site.tailLogs'))}</button>
-                        <button type="button" class="btn btn-sm" data-revs="${esc(s.name)}">${esc(t('tabRevisions'))}</button>
-                        <button type="button" class="btn btn-sm" data-stats="${esc(s.name)}">${esc(t('site.accessStatsTitle'))}</button>
-                        <button type="button" class="btn btn-sm" data-ssl="${esc(s.name)}">${esc(t('site.issueSSL'))}</button>
-                        <button type="button" class="btn btn-sm" data-add-probe="${esc(s.name)}">${esc(t('site.addProbe'))}</button>
-                        ${s.upstream ? `<button type="button" class="btn btn-sm" data-probe="${esc(s.name)}">${esc(t('probe'))}</button>` : ''}
-                        <button type="button" class="btn btn-sm" data-edit="${esc(s.name)}">${esc(t('common.edit'))}</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-del="${esc(s.name)}">${esc(t('common.delete'))}</button>
-                      </div></td>
-                    </tr>`
-                  )
-                  .join('')
-          }
-        </tbody>
+        <tbody id="sites-tbody"></tbody>
       </table>
     </div>
+    <div class="card-foot" id="sites-pager" hidden></div>
   </div>`;
+
+  const tbody = body.querySelector('#sites-tbody');
+  const pager = body.querySelector('#sites-pager');
+
+  const paintSitesPage = () => {
+    if (!tbody) return;
+    const total = sites.length;
+    const pages = Math.max(1, Math.ceil(total / SITES_PAGE_SIZE));
+    if (sitesPage >= pages) sitesPage = pages - 1;
+    if (sitesPage < 0) sitesPage = 0;
+    const start = sitesPage * SITES_PAGE_SIZE;
+    const pageItems = sites.slice(start, start + SITES_PAGE_SIZE);
+
+    tbody.innerHTML =
+      total === 0
+        ? `<tr><td colspan="7" class="empty-cell">${emptyState({ iconName: 'sites', title: t('sitesEmpty'), ctaLabel: t('site.createTitle'), ctaAttr: 'id="empty-new-site"' })}</td></tr>`
+        : pageItems
+            .map(
+              (s) => `<tr>
+                <td class="col-primary mono bold">${esc(s.name)}</td>
+                <td class="mono text-xs" data-label="${esc(t('colDomains'))}">${asArray(s.domains).map(esc).join(', ') || '-'}</td>
+                <td class="mono text-xs truncate max-w-220" data-label="${esc(t('colUpstream'))}">${esc(s.upstream || s.static_root || '-')}</td>
+                <td data-label="${esc(t('colEngine'))}"><span class="badge info">${esc(s.proxy_engine || 'caddy')}</span></td>
+                <td data-label="${esc(t('colTLS'))}"><span class="badge ${s.tls_mode === 'off' || (!s.tls_mode && !s.auto_https) ? '' : 'ok'}">${esc(s.tls_mode || (s.auto_https ? 'auto' : 'off'))}</span></td>
+                <td data-label="${esc(t('colStatus'))}">${badgeForStatus(s.enabled ? 'enabled' : 'disabled')} ${s.last_probe ? `<span class="badge ${s.last_probe.ok ? 'ok' : 'danger'} num">${esc(s.last_probe.status || t('status.error'))} · ${esc(s.last_probe.latency_ms)}ms</span>` : ''}</td>
+                <td class="col-actions"><div class="table-actions">
+                  <button type="button" class="btn btn-sm" data-logs="${esc(s.name)}">${esc(t('site.tailLogs'))}</button>
+                  <button type="button" class="btn btn-sm" data-revs="${esc(s.name)}">${esc(t('tabRevisions'))}</button>
+                  <button type="button" class="btn btn-sm" data-stats="${esc(s.name)}">${esc(t('site.accessStatsTitle'))}</button>
+                  <button type="button" class="btn btn-sm" data-ssl="${esc(s.name)}">${esc(t('site.issueSSL'))}</button>
+                  <button type="button" class="btn btn-sm" data-add-probe="${esc(s.name)}">${esc(t('site.addProbe'))}</button>
+                  ${s.upstream ? `<button type="button" class="btn btn-sm" data-probe="${esc(s.name)}">${esc(t('probe'))}</button>` : ''}
+                  <button type="button" class="btn btn-sm" data-edit="${esc(s.name)}">${esc(t('common.edit'))}</button>
+                  <button type="button" class="btn btn-sm btn-danger" data-del="${esc(s.name)}">${esc(t('common.delete'))}</button>
+                </div></td>
+              </tr>`
+            )
+            .join('');
+
+    if (pager) {
+      if (total <= SITES_PAGE_SIZE) {
+        pager.hidden = true;
+      } else {
+        const from = start + 1;
+        const to = start + pageItems.length;
+        pager.hidden = false;
+        pager.innerHTML = `<button type="button" class="btn btn-sm" id="sites-prev"${sitesPage === 0 ? ' disabled' : ''}>${esc(t('audit.prevPage'))}</button>
+          <span class="mono text-xs subtle">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page: sitesPage + 1, pages }))}</span>
+          <button type="button" class="btn btn-sm" id="sites-next"${to >= total ? ' disabled' : ''}>${esc(t('audit.nextPage'))}</button>`;
+      }
+    }
+  };
+  paintSitesPage();
+  pager?.addEventListener('click', (e) => {
+    if (e.target.closest('#sites-prev') && sitesPage > 0) {
+      sitesPage--;
+      paintSitesPage();
+    } else if (e.target.closest('#sites-next') && (sitesPage + 1) * SITES_PAGE_SIZE < sites.length) {
+      sitesPage++;
+      paintSitesPage();
+    }
+  });
 
   const openEditor = (existing) => {
     const s = existing || {
@@ -408,23 +447,34 @@ async function renderSitesList(body, actionsEl, ctx, reload, switchToACME) {
   };
 
   actionsEl?.querySelector('#btn-new-site')?.addEventListener('click', () => openEditor(null));
-  body.querySelector('#empty-new-site')?.addEventListener('click', () => openEditor(null));
-  body.querySelectorAll('[data-edit]').forEach((b) =>
-    b.addEventListener('click', () => openEditor(sites.find((s) => s.name === b.dataset.edit)))
-  );
-  body.querySelectorAll('[data-logs]').forEach((b) =>
-    b.addEventListener('click', () => ctx.navigate('logs', { params: { source: `site:${b.dataset.logs}` } }))
-  );
-  body.querySelectorAll('[data-ssl]').forEach((b) =>
-    b.addEventListener('click', () => switchToACME())
-  );
-  body.querySelectorAll('[data-add-probe]').forEach((b) =>
-    b.addEventListener('click', () => ctx.navigate('overview', { params: { tab: 'probes' } }))
-  );
-  body.querySelectorAll('[data-revs]').forEach((b) =>
-    b.addEventListener('click', () =>
-      withBusy(b, async () => {
-        const name = b.dataset.revs;
+  tbody?.addEventListener('click', async (e) => {
+    const emptyNew = e.target.closest('#empty-new-site');
+    if (emptyNew) {
+      openEditor(null);
+      return;
+    }
+    const editBtn = e.target.closest('[data-edit]');
+    if (editBtn) {
+      openEditor(sites.find((s) => s.name === editBtn.dataset.edit));
+      return;
+    }
+    const logsBtn = e.target.closest('[data-logs]');
+    if (logsBtn) {
+      ctx.navigate('logs', { params: { source: `site:${logsBtn.dataset.logs}` } });
+      return;
+    }
+    if (e.target.closest('[data-ssl]')) {
+      switchToACME();
+      return;
+    }
+    if (e.target.closest('[data-add-probe]')) {
+      ctx.navigate('overview', { params: { tab: 'probes' } });
+      return;
+    }
+    const revsBtn = e.target.closest('[data-revs]');
+    if (revsBtn) {
+      withBusy(revsBtn, async () => {
+        const name = revsBtn.dataset.revs;
         try {
           const revs = asArray(await keelAPI.siteRevisions(name, ctx.scope.signal));
           openDrawer({
@@ -446,40 +496,40 @@ async function renderSitesList(body, actionsEl, ctx, reload, switchToACME) {
                     .join('')}</tbody>
                 </table></div>`,
             onMount: (root, close) => {
-              root.querySelectorAll('[data-rb-rev]').forEach((rb) =>
-                rb.addEventListener('click', async () => {
-                  const ok = await confirmDialog({
-                    title: t('site.rollbackRevision'),
-                    message: t('site.rollbackConfirm', { name, rev: rb.dataset.rbRev }),
-                    danger: true,
-                  });
-                  if (!ok) return;
-                  withBusy(rb, async () => {
-                    try {
-                      await keelAPI.rollbackRevision(rb.dataset.rbRev);
-                      toast(t('status.rolled_back'), 'ok');
-                      close();
-                      reload();
-                    } catch (err) { toast(err.message, 'error'); }
-                  });
-                })
-              );
+              root.addEventListener('click', async (ev) => {
+                const rb = ev.target.closest('[data-rb-rev]');
+                if (!rb) return;
+                const ok = await confirmDialog({
+                  title: t('site.rollbackRevision'),
+                  message: t('site.rollbackConfirm', { name, rev: rb.dataset.rbRev }),
+                  danger: true,
+                });
+                if (!ok) return;
+                withBusy(rb, async () => {
+                  try {
+                    await keelAPI.rollbackRevision(rb.dataset.rbRev);
+                    toast(t('status.rolled_back'), 'ok');
+                    close();
+                    reload();
+                  } catch (err) { toast(err.message, 'error'); }
+                });
+              });
             },
           });
         } catch (err) { toast(err.message, 'error'); }
-      })
-    )
-  );
-  body.querySelectorAll('[data-stats]').forEach((b) =>
-    b.addEventListener('click', () =>
-      withBusy(b, async () => {
+      });
+      return;
+    }
+    const statsBtn = e.target.closest('[data-stats]');
+    if (statsBtn) {
+      withBusy(statsBtn, async () => {
         try {
-          const st = (await keelAPI.siteAccessStats(b.dataset.stats)) || {};
+          const st = (await keelAPI.siteAccessStats(statsBtn.dataset.stats)) || {};
           const paths = asArray(st.top_paths);
           const ips = asArray(st.top_ips);
           const errs = asArray(st.recent_errors);
           openDrawer({
-            title: `${t('site.accessStatsTitle')}: ${b.dataset.stats}`,
+            title: `${t('site.accessStatsTitle')}: ${statsBtn.dataset.stats}`,
             size: 'lg',
             bodyHTML: !st.total_requests
               ? emptyState({ iconName: 'activity', title: t('siteAccessStatsEmpty') })
@@ -497,43 +547,43 @@ async function renderSitesList(body, actionsEl, ctx, reload, switchToACME) {
                   ${errs.length ? `<div class="card"><div class="card-head"><h3 class="card-title">${esc(t('common.error'))}</h3></div><div class="table-wrap"><table><tbody>${errs.map((er) => `<tr><td class="num text-xs">${esc(er.status)}</td><td class="mono text-xs">${esc(er.method || '')} ${esc(er.path || '')}</td><td class="mono text-xs subtle">${esc(er.client_ip || '')}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
                 </div>`,
             onMount: (root, close) => {
-              root.querySelectorAll('[data-ban-ip]').forEach((bn) =>
-                bn.addEventListener('click', () => {
-                  close();
-                  ctx.navigate('security', { params: { tab: 'fail2ban', ban: bn.dataset.banIp } });
-                })
-              );
+              root.addEventListener('click', (ev) => {
+                const bn = ev.target.closest('[data-ban-ip]');
+                if (!bn) return;
+                close();
+                ctx.navigate('security', { params: { tab: 'fail2ban', ban: bn.dataset.banIp } });
+              });
             },
           });
         } catch (err) { toast(err.message, 'error'); }
-      })
-    )
-  );
-  body.querySelectorAll('[data-probe]').forEach((b) =>
-    b.addEventListener('click', () =>
-      withBusy(b, async () => {
+      });
+      return;
+    }
+    const probeBtn = e.target.closest('[data-probe]');
+    if (probeBtn) {
+      withBusy(probeBtn, async () => {
         try {
-          const res = await keelAPI.probeSite(b.dataset.probe);
+          const res = await keelAPI.probeSite(probeBtn.dataset.probe);
           toast(`${t('site.probed')}: HTTP ${res.status} · ${res.latency_ms}ms`, res.ok ? 'ok' : 'error');
           reload();
         } catch (err) { toast(err.message, 'error'); }
-      })
-    )
-  );
-  body.querySelectorAll('[data-del]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      const name = b.dataset.del;
+      });
+      return;
+    }
+    const delBtn = e.target.closest('[data-del]');
+    if (delBtn) {
+      const name = delBtn.dataset.del;
       const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name }), message: t('confirmDeleteReversible'), danger: true });
       if (!ok) return;
-      withBusy(b, async () => {
+      withBusy(delBtn, async () => {
         try {
           await keelAPI.deleteSite(name);
           toast(t('site.deleted'), 'ok');
           reload();
         } catch (err) { toast(err.message, 'error'); }
       });
-    })
-  );
+    }
+  });
 
   if (ctx.route.id) {
     const match = sites.find((s) => s.name === ctx.route.id);
@@ -544,6 +594,7 @@ async function renderSitesList(body, actionsEl, ctx, reload, switchToACME) {
 async function renderCerts(body, actionsEl, ctx, reload) {
   const t = ctx.t;
   const certs = asArray(await keelAPI.certs(ctx.scope.signal).catch(() => []));
+  let certsPage = 0;
 
   if (actionsEl) {
     actionsEl.innerHTML = `<div class="action-group">
@@ -564,27 +615,59 @@ async function renderCerts(body, actionsEl, ctx, reload) {
           <th>${esc(t('colStatus'))}</th>
           <th>${esc(t('colActions'))}</th>
         </tr></thead>
-        <tbody>
-          ${
-            certs.length === 0
-              ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'lock', title: t('certsEmpty') })}</td></tr>`
-              : certs
-                  .map(
-                    (c) => `<tr>
-                      <td class="col-primary mono bold">${esc(c.name || c.subject || c.id)}</td>
-                      <td class="text-xs muted" data-label="${esc(t('site.certColIssuer'))}">${esc(c.issuer || '-')}</td>
-                      <td class="mono text-xs" data-label="SANs">${asArray(c.sans || c.dns_names).map(esc).join(', ') || '-'}</td>
-                      <td class="num text-xs nowrap" data-label="${esc(t('site.certColExpires'))}">${c.not_after ? esc(formatTime(c.not_after, ctx.lang())) : '-'}</td>
-                      <td data-label="${esc(t('colStatus'))}">${badgeForStatus(c.status || 'valid')}</td>
-                      <td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-cert-del="${esc(c.id)}">${esc(t('common.delete'))}</button></td>
-                    </tr>`
-                  )
-                  .join('')
-          }
-        </tbody>
+        <tbody id="certs-tbody"></tbody>
       </table>
     </div>
+    <div class="card-foot" id="certs-pager" hidden></div>
   </div>`;
+
+  const certsTbody = body.querySelector('#certs-tbody');
+  const certsPager = body.querySelector('#certs-pager');
+  const paintCertsPage = () => {
+    if (!certsTbody) return;
+    const total = certs.length;
+    const pages = Math.max(1, Math.ceil(total / SITES_PAGE_SIZE));
+    if (certsPage >= pages) certsPage = pages - 1;
+    const start = certsPage * SITES_PAGE_SIZE;
+    const pageItems = certs.slice(start, start + SITES_PAGE_SIZE);
+    certsTbody.innerHTML =
+      total === 0
+        ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'lock', title: t('certsEmpty') })}</td></tr>`
+        : pageItems
+            .map(
+              (c) => `<tr>
+                <td class="col-primary mono bold">${esc(c.name || c.subject || c.id)}</td>
+                <td class="text-xs muted" data-label="${esc(t('site.certColIssuer'))}">${esc(c.issuer || '-')}</td>
+                <td class="mono text-xs" data-label="SANs">${asArray(c.sans || c.dns_names).map(esc).join(', ') || '-'}</td>
+                <td class="num text-xs nowrap" data-label="${esc(t('site.certColExpires'))}">${c.not_after ? esc(formatTime(c.not_after, ctx.lang())) : '-'}</td>
+                <td data-label="${esc(t('colStatus'))}">${badgeForStatus(c.status || 'valid')}</td>
+                <td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-cert-del="${esc(c.id)}">${esc(t('common.delete'))}</button></td>
+              </tr>`
+            )
+            .join('');
+    if (certsPager) {
+      if (total <= SITES_PAGE_SIZE) {
+        certsPager.hidden = true;
+      } else {
+        const from = start + 1;
+        const to = start + pageItems.length;
+        certsPager.hidden = false;
+        certsPager.innerHTML = `<button type="button" class="btn btn-sm" id="certs-prev"${certsPage === 0 ? ' disabled' : ''}>${esc(t('audit.prevPage'))}</button>
+          <span class="mono text-xs subtle">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page: certsPage + 1, pages }))}</span>
+          <button type="button" class="btn btn-sm" id="certs-next"${to >= total ? ' disabled' : ''}>${esc(t('audit.nextPage'))}</button>`;
+      }
+    }
+  };
+  paintCertsPage();
+  certsPager?.addEventListener('click', (e) => {
+    if (e.target.closest('#certs-prev') && certsPage > 0) {
+      certsPage--;
+      paintCertsPage();
+    } else if (e.target.closest('#certs-next') && (certsPage + 1) * SITES_PAGE_SIZE < certs.length) {
+      certsPage++;
+      paintCertsPage();
+    }
+  });
 
   actionsEl?.querySelector('#cert-inspect')?.addEventListener('click', () => {
     formModal({
@@ -646,19 +729,19 @@ async function renderCerts(body, actionsEl, ctx, reload) {
     });
   });
 
-  body.querySelectorAll('[data-cert-del]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      const ok = await confirmDialog({ title: t('common.delete'), message: t('site.certDeleteConfirm'), danger: true });
-      if (!ok) return;
-      withBusy(b, async () => {
-        try {
-          await keelAPI.deleteCert(b.dataset.certDel);
-          toast(t('site.certDeleted'), 'ok');
-          reload();
-        } catch (err) { toast(err.message, 'error'); }
-      });
-    })
-  );
+  certsTbody?.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-cert-del]');
+    if (!b) return;
+    const ok = await confirmDialog({ title: t('common.delete'), message: t('site.certDeleteConfirm'), danger: true });
+    if (!ok) return;
+    withBusy(b, async () => {
+      try {
+        await keelAPI.deleteCert(b.dataset.certDel);
+        toast(t('site.certDeleted'), 'ok');
+        reload();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  });
 }
 
 async function renderACME(body, actionsEl, ctx, reload) {

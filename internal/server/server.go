@@ -5,14 +5,12 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"mime"
 	"net"
 	"net/http"
@@ -76,8 +74,8 @@ type Server struct {
 	terminals        *terminalRegistry
 	mux              *http.ServeMux
 	limiter          *auth.LoginGuard
-	assetOnce        sync.Once
-	assetSum         map[string]string
+	logHub           *logFanoutHub
+	eventsHub        *eventsFanoutHub
 	alertInterval    time.Duration
 	alertCancel      context.CancelFunc
 	alertWG          sync.WaitGroup
@@ -259,7 +257,7 @@ func New(cfg Config) (*Server, error) {
 	s.refreshSettingsCache()
 	s.wirePlanAppliers()
 	s.wireMCPProviders()
-	s.precomputeAssetETags()
+	s.initStreamHubs()
 	s.registerRoutes()
 	s.startAlertsLoop()
 	s.startACMELoop()
@@ -272,6 +270,12 @@ func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) SetupToken() string  { return s.setupToken }
 
 func (s *Server) Close() error {
+	if s.logHub != nil {
+		s.logHub.Close()
+	}
+	if s.eventsHub != nil {
+		s.eventsHub.Close()
+	}
 	if s.probes != nil {
 		s.probes.Close()
 	}
@@ -327,26 +331,6 @@ func (s *Server) resolveCertPaths(certID string) (certPath, keyPath string, ok b
 		return "", "", false
 	}
 	return certAbs, keyAbs, true
-}
-
-func (s *Server) precomputeAssetETags() {
-	s.assetOnce.Do(func() {
-		sums := make(map[string]string)
-		dist := web.DistFS()
-		_ = fs.WalkDir(dist, ".", func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			data, rErr := fs.ReadFile(dist, p)
-			if rErr != nil {
-				return nil
-			}
-			h := sha256.Sum256(data)
-			sums[p] = `W/"` + hex.EncodeToString(h[:8]) + `"`
-			return nil
-		})
-		s.assetSum = sums
-	})
 }
 
 // ---- Middleware ----
@@ -609,6 +593,7 @@ func conditionalGzip(next http.Handler) http.Handler {
 			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
 			p == "/healthz" ||
 			strings.HasPrefix(p, "/.well-known/acme-challenge/") ||
+			p == "/api/v1/events" ||
 			p == "/api/v1/logs/stream" ||
 			p == "/api/v1/terminal/ws" ||
 			strings.HasSuffix(p, "/download") ||
@@ -695,6 +680,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/dashboard/snapshot", s.withAuth(model.ScopeReadOnly, false, s.handleDashboardSnapshot))
 	m.HandleFunc("GET /api/v1/metrics/history", s.withAuth(model.ScopeReadOnly, false, s.handleMetricsHistory))
 	m.HandleFunc("GET /api/v1/search", s.withAuth(model.ScopeReadOnly, false, s.handleGlobalSearch))
+	m.HandleFunc("GET /api/v1/events", s.withAuth(model.ScopeReadOnly, false, s.handleEventsSSE))
 	m.HandleFunc("GET /api/v1/overview", s.withAuth(model.ScopeReadOnly, false, s.handleOverview))
 	m.HandleFunc("GET /api/v1/host/metrics", s.withAuth(model.ScopeReadOnly, false, func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 		writeOK(w, http.StatusOK, s.sampler.Latest())
@@ -789,7 +775,7 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/audit/export", s.withAuth(model.ScopeOperator, true, s.handleExportAudit))
 
 	// Uptime Probes
-	m.HandleFunc("GET /api/v1/probes", s.withAuth(model.ScopeReadOnly, false, s.handleListProbes))
+	m.HandleFunc("GET /api/v1/probes", s.withAuth(model.ScopeReadOnly, false, withWeakETag(s.handleListProbes)))
 	m.HandleFunc("POST /api/v1/probes", s.withAuth(model.ScopeOperator, true, s.handleSaveProbe))
 	m.HandleFunc("PUT /api/v1/probes/{id}", s.withAuth(model.ScopeOperator, true, s.handleUpdateProbe))
 	m.HandleFunc("DELETE /api/v1/probes/{id}", s.withAuth(model.ScopeOperator, true, s.handleDeleteProbe))
@@ -1251,7 +1237,7 @@ func (s *Server) buildOverviewData(rng string) overviewBundle {
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	writeOK(w, http.StatusOK, s.buildOverview("1h"))
+	writeOKWithETag(w, r, http.StatusOK, s.buildOverview("1h"))
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -2188,90 +2174,6 @@ func (s *Server) handleTailLogs(w http.ResponseWriter, r *http.Request, id auth.
 	writeOK(w, http.StatusOK, entries)
 }
 
-func (s *Server) handleStreamLogs(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	source, err := s.validateLogSource(r.URL.Query().Get("source"), r.URL.Query().Get("target"))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "logs_error", err.Error())
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeErr(w, http.StatusInternalServerError, "sse_unsupported", "streaming unsupported")
-		return
-	}
-	query := r.URL.Query().Get("q")
-	level := r.URL.Query().Get("level")
-	since := strings.TrimSpace(r.URL.Query().Get("since"))
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-
-	seen := make(map[string]bool)
-	entryKey := func(e runtime.LogEntry) string {
-		return e.Timestamp + "|" + e.Source + "|" + e.Message
-	}
-
-	sendDelta := func(initial bool) {
-		cursor := ""
-		if initial {
-			cursor = since
-		}
-		entries, tErr := s.runtime.TailLogsSince(source, "", 120, query, level, cursor)
-		if tErr != nil {
-			return
-		}
-		batch := make([]runtime.LogEntry, 0, len(entries))
-		for _, e := range entries {
-			if since != "" && e.Timestamp != "" && e.Timestamp <= since && initial {
-				seen[entryKey(e)] = true
-				continue
-			}
-			k := entryKey(e)
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			batch = append(batch, e)
-		}
-		// Keep seen map bounded for long-lived streams.
-		if len(seen) > 1000 {
-			seen = make(map[string]bool, len(entries))
-			for _, e := range entries {
-				seen[entryKey(e)] = true
-			}
-		}
-		if len(batch) == 0 {
-			if initial {
-				_, _ = fmt.Fprint(w, "event: logs\ndata: []\n\n")
-				flusher.Flush()
-			}
-			return
-		}
-		b, _ := json.Marshal(batch)
-		_, _ = fmt.Fprintf(w, "event: logs\ndata: %s\n\n", b)
-		flusher.Flush()
-	}
-
-	sendDelta(true)
-	pollTicker := time.NewTicker(1500 * time.Millisecond)
-	hbTicker := time.NewTicker(15 * time.Second)
-	defer pollTicker.Stop()
-	defer hbTicker.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-pollTicker.C:
-			sendDelta(false)
-		case <-hbTicker.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
-			flusher.Flush()
-		}
-	}
-}
-
 var secretArgRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*|bearer\s+|password\s*[:=]\s*|--password\s+|token\s*[:=]\s*|secret\s*[:=]\s*|api[_-]?key\s*[:=]\s*)([^\s"']+)`)
 
 func redactCommand(cmd string) string {
@@ -2435,47 +2337,45 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		reqPath = "index.html"
 	}
 	versioned := strings.TrimSpace(r.URL.Query().Get("v")) != ""
-	// Fast path: match precomputed immutable ETag before touching embedded FS bytes.
-	if reqPath != "index.html" {
-		if etag, ok := s.assetSum[reqPath]; ok && r.Header.Get("If-None-Match") == etag {
-			setAssetHeaders(w, reqPath, etag, versioned)
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
-	dist := web.DistFS()
-	data, err := fs.ReadFile(dist, reqPath)
-	if err != nil {
+	raw, gz, etag, ct, ok := web.AssetEntry(reqPath)
+	if !ok {
 		// Never mask missing static assets with 200 index.html.
 		if ext := strings.ToLower(path.Ext(reqPath)); ext != "" && ext != ".html" {
 			writeErr(w, http.StatusNotFound, "not_found", "asset not found")
 			return
 		}
-		data, err = fs.ReadFile(dist, "index.html")
-		if err != nil {
+		raw, gz, etag, ct, ok = web.AssetEntry("index.html")
+		if !ok {
 			http.Error(w, "UI assets missing", http.StatusInternalServerError)
 			return
 		}
 		reqPath = "index.html"
 		versioned = false
 	}
-	etag := s.assetSum[reqPath]
-	if etag == "" {
-		sum := sha256.Sum256(data)
-		etag = `W/"` + hex.EncodeToString(sum[:8]) + `"`
-	}
 	setAssetHeaders(w, reqPath, etag, versioned)
-	if reqPath != "index.html" && r.Header.Get("If-None-Match") == etag {
+	if w.Header().Get("Content-Type") == "" && ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if reqPath != "index.html" && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if len(gz) > 0 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gz)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = w.Write(raw)
 }
 
 // ---- Helpers ----
