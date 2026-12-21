@@ -110,3 +110,59 @@ func TestSamplerLifecycleAndProcesses(t *testing.T) {
 		t.Fatal("expected disallowed signal rejected")
 	}
 }
+
+func TestLinuxProcessMetadataAndCPUDeltas(t *testing.T) {
+	users := parseEtcPasswd("# comment\nroot:x:0:0:root:/root:/bin/sh\nantigravity:x:1000:1000::/home/antigravity:/bin/bash\n")
+	if users[0] != "root" || users[1000] != "antigravity" {
+		t.Fatalf("unexpected /etc/passwd parse: %+v", users)
+	}
+
+	// Process comm with spaces and parentheses must parse cleanly.
+	statLine := "1234 (my (weird) proc) S 1 1234 1234 0 -1 4194304 100 0 0 0 150 50 0 0 20 0 4 0 987654 12345 100"
+	ticks, start, ok := parseProcPIDStat(statLine)
+	if !ok || ticks != 200 || start != 987654 {
+		t.Fatalf("unexpected /proc/<pid>/stat parse: ticks=%d start=%d ok=%v", ticks, start, ok)
+	}
+
+	t0 := time.Now()
+	prev := procCPUSample{ticks: 100, startTime: 500}
+	if pct := computeProcCPUPercent(t0, time.Time{}, prev, false, prev); pct != 0 {
+		t.Fatalf("expected 0 on initial sample, got %v", pct)
+	}
+	if pct := computeProcCPUPercent(t0.Add(2*time.Second), t0, prev, true, procCPUSample{ticks: 150, startTime: 500}); pct != 25 {
+		t.Fatalf("expected 25%% CPU (50 ticks / 2s), got %v", pct)
+	}
+	// PID reuse (startTime mismatch) must return 0.
+	if pct := computeProcCPUPercent(t0.Add(2*time.Second), t0, prev, true, procCPUSample{ticks: 500, startTime: 999}); pct != 0 {
+		t.Fatalf("expected 0 on PID reuse, got %v", pct)
+	}
+
+	procs, err := ListProcesses(50, "mem")
+	if err != nil {
+		t.Fatalf("ListProcesses: %v", err)
+	}
+	if len(procs) > 0 {
+		hasUser, hasMem := false, false
+		for _, p := range procs {
+			if p.User != "" {
+				hasUser = true
+			}
+			if p.MemPercent > 0 {
+				hasMem = true
+			}
+		}
+		if !hasUser || !hasMem {
+			t.Fatalf("expected Linux ListProcesses to populate User and MemPercent, got hasUser=%v hasMem=%v sample=%+v", hasUser, hasMem, procs[0])
+		}
+	}
+	time.Sleep(80 * time.Millisecond)
+	procs2, err := ListProcesses(50, "cpu")
+	if err != nil {
+		t.Fatalf("second ListProcesses: %v", err)
+	}
+	for _, p := range procs2 {
+		if p.CPUPercent < 0 {
+			t.Fatalf("negative CPUPercent: %+v", p)
+		}
+	}
+}

@@ -1,6 +1,6 @@
-# Keel HTTP, SSE & WebSocket API Reference (`v1.1.2`)
+# Keel HTTP, SSE & WebSocket API Reference (`v1.3.0`)
 
-Base prefix: `/api/v1` (except `GET /healthz`, `GET /.well-known/acme-challenge/{token}`, and Bearer-protected `POST /mcp`). Keel registers **194** HTTP routes total (`193` API/protocol/challenge routes plus `GET /` for the embedded UI), of which **42** enforce `sessionOnly` browser authentication.
+Base prefix: `/api/v1` (except `GET /healthz`, `GET /favicon.ico`, `GET /.well-known/acme-challenge/{token}`, and Bearer-protected `POST /mcp`). Keel registers HTTP/SSE/WS endpoints for the embedded UI and API, including `sessionOnly` browser-only administrative routes.
 
 For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentication internals and threat model details, see [SECURITY.md](./SECURITY.md).
 
@@ -19,7 +19,7 @@ For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentica
 - [Firewall & Deadman Rollback](#firewall--deadman-rollback)
 - [Files, Terminal, Console & Snippets](#files-terminal-console--snippets)
 - [Change Plans, Revisions, Drift & Audit](#change-plans-revisions-drift--audit)
-- [Alerts, Processes, OS Updates & Settings](#alerts-processes-os-updates--settings)
+- [Alerts, Probes, Processes, OS Updates & Settings](#alerts-probes-processes-os-updates--settings)
 - [Representative Request & Response Examples](#representative-request--response-examples)
 
 ---
@@ -49,9 +49,9 @@ For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentica
 
 - **Browser cookie auth (`keel_session`)**: `HttpOnly`, `SameSite=Lax`, conditional `Secure` on HTTPS (`24h` absolute TTL, `2h` idle TTL). All cookie-authenticated mutations — including `POST /api/v1/auth/logout` — require `X-Keel-CSRF: <csrf_token>`.
 - **Bearer API tokens (`Authorization: Bearer keel_...`)**: Bypass CSRF and enforce scopes strictly (`read_only` < `read_sensitive` / `propose_only` < `operator`).
-- **`[session]` (`sessionOnly`) routes**: **42** routes reject Bearer tokens (even `operator` scope) and require an interactive browser session. Additionally, `POST /api/v1/databases/connections/{id}/query` rejects `allow_write: true` for Bearer tokens.
+- **`[session]` (`sessionOnly`) routes**: **59** routes reject Bearer tokens (even `operator` scope) and require an interactive browser session. Additionally, `POST /api/v1/databases/connections/{id}/query` rejects `allow_write: true` for Bearer tokens.
 - **Request limits**: `4 MiB` JSON default (`1 MiB` secondary strict helper), `32 MiB` file upload (`+1 MiB` multipart overhead), `2 MiB` text read/edit on `/files/content`. JSON decoders enforce `DisallowUnknownFields`.
-- **Compression (`conditionalGzip`)**: Skips `HEAD`, non-gzip clients, WebSocket upgrades, `/healthz`, `/.well-known/acme-challenge/*`, `/api/v1/logs/stream`, `/api/v1/terminal/ws`, and paths ending in `/download`, `/upload`, or `/export`.
+- **Compression (`conditionalGzip`)**: Skips `HEAD`, non-gzip clients, WebSocket upgrades, `/healthz`, `/.well-known/acme-challenge/*`, `/api/v1/events`, `/api/v1/logs/stream`, `/api/v1/terminal/ws`, and paths ending in `/download`, `/upload`, or `/export`.
 
 ---
 
@@ -59,10 +59,11 @@ For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentica
 
 | Method | Path | Auth | Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/` | Public | Embedded Web UI SPA (strict CSP, ETag / `304`) |
-| `GET` | `/healthz` | None | `{"ok":true,"status":"ok","version":"..."}` (un-gzipped, `no-store`) |
+| `GET` | `/` | Public | Embedded Web UI SPA (pre-compressed `gzip-9`, strict `script-src 'self'` CSP, ETag / `304`, `?v=` `immutable`) |
+| `GET` | `/healthz` | None | `{"ok":true,"status":"ok","version":"..."}` (default `1.3.0`; un-gzipped, `no-store`) |
+| `GET` | `/favicon.ico` | None | Inline SVG favicon (`image/svg+xml`, `max-age=86400`) |
 | `GET` | `/.well-known/acme-challenge/{token}` | None | RFC 8555 ACME HTTP-01 challenge response |
-| `POST` | `/mcp` | Bearer `keel_` token | MCP JSON-RPC 2.0 endpoint (`4 MiB` cap; supports batch arrays; see [MCP.md](./MCP.md)) |
+| `POST` | `/mcp` | Bearer `keel_` token | MCP JSON-RPC 2.0 endpoint (`4 MiB` cap; 20 tools, 13 resources, 6 templates; see [MCP.md](./MCP.md)) |
 
 ---
 
@@ -85,7 +86,7 @@ For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentica
 | `POST` | `/users` | `operator` `[session]` | `{username, password, role}` |
 | `DELETE` | `/users/{username}` | `operator` `[session]` | Deletes user account |
 | `GET` | `/tokens` | `operator` `[session]` | Lists API token metadata (hashes only; never returns plaintext) |
-| `POST` | `/tokens` | `operator` `[session]` | `{name, scope, ttl_seconds?}`; plaintext `keel_...` returned once |
+| `POST` | `/tokens` | `operator` `[session]` | `{name, scope, expires_in_days?}` (`1–3650` days); plaintext `keel_...` returned once |
 | `DELETE` | `/tokens/{id}` | `operator` `[session]` | Revokes API token |
 
 ---
@@ -94,14 +95,16 @@ For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentica
 
 | Method | Path | Scope | Key Params / Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/meta/capabilities` | `read_only` | Active OS drivers (`proxy`, `firewall`, `docker`, `systemctl`), `allow_shell`, `pty_available` (`true` on Linux PTY; `false` on pipe fallback) |
-| `GET` | `/dashboard/snapshot` | `read_only` | Batched overview + topology + pending counts for initial load |
-| `GET` | `/overview` | `read_only` | Cached host overview, attention queue, resource counts, recent audit |
+| `GET` | `/meta/capabilities` | `read_only` | Active OS drivers (`proxy`, `firewall`, `docker`, `systemctl`), `allow_shell`, `pty_available` (`true` on Linux zero-CGO PTY; `false` on pipe fallback) |
+| `GET` | `/meta/doctor` | `read_only` | Host readiness diagnostics (CLI/driver availability, warnings, optional v1.1.0+ binaries) |
+| `GET` | `/dashboard/snapshot` | `read_only` | Batched overview + topology + pending counts for initial load (deduped, weak ETag / `304`) |
+| `GET` | `/overview` | `read_only` | Cached host overview, attention queue, resource counts, recent audit (weak ETag / `304`) |
+| `GET` | `/events` | `read_only` | Multiplexed SSE fan-out stream (`text/event-stream`, shared hub, un-gzipped) |
 | `GET` | `/host/metrics` | `read_only` | Latest sampled `HostMetrics` (CPU, load, RAM, disk, inodes, ports) |
 | `GET` | `/metrics/history` | `read_only` | `?range=1m\|10m\|1h\|6h\|24h` |
 | `GET` | `/host/history` | `read_only` | Alias of `/metrics/history` |
-| `GET` | `/topology` | `read_only` | `Domain → Proxy → Upstream → Stack/Container/Service` graph with TLS & container state |
-| `GET` | `/search` | `read_only` | `?q=...` — unified search across views, sites, stacks, services, plans, certs |
+| `GET` | `/topology` | `read_only` | `Domain → Proxy → Upstream → Stack/Container/Service` graph enriched with TLS & probe status |
+| `GET` | `/search` | `read_only` | `?q=...` — indexed unified search across 14 resource kinds (views, sites, stacks, services, plans, certs, databases, ACME orders, alert rules/channels, firewall rules, backup archives, etc.; 40-hit cap, secrets redacted; schedule route `automation?tab=cron`) |
 
 ---
 
@@ -113,7 +116,7 @@ For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentica
 | `POST` | `/sites` | `operator` | Creates site JSON + rendered `Caddyfile`/`reverse-proxy/nginx/<name>.conf` in one atomic batch |
 | `POST` | `/sites/preview` | `read_only` | `{site, op}`; validates, checks domain collisions, returns unified diff & equivalent commands |
 | `GET` | `/sites/{name}` | `read_only` | Gets single site config |
-| `PUT` | `/sites/{name}` | `operator` | Updates site (`domains`, `upstream`/`upstreams`, `static_root`, `redirects`, `ip_allow`/`ip_deny`, `basic_auth_*`, `compress`, `rate_limit_rps`, `custom_snippet`, `tls_mode`, `proxy_engine`) |
+| `PUT` | `/sites/{name}` | `operator` | Updates site (`domains`, `upstream`/`upstreams`, `static_root`, `redirects`, `ip_allow`/`ip_deny`, `basic_auth_*`, `compress`, `rate_limit_rps` → Nginx `limit_req_zone`/`limit_req` w/ `burst=max(5,rps*2) nodelay` or Caddy `caddy-ratelimit` comment, `custom_snippet`, `tls_mode`, `proxy_engine`) |
 | `DELETE` | `/sites/{name}` | `operator` | Deletes site (preserves prior revision blob) |
 | `POST` | `/sites/{name}/probe` | `read_only` | `netguard`-guarded upstream HTTP probe (`allowPrivate=true`; metadata/link-local blocked) |
 | `GET` | `/sites/{name}/access-stats` | `read_only` | Mixed Nginx combined + Caddy JSON analytics (`2xx/3xx/4xx/5xx`, top paths/IPs, errors) |
@@ -123,10 +126,12 @@ For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentica
 | `POST` | `/certs/import` | `operator` `[session]` | Validates & imports PEM certificate chain + private key |
 | `POST` | `/certs/self-signed` | `operator` | Generates ECDSA P-256 self-signed certificate |
 | `DELETE` | `/certs/{id}` | `operator` | Removes managed certificate |
-| `GET` | `/acme/info` | `read_only` | ACME account & provider status (`DefaultStagingMode: true` by default) |
+| `GET` | `/acme/info` | `read_only` | ACME account, `dns_providers`, `has_cloudflare_token`, `has_alidns_credentials`, `has_dnspod_credentials` & `auto_renew` config/status (`DefaultStagingMode: true` by default) |
+| `PUT` | `/acme/auto-renew` | `operator` `[session]` | Updates background ACME auto-renewal (`enabled`, `within_days` `1–90`, `interval_hours` `1–168`; `acme/auto_renew.json`) |
 | `PUT` | `/acme/cloudflare-token` | `operator` `[session]` | Stores Cloudflare DNS-01 token in `secrets/acme_cloudflare_token` (`0600`) |
+| `PUT` / `DELETE` | `/acme/dns-credentials/{provider}` | `operator` `[session]` | Stores or removes DNS-01 credentials (`cloudflare`, `alidns`, `dnspod`) in `secrets/` (strict decode, zero secret echo) |
 | `GET` | `/acme/orders` | `read_only` | Lists Let's Encrypt v2 orders |
-| `POST` | `/acme/orders` | `operator` | Creates order (`domains`, `challenge_type`: `http-01\|dns-01`, `dns_provider`, `staging?`, `directory_url?`); defaults to staging unless `staging: false` or `directory_url` set |
+| `POST` | `/acme/orders` | `operator` | Creates order (`domains`, `challenge_type`: `http-01\|dns-01`, `dns_provider`: `cloudflare\|alidns\|dnspod\|manual`, `dns_credential_key?`, `staging?`, `directory_url?`); defaults to staging unless `staging: false` or `directory_url` set |
 | `GET` | `/acme/orders/{id}` | `read_only` | Inspects single ACME order |
 | `POST` | `/acme/orders/{id}/verify` | `operator` | Triggers HTTP-01 / DNS-01 challenge verification and certificate save |
 | `DELETE` | `/acme/orders/{id}` | `operator` | Deletes order |
@@ -134,7 +139,7 @@ For MCP JSON-RPC 2.0 tools and resources, see [MCP.md](./MCP.md). For authentica
 | `GET` | `/acme/logs` | `read_only` | ACME issuance and renewal logs |
 
 > [!NOTE]
-> Keel instantiates `internal/acme` with `DefaultStagingMode: true` (`internal/server/server.go:145`). Pass `"staging": false` (or an explicit production `directory_url`) once DNS and HTTP-01 reachability are verified to avoid hitting Let's Encrypt production rate limits.
+> Keel instantiates `internal/acme` with `DefaultStagingMode: true` (`internal/server/server.go:166`). Pass `"staging": false` (or an explicit production `directory_url`) once DNS and HTTP-01 reachability are verified to avoid hitting Let's Encrypt production rate limits.
 
 ---
 
@@ -205,7 +210,7 @@ Supported engines: `mysql`, `mariadb`, `postgres`, `redis`, `sqlite`. Passwords 
 
 ## Cron Schedules & Backups
 
-Six cron task types: `shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, `renew_ssl`. Shell interpreters and inline eval flags (`-c`/`-e`/`-r`/`--eval`/`--exec`) are rejected unless both `--allow-shell` and `settings.allow_shell` are enabled.
+Six canonical cron task types: `shell`, `backup_site_config` (legacy alias `backup_site`), `backup_db`, `url_curl`, `clean_keel_logs` (legacy alias `clean_logs`), `renew_ssl`. Shell interpreters and inline eval flags (`-c`/`-e`/`-r`/`--eval`/`--exec`) are rejected unless both `--allow-shell` and `settings.allow_shell` are enabled.
 
 | Method | Path | Scope | Key Params / Notes |
 | :--- | :--- | :--- | :--- |
@@ -225,6 +230,15 @@ Six cron task types: `shell`, `backup_site`, `backup_db`, `url_curl`, `clean_log
 | `POST` | `/backups/archives/{id}/restore-preview` | `operator` | Streaming tar-slip-safe restore preview |
 | `POST` | `/backups/archives/{id}/restore` | `operator` `[session]` | Two-pass restore (`64 MiB`/file, `512 MiB` total, `10,000` entries) + pre-restore safety backup |
 | `DELETE` | `/backups/archives/{id}` | `operator` | Deletes archive file & index entry |
+| `GET` | `/backups/s3` | `read_only` | Reads `{config, has_secret}` (`auto_upload_s3`, etc.; secret key never returned) |
+| `PUT` | `/backups/s3` | `operator` `[session]` | Saves S3 config + optional write-only `secret_key` (vault-only; validated before storing; `400` on missing config/bad key, `502` on upstream error) |
+| `POST` | `/backups/s3/test` | `operator` `[session]` | Tests S3 bucket connectivity (`HeadBucket`, SigV4) |
+| `GET` | `/backups/s3/objects` | `read_only` | Lists remote archives (`ListObjectsV2`, paginated) |
+| `GET` | `/backups/s3/objects/download` | `operator` `[session]` | Streams remote archive (`?key=...`, prefix & traversal guarded, sanitized `Content-Disposition`) |
+| `DELETE` | `/backups/s3/objects` | `operator` `[session]` | Deletes remote archive (`?key=...`, prefix & traversal guarded) |
+| `POST` | `/backups/s3/upload` | `operator` `[session]` | Streams local archive `{name}` to S3 (traversal names rejected) |
+| `POST` | `/backups/s3/restore` | `operator` `[session]` | Downloads remote archive `{key}` and runs verified two-pass restore |
+| `POST` | `/backups/s3/prune` | `operator` `[session]` | Prunes remote archives keeping `{keep}` newest (`0` = `retention_count`) |
 
 ---
 
@@ -239,6 +253,7 @@ Six cron task types: `shell`, `backup_site`, `backup_db`, `url_curl`, `clean_log
 | `POST` | `/security/ssh/keys` | `operator` `[session]` | Adds public key (rejects malformed or duplicate entries) |
 | `DELETE` | `/security/ssh/keys/{id}` | `operator` `[session]` | Removes SSH public key |
 | `GET` | `/security/fail2ban` | `read_only` | Fail2ban jails & banned IP status |
+| `POST` | `/security/fail2ban/ban` | `operator` `[session]` | `{jail, ip}`; strict IP/CIDR + jail validation (audited `security.fail2ban_ban`) |
 | `POST` | `/security/fail2ban/unban` | `operator` `[session]` | `{jail, ip}`; strict IP validation |
 | `GET` | `/security/sessions` | `read_only` | Active OS SSH/TTY login sessions |
 | `GET` | `/toolbox/info` | `read_only` | Hostname, DNS, timezone, swap & kernel info |
@@ -286,16 +301,16 @@ Generic file routes under the `data` root enforce `store.IsProtectedRel` (blocki
 | `POST` | `/files/archive` | `operator` | Creates `.tar.gz` or `.zip` (`256 MiB` cap) |
 | `POST` | `/files/extract` | `operator` | Tar-slip / zip-slip safe extract (`64 MiB`/file, `256 MiB` total, `10,000` entries) |
 | `POST` | `/files/fetch` | `operator` | `netguard` SSRF-guarded remote URL fetch (`64 MiB` cap) |
-| `GET` | `/logs/sources` | `read_only` | Lists sources (`audit`, `keel`, `stack:*`, `site:*`, `service:*`, `cron:*`) |
+| `GET` | `/logs/sources` | `read_only` | Lists sources (`audit`, `keel`, `stack:*`, `site:*`, `service:*`, `cron:*`, and running Docker `container:<id>`) |
 | `GET` | `/logs/tail` | `read_only` | `?source=...&target=...&lines=...&q=...&level=...&since=...` |
-| `GET` | `/logs/stream` | `read_only` | Delta SSE (`text/event-stream`, pre-header source check, un-gzipped) |
+| `GET` | `/logs/stream` | `read_only` | Delta SSE via shared `logFanoutHub` (`text/event-stream`, pre-header source check, 15s `: keepalive`, un-gzipped) |
 | `GET` | `/logs/download` | `operator` | Downloads filtered log snapshot |
 | `POST` | `/console/exec` | `operator` `[session]` | Allow-listed diagnostics unless `--allow-shell`; `512`-char max, `10s` timeout, `256 KiB` output, audited & redacted |
-| `GET` | `/terminal/ws` | `operator` `[session]` | RFC 6455 WebSocket shell; requires **both** `--allow-shell` and `settings.allow_shell`, same-Origin check, max `4` sessions, `2h` timeout, `64 KiB` frame cap; Linux PTY w/ pipe fallback |
+| `GET` | `/terminal/ws` | `operator` `[session]` | RFC 6455 WebSocket shell; requires **both** `--allow-shell` and `settings.allow_shell`, same-Origin check, max `4` sessions, `2h` timeout, `64 KiB` frame cap; zero-CGO Linux PTY w/ `TIOCSWINSZ` resize + `pipe` fallback (vendored `@xterm/xterm@6.0.0` + `addon-fit@0.11.0`, lazy-loaded) |
 | `GET` | `/terminal/sessions` | `operator` `[session]` | Lists active terminal sessions |
 | `GET` | `/terminal/snippets` | `read_only` | Lists Quick Command Snippets |
-| `POST` | `/terminal/snippets` | `operator` | Saves snippet |
-| `DELETE` | `/terminal/snippets/{id}` | `operator` | Deletes snippet |
+| `POST` | `/terminal/snippets` | `operator` `[session]` | Saves snippet |
+| `DELETE` | `/terminal/snippets/{id}` | `operator` `[session]` | Deletes snippet |
 
 ---
 
@@ -304,36 +319,44 @@ Generic file routes under the `data` root enforce `store.IsProtectedRel` (blocki
 | Method | Path | Scope | Key Params / Notes |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/plans` | `read_only` | `?status=...&limit=...`; compact plan summaries |
-| `POST` | `/plans` | `propose_only` | Single-step or `steps[]` (`1–10` steps), default `ttl_seconds: 86400` (`60–604800`); vaults `.env` in `secrets/` |
+| `POST` | `/plans` | `propose_only` | Single-step or `steps[]` (`1–10` steps; `site`, `stack`, `service`, `catalog`, `firewall`, `file`, `alert_rule`, `schedule`, `hosts`), default `ttl_seconds: 86400` (`60–604800`); vaults `.env` in `secrets/` |
 | `GET` | `/plans/{id}` | `read_only` | Full plan details, diff, validation, risk reasons |
 | `POST` | `/plans/{id}/approve` | `operator` | `{confirm_high_risk?}`; applies atomically with LIFO rollback on batch failure |
 | `POST` | `/plans/{id}/reject` | `operator` | `{reason?}` |
 | `POST` | `/plans/{id}/rollback` | `operator` | `{confirm_high_risk?}`; strict LIFO rollback via `plans/<id>.rollback.json` |
 | `GET` | `/revisions` | `read_only` | `?target=...&limit=...` |
 | `GET` | `/revisions/{id}` | `read_only` | Revision metadata & stored content |
-| `GET` | `/revisions/{id}/diff` | `read_only` | Myers unified diff for revision snapshot |
+| `GET` | `/revisions/{id}/diff` | `read_only` | Patience/Myers unified diff for revision snapshot |
 | `POST` | `/revisions/{id}/rollback` | `operator` | Restores revision blob onto disk |
 | `GET` | `/drift` | `read_only` | SHA-256 disk drift vs `revisions/manifest.json` |
 | `POST` | `/drift/adopt` | `operator` | `{path}`; adopts manual SSH edit into revision history |
-| `GET` | `/audit` | `read_only` | `?limit=...&action=...` |
+| `POST` | `/drift/revert` | `operator` `[session]` | `{target}`; reverts drifted file back to last recorded snapshot |
+| `GET` | `/audit` | `read_only` | `?limit=...&offset=...&action=...` (sparse index, real `total`) |
+| `GET` | `/audit/verify` | `read_only` | `?full=1` optional; verifies SHA-256 audit hash chain (`AuditChainReport`; incremental checkpoint by default, CLI: `keel audit verify [--data] [--full] [--json]`, exit `0`/`2`) |
 | `GET` | `/audit/export` | `operator` `[session]` | JSON/CSV export (spreadsheet formula neutralization; un-gzipped) |
 
 ---
 
-## Alerts, Processes, OS Updates & Settings
+## Alerts, Probes, Processes, OS Updates & Settings
 
 | Method | Path | Scope | Key Params / Notes |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/alerts/rules` | `read_only` | `8` rule types: `cpu_high`, `mem_high`, `disk_high`, `inode_high`, `service_down`, `cert_expiring`, `drift_detected`, `backup_failed` |
-| `POST` | `/alerts/rules` | `operator` | Creates rule with sustain window, cooldown, quiet hours |
+| `GET` | `/alerts/rules` | `read_only` | `9` rule types: `cpu_high`, `mem_high`, `disk_high`, `inode_high`, `service_down`, `cert_expiring`, `drift_detected`, `backup_failed`, `probe_down` |
+| `POST` | `/alerts/rules` | `operator` | Creates rule with sustain window, cooldown, quiet hours (`EvaluateTypes` isolates continuous, `probe_down`, and `backup_failed` loops) |
 | `PUT` | `/alerts/rules/{id}` | `operator` | Updates rule |
 | `DELETE` | `/alerts/rules/{id}` | `operator` | Deletes rule |
-| `GET` | `/alerts/channels` | `read_only` | Lists redacted `webhook\|slack\|discord\|telegram` channels |
+| `GET` | `/alerts/channels` | `read_only` | Lists redacted `webhook\|slack\|discord\|telegram\|dingtalk\|feishu\|wecom\|bark\|ntfy` channels |
 | `POST` | `/alerts/channels` | `operator` `[session]` | Saves channel (secret stored in `secrets/`) |
 | `DELETE` | `/alerts/channels/{id}` | `operator` `[session]` | Deletes channel |
-| `POST` | `/alerts/channels/{id}/test` | `operator` `[session]` | Sends test notification via `netguard` SSRF guard |
+| `POST` | `/alerts/channels/{id}/test` | `operator` `[session]` | Sends test notification via IP-pinned `netguard` SSRF guard |
 | `GET` | `/alerts/history` | `read_only` | Firing & resolved alert events (`2 MiB` log file cap) |
-| `GET` | `/alerts/state` | `read_only` | Live alert rule evaluation state |
+| `GET` | `/alerts/state` | `read_only` | Live alert rule evaluation state (weak ETag / `304`) |
+| `GET` | `/probes` | `read_only` | Lists HTTP/TCP uptime probe statuses (`{targets}`, weak ETag / `304`) |
+| `POST` | `/probes` | `operator` `[session]` | Creates HTTP/TCP probe (`netguard`-guarded; metadata always blocked) |
+| `PUT` | `/probes/{id}` | `operator` `[session]` | Updates uptime probe target |
+| `DELETE` | `/probes/{id}` | `operator` `[session]` | Removes uptime probe target |
+| `POST` | `/probes/{id}/run` | `operator` | Runs single probe immediately & returns updated `TargetStatus` |
+| `GET` | `/probes/{id}/history` | `read_only` | Bounded probe run history (`{results}`) |
 | `GET` | `/processes` | `read_only` | `?sort=cpu\|mem&limit=...` |
 | `POST` | `/processes/{pid}/signal` | `operator` `[session]` | Sends allowed OS signal to PID |
 | `GET` | `/system/updates` | `read_only` | Read-only pending package counts (`apt`/`dnf`/`apk`) |

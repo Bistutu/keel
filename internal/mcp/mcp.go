@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -121,6 +124,28 @@ type SecurityProvider interface {
 	ListHosts() (any, error)
 }
 
+type ACMEProvider interface {
+	ListOrders() (any, error)
+	ListRenewalLogs(limit int) (any, error)
+}
+
+type AccessStatsProvider interface {
+	SiteAccessStats(siteName string) (any, error)
+}
+
+type ProbesProvider interface {
+	ListStatuses(ctx context.Context) (any, error)
+}
+
+type AuditVerifyProvider interface {
+	VerifyAuditChain() (any, error)
+}
+
+type S3BackupProvider interface {
+	S3Status(ctx context.Context) (any, error)
+	ListS3Objects(ctx context.Context) (any, error)
+}
+
 // Runtime adapter interfaces handle either v1.0.0 or v1.0.1 TailLogs signatures.
 type logTailerSince interface {
 	TailLogsSince(source, target string, lines int, query, level, since string) ([]runtime.LogEntry, error)
@@ -133,26 +158,31 @@ type siteProber interface {
 }
 
 type Server struct {
-	store    *store.Store
-	proxy    *proxy.Manager
-	runtime  *runtime.Manager
-	firewall *firewall.Manager
-	plans    *plans.Manager
-	metrics  MetricsProvider
-	docker   DockerProvider
-	certs    CertProvider
-	alerts   AlertProvider
-	cron     CronProvider
-	backup   BackupProvider
-	database DatabaseProvider
-	security SecurityProvider
-	version  string
-	bindAddr string
+	store       *store.Store
+	proxy       *proxy.Manager
+	runtime     *runtime.Manager
+	firewall    *firewall.Manager
+	plans       *plans.Manager
+	metrics     MetricsProvider
+	docker      DockerProvider
+	certs       CertProvider
+	alerts      AlertProvider
+	cron        CronProvider
+	backup      BackupProvider
+	database    DatabaseProvider
+	security    SecurityProvider
+	acme        ACMEProvider
+	accessStats AccessStatsProvider
+	probes      ProbesProvider
+	auditVerify AuditVerifyProvider
+	s3Backup    S3BackupProvider
+	version     string
+	bindAddr    string
 }
 
 func New(st *store.Store, pr *proxy.Manager, rt *runtime.Manager, fw *firewall.Manager, pm *plans.Manager, version, bindAddr string) *Server {
 	if version == "" {
-		version = "1.0.1"
+		version = "1.1.2"
 	}
 	if bindAddr == "" {
 		if settings, err := st.LoadSettings(); err == nil && settings.BindAddr != "" {
@@ -167,15 +197,20 @@ func New(st *store.Store, pr *proxy.Manager, rt *runtime.Manager, fw *firewall.M
 	}
 }
 
-func (s *Server) SetMetrics(p MetricsProvider)   { s.metrics = p }
-func (s *Server) SetDocker(p DockerProvider)     { s.docker = p }
-func (s *Server) SetCerts(p CertProvider)        { s.certs = p }
-func (s *Server) SetAlerts(p AlertProvider)      { s.alerts = p }
-func (s *Server) SetCron(p CronProvider)         { s.cron = p }
-func (s *Server) SetBackup(p BackupProvider)     { s.backup = p }
-func (s *Server) SetDatabase(p DatabaseProvider) { s.database = p }
-func (s *Server) SetSecurity(p SecurityProvider) { s.security = p }
-func (s *Server) SetBindAddr(addr string)        { s.bindAddr = addr }
+func (s *Server) SetMetrics(p MetricsProvider)         { s.metrics = p }
+func (s *Server) SetDocker(p DockerProvider)           { s.docker = p }
+func (s *Server) SetCerts(p CertProvider)              { s.certs = p }
+func (s *Server) SetAlerts(p AlertProvider)            { s.alerts = p }
+func (s *Server) SetCron(p CronProvider)               { s.cron = p }
+func (s *Server) SetBackup(p BackupProvider)           { s.backup = p }
+func (s *Server) SetDatabase(p DatabaseProvider)       { s.database = p }
+func (s *Server) SetSecurity(p SecurityProvider)       { s.security = p }
+func (s *Server) SetACME(p ACMEProvider)               { s.acme = p }
+func (s *Server) SetAccessStats(p AccessStatsProvider) { s.accessStats = p }
+func (s *Server) SetProbes(p ProbesProvider)           { s.probes = p }
+func (s *Server) SetAuditVerify(p AuditVerifyProvider) { s.auditVerify = p }
+func (s *Server) SetS3Backup(p S3BackupProvider)       { s.s3Backup = p }
+func (s *Server) SetBindAddr(addr string)              { s.bindAddr = addr }
 
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer, caller auth.Identity) error {
 	reader := bufio.NewReaderSize(r, 64*1024)
@@ -439,7 +474,7 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			return "invalid tool arguments JSON: " + err.Error(), true
 		}
 	}
-	// Reject unknown top-level argument keys declared in tool schema.
+	// Validate argument keys, required fields, types, enums, and nested schemas.
 	if err := checkAllowedKeys(args, def.InputSchema); err != nil {
 		return err.Error(), true
 	}
@@ -1425,24 +1460,217 @@ func truncateText(s string, maxBytes int) string {
 	return s[:maxBytes-64] + "\n...[truncated at 32 KiB; narrow query or line range]"
 }
 
+const maxSchemaValidationDepth = 8
+
 func checkAllowedKeys(args map[string]json.RawMessage, schema map[string]any) error {
-	props, ok := schema["properties"].(map[string]any)
-	if !ok {
+	return validateObjectSchema("", args, schema, 0)
+}
+
+func validateObjectSchema(path string, obj map[string]json.RawMessage, schema map[string]any, depth int) error {
+	if schema == nil {
 		return nil
 	}
-	for k := range args {
-		if _, allowed := props[k]; !allowed {
-			return fmt.Errorf("unknown argument %q", k)
+	if depth > maxSchemaValidationDepth {
+		if path == "" {
+			return fmt.Errorf("arguments exceed maximum nesting depth %d", maxSchemaValidationDepth)
+		}
+		return fmt.Errorf("argument %q exceeds maximum nesting depth %d", path, maxSchemaValidationDepth)
+	}
+	props, hasProps := schema["properties"].(map[string]any)
+	ap, hasAP := schema["additionalProperties"].(bool)
+	rejectUnknown := (hasProps && (!hasAP || !ap)) || (hasAP && !ap)
+	if rejectUnknown {
+		for k := range obj {
+			if !hasProps {
+				return fmt.Errorf("unknown argument %q", joinPath(path, k))
+			}
+			if _, allowed := props[k]; !allowed {
+				return fmt.Errorf("unknown argument %q", joinPath(path, k))
+			}
 		}
 	}
-	if reqList, ok := schema["required"].([]string); ok {
-		for _, rk := range reqList {
-			if raw, present := args[rk]; !present || len(bytes.TrimSpace(raw)) == 0 {
-				return fmt.Errorf("missing required argument %q", rk)
+	for _, rk := range requiredKeys(schema["required"]) {
+		raw, present := obj[rk]
+		trimmed := bytes.TrimSpace(raw)
+		if !present || len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			return fmt.Errorf("missing required argument %q", joinPath(path, rk))
+		}
+	}
+	if hasProps {
+		for k, raw := range obj {
+			propSchema, ok := props[k].(map[string]any)
+			if !ok {
+				continue
+			}
+			if err := validateSchemaValue(joinPath(path, k), raw, propSchema, depth); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
+}
+
+func validateSchemaValue(path string, raw json.RawMessage, schema map[string]any, depth int) error {
+	if schema == nil {
+		return nil
+	}
+	if depth > maxSchemaValidationDepth {
+		return fmt.Errorf("argument %q exceeds maximum nesting depth %d", path, maxSchemaValidationDepth)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return fmt.Errorf("argument %q must be valid JSON", path)
+	}
+	schemaType, _ := schema["type"].(string)
+	if schemaType != "" {
+		if err := validateJSONType(path, trimmed, schemaType, schema, depth); err != nil {
+			return err
+		}
+	} else if trimmed[0] == '{' {
+		_, hasProps := schema["properties"]
+		_, hasReq := schema["required"]
+		_, hasAP := schema["additionalProperties"]
+		if hasProps || hasReq || hasAP {
+			var nested map[string]json.RawMessage
+			if err := json.Unmarshal(trimmed, &nested); err != nil {
+				return fmt.Errorf("argument %q must be an object", path)
+			}
+			if err := validateObjectSchema(path, nested, schema, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	if enumRaw, hasEnum := schema["enum"]; hasEnum {
+		if ok, checked := matchesEnum(trimmed, enumRaw); checked && !ok {
+			if ss, isStrSlice := enumRaw.([]string); isStrSlice {
+				return fmt.Errorf("argument %q must be one of [%s]", path, strings.Join(ss, ", "))
+			}
+			return fmt.Errorf("argument %q must match one of the allowed enum values", path)
+		}
+	}
+	return nil
+}
+
+func validateJSONType(path string, trimmed []byte, schemaType string, schema map[string]any, depth int) error {
+	switch schemaType {
+	case "string":
+		var s string
+		if trimmed[0] != '"' || json.Unmarshal(trimmed, &s) != nil {
+			return fmt.Errorf("argument %q must be a string", path)
+		}
+	case "boolean":
+		if !bytes.Equal(trimmed, []byte("true")) && !bytes.Equal(trimmed, []byte("false")) {
+			return fmt.Errorf("argument %q must be a boolean", path)
+		}
+	case "integer":
+		if trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9') {
+			return fmt.Errorf("argument %q must be an integer", path)
+		}
+		var v int64
+		if err := json.Unmarshal(trimmed, &v); err != nil {
+			return fmt.Errorf("argument %q must be an integer", path)
+		}
+	case "number":
+		if trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9') {
+			return fmt.Errorf("argument %q must be a number", path)
+		}
+		var n json.Number
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&n); err != nil {
+			return fmt.Errorf("argument %q must be a number", path)
+		}
+		f, err := strconv.ParseFloat(n.String(), 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return fmt.Errorf("argument %q must be a finite number", path)
+		}
+	case "array":
+		if trimmed[0] != '[' {
+			return fmt.Errorf("argument %q must be an array", path)
+		}
+		var items []json.RawMessage
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return fmt.Errorf("argument %q must be an array", path)
+		}
+		if itemSchema, ok := schema["items"].(map[string]any); ok {
+			for i, item := range items {
+				if err := validateSchemaValue(fmt.Sprintf("%s[%d]", path, i), item, itemSchema, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+	case "object":
+		if trimmed[0] != '{' {
+			return fmt.Errorf("argument %q must be an object", path)
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return fmt.Errorf("argument %q must be an object", path)
+		}
+		return validateObjectSchema(path, obj, schema, depth+1)
+	}
+	return nil
+}
+
+func matchesEnum(raw json.RawMessage, enumRaw any) (bool, bool) {
+	switch vals := enumRaw.(type) {
+	case []string:
+		var s string
+		if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &s) != nil {
+			return false, true
+		}
+		for _, v := range vals {
+			if s == v {
+				return true, true
+			}
+		}
+		return false, true
+	case []any:
+		var got any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			return false, true
+		}
+		for _, candidate := range vals {
+			cb, err := json.Marshal(candidate)
+			if err != nil {
+				continue
+			}
+			var want any
+			if err := json.Unmarshal(cb, &want); err != nil {
+				continue
+			}
+			if reflect.DeepEqual(got, want) {
+				return true, true
+			}
+		}
+		return false, true
+	default:
+		return true, false
+	}
+}
+
+func requiredKeys(raw any) []string {
+	switch r := raw.(type) {
+	case []string:
+		return r
+	case []any:
+		out := make([]string, 0, len(r))
+		for _, item := range r {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func joinPath(prefix, key string) string {
+	if prefix == "" {
+		return key
+	}
+	return prefix + "." + key
 }
 
 func decodeStrict(raw []byte, dst any) error {

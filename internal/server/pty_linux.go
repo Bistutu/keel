@@ -154,21 +154,24 @@ func startLinuxPipeShell(ctx context.Context, workDir string) (*interactiveShell
 	}, nil
 }
 
-func setWinsize(fd uintptr, cols, rows int) {
+func setWinsize(fd uintptr, cols, rows int) error {
 	if cols <= 0 {
 		cols = 80
 	}
 	if rows <= 0 {
 		rows = 24
 	}
-	if cols > 1000 {
-		cols = 1000
+	if cols > 500 {
+		cols = 500
 	}
 	if rows > 500 {
 		rows = 500
 	}
 	ws := winsize{Row: uint16(rows), Col: uint16(cols)}
-	_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, fd, uintptr(tiocswinsz), uintptr(unsafe.Pointer(&ws)))
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, uintptr(tiocswinsz), uintptr(unsafe.Pointer(&ws))); errno != 0 {
+		return errno
+	}
+	return nil
 }
 
 func (s *interactiveShell) Read(p []byte) (int, error)  { return s.stdout.Read(p) }
@@ -177,8 +180,7 @@ func (s *interactiveShell) Resize(cols, rows int) error {
 	if s.ptmx == nil {
 		return nil
 	}
-	setWinsize(s.ptmx.Fd(), cols, rows)
-	return nil
+	return setWinsize(s.ptmx.Fd(), cols, rows)
 }
 func (s *interactiveShell) Mode() string { return s.mode }
 func (s *interactiveShell) Close() error {

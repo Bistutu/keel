@@ -1,6 +1,6 @@
-# Keel MCP Server Guide (`v1.1.2`)
+# Keel MCP Server Guide (`v1.3.0`)
 
-Keel includes a built-in Model Context Protocol (MCP) server exposing **20 grouped tools**, **6 static Resources**, **4 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol version negotiation (`2024-11-05` default, `2025-03-26`, `2025-06-18`). It runs over both local **stdio** (`keel mcp`) and remote **HTTP** (`POST /mcp`).
+Keel includes a built-in Model Context Protocol (MCP) server exposing **20 grouped tools**, **13 static Resources**, **6 URI templates**, and **6 Prompts** over JSON-RPC 2.0 with protocol version negotiation (`2024-11-05` default, `2025-03-26`, `2025-06-18`). It runs over both local **stdio** (`keel mcp`) and remote **HTTP** (`POST /mcp`).
 
 All tool responses return compact JSON capped at **`32 KiB`** (setting `"truncated": true` when trimmed) to keep agent context clean. Requests are limited to `4 MiB` per JSON-RPC line/body.
 
@@ -51,6 +51,8 @@ Or `.mcp.json` at project root:
   }
 }
 ```
+
+- `keel mcp` skips firewall Deadman recovery (`firewall.NewWithOptions(st, true)`) and `bm.StartScheduler()` so it never races a running `keel serve` daemon, while wiring optional providers (`Metrics`, `Docker`, `Certs`, `Alerts`, `Cron`, `Backup`, `Database`, `Security`, `ACME`, `AccessStats`, `Probes`, `AuditVerify`, `S3Backup`) via `cmd/keel/mcp_wire.go` for parity with HTTP.
 
 #### Cursor (`.cursor/mcp.json`)
 
@@ -166,14 +168,14 @@ HTTP transport notes:
 | Tool | Required Scope | Classification | Key Arguments | Notes |
 | :--- | :---: | :---: | :--- | :--- |
 | `keel_get_secret_env` | `read_sensitive` | Sensitive Read | `name`*, `keys?` (string array), `reason?` | Reads plaintext stack `.env`; **every call writes a `secret.read` audit entry without logging secret values** |
-| `keel_propose_change` | `propose_only` | Propose (non-mutating) | `title`*, `rationale?`, `resource_type`, `resource_name?`, `action?` (`create \| update \| delete \| rollback \| adopt`), `payload?`, `target_path?`, `proposed_content?`, `ttl_seconds?` (`60–604800`, default `86400`), `steps?` (`1–10` items) | Submits validated single-step or batched Change Plan (`site \| stack \| service \| firewall \| catalog \| rollback \| file \| adopt_drift`). Never mutates live host; vaults `.env` in `secrets/`; blocks protected paths incl. `firewall/deadman.json`. |
+| `keel_propose_change` | `propose_only` | Propose (non-mutating) | `title`*, `rationale?`, `resource_type`, `resource_name?`, `action?` (`create \| update \| delete \| rollback \| adopt`), `payload?`, `target_path?`, `proposed_content?`, `ttl_seconds?` (`60–604800`, default `86400`), `steps?` (`1–10` items) | Submits validated single-step or batched Change Plan (`site \| stack \| service \| firewall \| catalog \| rollback \| file \| adopt_drift \| alert_rule \| schedule \| hosts`). Never mutates live host; vaults `.env` in `secrets/`; blocks protected paths incl. `firewall/deadman.json`. |
 | `keel_decide_plan` | `operator` | **Mutating** | `action`* (`approve \| reject \| rollback`), `id`*, `reason?`, `confirm_high_risk?` | High-risk approvals, high-risk rollbacks, and firewall rollbacks require `confirm_high_risk: true`. Fully audited. |
 
 `*` denotes a required argument in the tool's JSON Schema. Unknown top-level keys are rejected (`additionalProperties: false`).
 
 ---
 
-## Resources (6 Static + 4 URI Templates)
+## Resources (13 Static + 6 URI Templates)
 
 **Static Resources (`resources/list`)**:
 
@@ -184,15 +186,24 @@ HTTP transport notes:
 | `keel://drift` | `application/json` | Active SHA-256 drift between tracked files on disk and `revisions/manifest.json` |
 | `keel://plans/pending` | `application/json` | Pending Change Plan summaries awaiting human review (up to 50) |
 | `keel://audit/recent` | `application/json` | Last 30 audit events (metadata keys matching `secret`/`token`/`pass` scrubbed) |
+| `keel://audit/verify` | `application/json` | Live SHA-256 tamper-evidence verification report for `audit/events.jsonl` |
 | `keel://certs` | `application/json` | Managed, local, and inspected TLS certificate inventory & expiry status |
+| `keel://databases` | `application/json` | DB driver availability & connection metadata (passwords/URIs redacted) |
+| `keel://security` | `application/json` | SSH config summary, key count/fingerprints, Fail2ban jails & toolbox snapshot |
+| `keel://alerts` | `application/json` | Enabled alert rules, firing state & redacted notification channels |
+| `keel://acme/orders` | `application/json` | ACME orders & recent renewal logs (tokens/account keys omitted) |
+| `keel://probes` | `application/json` | HTTP/TCP uptime probe targets, state, latency, uptime % & TLS days left |
+| `keel://backups/s3` | `application/json` | S3 off-site backup config (credentials masked, `auto_upload_s3`) & remote archive objects |
 
 **URI Templates (`resources/templates/list`)**:
 
 | URI Template | MIME Type | Contents |
 | :--- | :--- | :--- |
 | `keel://sites/{name}` | `application/json` | Single reverse-proxy site specification |
+| `keel://sites/{name}/access-stats` | `application/json` | Parsed access-log analytics for a single site |
 | `keel://stacks/{name}` | `application/json` | Compose stack metadata, drift flag, and masked `.env` keys |
-| `keel://logs/{source}` | `application/json` | Recent 100 log lines for `audit`, `keel`, `stack:<name>`, or `site:<name>` |
+| `keel://services/{name}` | `application/json` | Native `systemd` service spec & runtime status (env values masked) |
+| `keel://logs/{source}` | `application/json` | Recent 100 log lines for `audit`, `keel`, `stack:<name>`, `site:<name>`, `service:<name>`, or `cron:<id>` |
 | `keel://revisions/{id}` | `text/x-diff` | Unified diff for the specified revision snapshot ID |
 
 ---

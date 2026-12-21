@@ -1,10 +1,11 @@
-// View 11: Declarative Firewall — Immutable rule IDs (fixes v1.0.0 index splice bug), CIDR & protected-port guard, Deadman v2.
+// View 11: Declarative Firewall — Immutable rule IDs, CIDR & protected-port guard,
+// aligned add-rule bar, separate Preview/Apply bar, Deadman v2, 100% i18n.
 
 import { keelAPI } from '../api.js';
 import { esc, asArray, confirmDialog, toast, withBusy, nextID } from '../core/dom.js';
 import { renderDiff, renderCommands, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
-import { cardHead } from '../core/widgets.js';
+import { emptyState } from '../core/widgets.js';
 
 function isProtectedMatch(rule, protectedPorts) {
   if (rule.action !== 'deny' || rule.direction !== 'in') return false;
@@ -25,21 +26,28 @@ export async function mount(el, ctx) {
     rules: asArray(baseState.rules).map((r) => ({ ...r, id: r.id || nextID('fw') })),
   };
 
+  const dirLabel = (d) => (d === 'out' ? t('fw.ruleDirOut') : t('fw.ruleDirIn'));
+  const actionLabel = (a) => (a === 'allow' ? t('fw.ruleActionAllow') : a === 'reject' ? t('fw.ruleActionReject') : t('fw.ruleActionDeny'));
+
   const paintRules = () => {
     const tbody = el.querySelector('#fw-rules-body');
     if (!tbody) return;
+    if (working.rules.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${emptyState({ iconName: 'shield', title: t('fw.emptyRules') })}</td></tr>`;
+      return;
+    }
     tbody.innerHTML = working.rules
       .map((r) => {
         const risky = isProtectedMatch(r, protectedPorts);
         return `<tr data-rid="${esc(r.id)}">
-          <td data-label="${esc(t('enabled'))}"><input type="checkbox" data-fw-toggle="${esc(r.id)}"${r.enabled ? ' checked' : ''} /></td>
-          <td data-label="Action"><span class="badge ${r.action === 'allow' ? 'ok' : 'danger'}">${esc(r.action)}</span>${risky ? ` <span class="badge warn">${esc(t('fwRiskProtected', { port: r.port }))}</span>` : ''}</td>
-          <td class="mono" data-label="Dir">${esc(r.direction || 'in')}</td>
-          <td class="mono" data-label="Proto">${esc(r.protocol || 'tcp')}</td>
-          <td class="mono num" data-label="Port">${esc(r.port || 'any')}</td>
-          <td class="mono text-xs" data-label="Source">${esc(r.source || 'any')}</td>
-          <td data-label="Comment">${esc(r.comment || '')}</td>
-          <td class="col-actions"><button type="button" class="btn btn-sm btn-ghost" data-fw-del="${esc(r.id)}" aria-label="${esc(t('delete'))}">${icon('trash', 14)}</button></td>
+          <td data-label="${esc(t('enabled'))}"><input type="checkbox" data-fw-toggle="${esc(r.id)}"${r.enabled ? ' checked' : ''} aria-label="${esc(t('enabled'))}" /></td>
+          <td data-label="${esc(t('fw.ruleColAction'))}"><span class="badge ${r.action === 'allow' ? 'ok' : 'danger'}">${esc(actionLabel(r.action))}</span>${risky ? ` <span class="badge warn">${esc(t('fwRiskProtected', { port: r.port }))}</span>` : ''}</td>
+          <td class="mono" data-label="${esc(t('fw.ruleColDir'))}">${esc(dirLabel(r.direction || 'in'))}</td>
+          <td class="mono" data-label="${esc(t('fw.ruleColProto'))}">${esc(r.protocol || 'tcp')}</td>
+          <td class="mono num" data-label="${esc(t('fw.ruleColPort'))}">${esc(r.port || t('common.all'))}</td>
+          <td class="mono text-xs" data-label="${esc(t('fw.ruleColSource'))}">${esc(r.source || t('common.all'))}</td>
+          <td data-label="${esc(t('fw.ruleColComment'))}">${esc(r.comment || '-')}</td>
+          <td class="col-actions"><button type="button" class="btn btn-sm btn-ghost" data-fw-del="${esc(r.id)}" aria-label="${esc(t('fw.ruleDelete'))}" title="${esc(t('fw.ruleDelete'))}">${icon('trash', 14)}</button></td>
         </tr>`;
       })
       .join('');
@@ -59,43 +67,100 @@ export async function mount(el, ctx) {
     );
   };
 
-  el.innerHTML = `
+  el.innerHTML = `<div class="stack-v">
+    <div class="page-header">
+      <div>
+        <h2 class="page-title">${esc(t('firewallTitle'))} <span class="badge mono">rev ${esc(baseState.revision ?? 0)}</span></h2>
+        <p class="page-sub">${esc(t('pageSub_firewall'))}</p>
+      </div>
+      <div class="row gap-xs">
+        ${baseState.driver ? `<span class="badge info mono">${esc(t('fw.backendLabel'))}: ${esc(baseState.driver)}</span>` : ''}
+        ${dm.active ? `<button type="button" class="btn btn-primary btn-sm" id="fw-confirm">${esc(t('confirmKeep'))}</button>` : ''}
+        <button type="button" class="btn btn-danger btn-sm" id="fw-rollback">${esc(t('fw.rollbackBtn'))}</button>
+      </div>
+    </div>
+
     <div class="card">
-      ${cardHead({
-        title: `${t('firewallTitle')} (rev ${baseState.revision ?? 0})`,
-        subtitle: t('firewallSub'),
-        actionsHTML: `
-          ${baseState.driver ? `<span class="badge info">${esc(baseState.driver)}</span>` : ''}
-          ${dm.active ? `<button type="button" class="btn btn-primary btn-sm" id="fw-confirm">${esc(t('confirmKeep'))}</button>` : ''}
-          <button type="button" class="btn btn-danger btn-sm" id="fw-rollback">${esc(t('rollbackNow'))}</button>
-        `,
-      })}
       <div class="card-body stack-v">
-        <div class="row">
-          <label class="checkbox"><input type="checkbox" id="fw-enabled"${working.enabled ? ' checked' : ''} /> ${esc(t('enabled'))}</label>
-          <label class="checkbox"><input type="checkbox" id="fw-docker"${working.docker_guard ? ' checked' : ''} /> DOCKER-USER</label>
-          <span class="badge info">default: ${esc(working.default_inbound || 'deny')}</span>
-          <span class="badge">${protectedPorts.map((p) => esc(p)).join(', ')}</span>
+        <div class="row-between">
+          <div class="row gap-sm">
+            <label class="checkbox"><input type="checkbox" id="fw-enabled"${working.enabled ? ' checked' : ''} /> ${esc(t('enabled'))}</label>
+            <label class="checkbox"><input type="checkbox" id="fw-docker"${working.docker_guard ? ' checked' : ''} /> DOCKER-USER</label>
+          </div>
+          <div class="row gap-xs">
+            <span class="badge info">${esc(t('fw.defaultPolicy'))}: ${esc(actionLabel(working.default_inbound || 'deny'))}</span>
+            <span class="badge">${esc(t('fw.protectedPorts'))}: ${protectedPorts.map((p) => esc(p)).join(', ')}</span>
+          </div>
         </div>
 
         <div class="table-wrap is-cards">
           <table class="responsive-table">
-            <thead><tr><th>${esc(t('enabled'))}</th><th>Action</th><th>Dir</th><th>Proto</th><th>Port</th><th>Source</th><th>Comment</th><th></th></tr></thead>
+            <thead><tr>
+              <th>${esc(t('enabled'))}</th>
+              <th>${esc(t('fw.ruleColAction'))}</th>
+              <th>${esc(t('fw.ruleColDir'))}</th>
+              <th>${esc(t('fw.ruleColProto'))}</th>
+              <th>${esc(t('fw.ruleColPort'))}</th>
+              <th>${esc(t('fw.ruleColSource'))}</th>
+              <th>${esc(t('fw.ruleColComment'))}</th>
+              <th>${esc(t('colActions'))}</th>
+            </tr></thead>
             <tbody id="fw-rules-body"></tbody>
           </table>
         </div>
 
-        <div class="fw-add-bar">
-          <input class="input mono" id="fw-new-port" placeholder="8443" />
-          <select class="select" id="fw-new-dir"><option value="in">in</option><option value="out">out</option></select>
-          <select class="select" id="fw-new-proto"><option value="tcp">tcp</option><option value="udp">udp</option><option value="any">any</option></select>
-          <select class="select" id="fw-new-act"><option value="allow">allow</option><option value="deny">deny</option></select>
-          <input class="input mono max-w-160" id="fw-new-src" placeholder="any / CIDR" />
-          <input class="input" id="fw-new-comment" placeholder="Comment" />
-          <button type="button" class="btn" id="fw-add-rule">${icon('plus', 13)}<span>${esc(t('fwAddRule'))}</span></button>
-          <span class="spacer"></span>
-          <button type="button" class="btn" id="fw-preview-btn">${esc(t('fwPreview'))}</button>
-          <button type="button" class="btn btn-primary" id="fw-apply-btn">${esc(t('fwApplyDeadman'))}</button>
+        <div class="card">
+          <div class="card-body stack-v gap-sm">
+            <div class="form-row-3">
+              <div class="field">
+                <label for="fw-new-act">${esc(t('fw.ruleColAction'))}</label>
+                <select class="select" id="fw-new-act">
+                  <option value="allow">${esc(t('fw.ruleActionAllow'))}</option>
+                  <option value="deny">${esc(t('fw.ruleActionDeny'))}</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="fw-new-dir">${esc(t('fw.ruleColDir'))}</label>
+                <select class="select" id="fw-new-dir">
+                  <option value="in">${esc(t('fw.ruleDirIn'))}</option>
+                  <option value="out">${esc(t('fw.ruleDirOut'))}</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="fw-new-proto">${esc(t('fw.ruleColProto'))}</label>
+                <select class="select mono" id="fw-new-proto">
+                  <option value="tcp">TCP</option>
+                  <option value="udp">UDP</option>
+                  <option value="any">${esc(t('common.all'))}</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row-3">
+              <div class="field">
+                <label for="fw-new-port">${esc(t('fw.ruleColPort'))}</label>
+                <input class="input mono" id="fw-new-port" placeholder="443 / 8000:8080" />
+              </div>
+              <div class="field">
+                <label for="fw-new-src">${esc(t('fw.ruleColSource'))}</label>
+                <input class="input mono" id="fw-new-src" placeholder="CIDR" />
+              </div>
+              <div class="field">
+                <label for="fw-new-comment">${esc(t('fw.ruleColComment'))}</label>
+                <input class="input" id="fw-new-comment" placeholder="${esc(t('common.optional'))}" />
+              </div>
+            </div>
+            <div class="row">
+              <button type="button" class="btn btn-sm" id="fw-add-rule">${icon('plus', 13)}<span>${esc(t('fwAddRule'))}</span></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="row-between">
+          <span class="text-xs subtle">${esc(t('fw.confirmApplyMsg'))}</span>
+          <div class="row gap-xs">
+            <button type="button" class="btn" id="fw-preview-btn">${esc(t('fwPreview'))}</button>
+            <button type="button" class="btn btn-primary" id="fw-apply-btn">${esc(t('fwApplyDeadman'))}</button>
+          </div>
         </div>
 
         <div id="fw-preview-area"></div>
@@ -109,7 +174,7 @@ export async function mount(el, ctx) {
         </details>
       </div>
     </div>
-  `;
+  </div>`;
 
   paintRules();
 
@@ -121,7 +186,7 @@ export async function mount(el, ctx) {
   el.querySelector('#fw-add-rule')?.addEventListener('click', () => {
     const port = el.querySelector('#fw-new-port').value.trim();
     const src = el.querySelector('#fw-new-src').value.trim() || 'any';
-    if (!port) { toast('Port required', 'error'); return; }
+    if (!port) { toast(t('fw.invalidPort'), 'error'); return; }
     working.rules.push({
       id: nextID('rule'),
       action: el.querySelector('#fw-new-act').value,
@@ -154,13 +219,16 @@ export async function mount(el, ctx) {
     });
   });
 
-  el.querySelector('#fw-apply-btn')?.addEventListener('click', (e) => {
+  el.querySelector('#fw-apply-btn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
     syncFlags();
-    withBusy(e.currentTarget, async () => {
+    const ok = await confirmDialog({ title: t('fw.confirmApplyTitle'), message: t('fw.confirmApplyMsg'), danger: false });
+    if (!ok) return;
+    withBusy(btn, async () => {
       try {
         const res = await keelAPI.firewallApply(working, baseState.revision ?? 0);
         ctx.setDeadman(res?.deadman);
-        toast(t('fwApplyDeadman'), 'ok');
+        toast(t('fw.savedPendingConfirm'), 'ok');
         ctx.refresh();
       } catch (err) { toast(err.message, 'error'); }
     });
@@ -179,7 +247,7 @@ export async function mount(el, ctx) {
 
   el.querySelector('#fw-rollback')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
-    const ok = await confirmDialog({ title: t('rollbackNow'), message: t('confirmDeleteIrreversible'), danger: true });
+    const ok = await confirmDialog({ title: t('fw.rollbackBtn'), message: t('confirmDeleteIrreversible'), danger: true });
     if (!ok) return;
     withBusy(btn, async () => {
       try {

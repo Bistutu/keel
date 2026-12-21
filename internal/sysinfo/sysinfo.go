@@ -1059,11 +1059,126 @@ func detectCgroupCPUCores() int {
 	return 0
 }
 
+type passwdCacheState struct {
+	mu      sync.Mutex
+	modTime time.Time
+	size    int64
+	users   map[int]string
+}
+
+type procCPUSample struct {
+	ticks     uint64
+	startTime uint64
+}
+
+type procCPUState struct {
+	mu      sync.Mutex
+	at      time.Time
+	samples map[int]procCPUSample
+}
+
+var (
+	passwdCache passwdCacheState
+	procCPU     procCPUState
+
+	hostMemOnce  sync.Once
+	hostMemTotal uint64
+)
+
+func getHostMemTotalLinux() uint64 {
+	hostMemOnce.Do(func() {
+		if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
+			hostMemTotal = parseProcMeminfo(string(raw)).total
+		}
+	})
+	return hostMemTotal
+}
+
+func lookupUserLinux(uid int) string {
+	passwdCache.mu.Lock()
+	defer passwdCache.mu.Unlock()
+	if info, err := os.Stat("/etc/passwd"); err == nil {
+		if passwdCache.users == nil || !info.ModTime().Equal(passwdCache.modTime) || info.Size() != passwdCache.size {
+			if raw, rErr := os.ReadFile("/etc/passwd"); rErr == nil {
+				passwdCache.users = parseEtcPasswd(string(raw))
+				passwdCache.modTime = info.ModTime()
+				passwdCache.size = info.Size()
+			}
+		}
+	}
+	if name, ok := passwdCache.users[uid]; ok {
+		return name
+	}
+	return strconv.Itoa(uid)
+}
+
+func parseEtcPasswd(raw string) map[int]string {
+	out := make(map[int]string)
+	for len(raw) > 0 {
+		line, rest, found := strings.Cut(raw, "\n")
+		raw = rest
+		if !found {
+			raw = ""
+		}
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 4)
+		if len(parts) < 3 {
+			continue
+		}
+		if uid, err := strconv.Atoi(parts[2]); err == nil {
+			out[uid] = parts[0]
+		}
+	}
+	return out
+}
+
+func parseProcPIDStat(raw string) (ticks uint64, startTime uint64, ok bool) {
+	idx := strings.LastIndexByte(raw, ')')
+	if idx < 0 || idx+2 >= len(raw) {
+		return 0, 0, false
+	}
+	f := strings.Fields(raw[idx+2:])
+	// After ") ", f[0]=state (field 3), f[11]=utime (field 14), f[12]=stime (field 15), f[19]=starttime (field 22).
+	if len(f) <= 19 {
+		return 0, 0, false
+	}
+	ut, err1 := strconv.ParseUint(f[11], 10, 64)
+	st, err2 := strconv.ParseUint(f[12], 10, 64)
+	start, err3 := strconv.ParseUint(f[19], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, false
+	}
+	return ut + st, start, true
+}
+
+func computeProcCPUPercent(now time.Time, prevAt time.Time, prev procCPUSample, hasPrev bool, cur procCPUSample) float64 {
+	if !hasPrev || prevAt.IsZero() || cur.startTime != prev.startTime || cur.ticks < prev.ticks {
+		return 0
+	}
+	elapsed := now.Sub(prevAt).Seconds()
+	if elapsed <= 0.05 {
+		return 0
+	}
+	// Linux USER_HZ (CLK_TCK) is 100 ticks/s on standard kernels.
+	return round2(float64(cur.ticks-prev.ticks) / elapsed)
+}
+
 func listProcessesLinux() []model.ProcessInfo {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil
 	}
+	memTotal := getHostMemTotalLinux()
+	now := time.Now()
+	curSamples := make(map[int]procCPUSample, len(entries))
+
+	procCPU.mu.Lock()
+	prevAt := procCPU.at
+	prevSamples := procCPU.samples
+	procCPU.mu.Unlock()
+
 	var out []model.ProcessInfo
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -1073,15 +1188,21 @@ func listProcessesLinux() []model.ProcessInfo {
 		if err != nil {
 			continue
 		}
-		statusRaw, sErr := os.ReadFile(filepath.Join("/proc", e.Name(), "status"))
+		statusRaw, sErr := os.ReadFile("/proc/" + e.Name() + "/status")
 		if sErr != nil {
 			continue
 		}
 		var p model.ProcessInfo
 		p.PID = pid
-		sc := bufio.NewScanner(strings.NewReader(string(statusRaw)))
-		for sc.Scan() {
-			k, v, ok := strings.Cut(sc.Text(), ":")
+		uid := -1
+		rest := string(statusRaw)
+		for len(rest) > 0 {
+			line, next, found := strings.Cut(rest, "\n")
+			rest = next
+			if !found {
+				rest = ""
+			}
+			k, v, ok := strings.Cut(line, ":")
 			if !ok {
 				continue
 			}
@@ -1090,24 +1211,55 @@ func listProcessesLinux() []model.ProcessInfo {
 			case "Name":
 				p.Name = v
 			case "State":
-				p.State = strings.Fields(v)[0]
+				if f := strings.Fields(v); len(f) > 0 {
+					p.State = f[0]
+				}
 			case "PPid":
 				p.PPID, _ = strconv.Atoi(v)
+			case "Uid":
+				if f := strings.Fields(v); len(f) > 0 {
+					if u, uErr := strconv.Atoi(f[0]); uErr == nil {
+						uid = u
+					}
+				}
 			case "Threads":
 				p.Threads, _ = strconv.Atoi(v)
 			case "VmRSS":
-				kbStr := strings.Fields(v)[0]
-				kb, _ := strconv.ParseUint(kbStr, 10, 64)
-				p.RSSBytes = kb * 1024
+				if f := strings.Fields(v); len(f) > 0 {
+					kb, _ := strconv.ParseUint(f[0], 10, 64)
+					p.RSSBytes = kb * 1024
+				}
 			}
 		}
-		if cmdRaw, cErr := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline")); cErr == nil && len(cmdRaw) > 0 {
+		if uid >= 0 {
+			p.User = lookupUserLinux(uid)
+		}
+		if memTotal > 0 && p.RSSBytes > 0 {
+			p.MemPercent = round2(float64(p.RSSBytes) / float64(memTotal) * 100)
+		}
+		if statRaw, stErr := os.ReadFile("/proc/" + e.Name() + "/stat"); stErr == nil {
+			if ticks, startTime, ok := parseProcPIDStat(string(statRaw)); ok {
+				cur := procCPUSample{ticks: ticks, startTime: startTime}
+				curSamples[pid] = cur
+				prev, had := prevSamples[pid]
+				p.CPUPercent = computeProcCPUPercent(now, prevAt, prev, had, cur)
+			}
+		}
+		if cmdRaw, cErr := os.ReadFile("/proc/" + e.Name() + "/cmdline"); cErr == nil && len(cmdRaw) > 0 {
 			p.Command = strings.TrimSpace(strings.ReplaceAll(string(cmdRaw), "\x00", " "))
 		} else {
 			p.Command = p.Name
 		}
 		out = append(out, p)
 	}
+
+	// Only advance baseline if sufficient wall time elapsed so rapid back-to-back calls still yield deltas.
+	procCPU.mu.Lock()
+	if procCPU.at.IsZero() || now.Sub(procCPU.at).Seconds() > 0.05 {
+		procCPU.at = now
+		procCPU.samples = curSamples
+	}
+	procCPU.mu.Unlock()
 	return out
 }
 

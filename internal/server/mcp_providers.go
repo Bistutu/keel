@@ -2,11 +2,17 @@ package server
 
 import (
 	"context"
+	"errors"
+	"os"
+	"strings"
 
+	"github.com/Bistutu/keel/internal/acme"
 	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/backup"
 	"github.com/Bistutu/keel/internal/dbmgr"
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/probes"
+	"github.com/Bistutu/keel/internal/proxy"
 	kruntime "github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
 	"github.com/Bistutu/keel/internal/sysinfo"
@@ -28,6 +34,15 @@ func (s *Server) wireMCPProviders() {
 		s.mcp.SetDatabase(mcpDatabaseAdapter{dm: s.dbmgr})
 	}
 	s.mcp.SetSecurity(mcpSecurityAdapter{})
+	if s.acme != nil {
+		s.mcp.SetACME(mcpACMEAdapter{mgr: s.acme})
+	}
+	s.mcp.SetAccessStats(mcpAccessStatsAdapter{pr: s.proxy})
+	if s.probes != nil {
+		s.mcp.SetProbes(mcpProbesAdapter{mgr: s.probes})
+	}
+	s.mcp.SetAuditVerify(mcpAuditVerifyAdapter{st: s.store})
+	s.mcp.SetS3Backup(mcpS3BackupAdapter{bm: s.backup, st: s.store})
 }
 
 type mcpMetricsAdapter struct {
@@ -260,4 +275,90 @@ func (mcpSecurityAdapter) ListHosts() (any, error) {
 		return nil, err
 	}
 	return entries, nil
+}
+
+type mcpACMEAdapter struct {
+	mgr *acme.Manager
+}
+
+func (a mcpACMEAdapter) ListOrders() (any, error) {
+	return a.mgr.ListOrders(), nil
+}
+
+func (a mcpACMEAdapter) ListRenewalLogs(limit int) (any, error) {
+	return a.mgr.ListRenewalLogs(limit), nil
+}
+
+type mcpAccessStatsAdapter struct {
+	pr *proxy.Manager
+}
+
+func (a mcpAccessStatsAdapter) SiteAccessStats(siteName string) (any, error) {
+	site, err := a.pr.GetSite(siteName)
+	if err != nil {
+		return nil, err
+	}
+	logPath := strings.TrimSpace(site.AccessLogPath)
+	if logPath == "" {
+		return proxy.AccessStats{}, nil
+	}
+	stats, err := proxy.AnalyzeAccessLogFile(logPath, 2<<20, 10)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return proxy.AccessStats{}, nil
+		}
+		return nil, err
+	}
+	return stats, nil
+}
+
+type mcpProbesAdapter struct {
+	mgr *probes.Engine
+}
+
+func (a mcpProbesAdapter) ListStatuses(context.Context) (any, error) {
+	return a.mgr.ListStatuses(), nil
+}
+
+type mcpAuditVerifyAdapter struct {
+	st *store.Store
+}
+
+func (a mcpAuditVerifyAdapter) VerifyAuditChain() (any, error) {
+	return a.st.VerifyAuditChain()
+}
+
+type mcpS3BackupAdapter struct {
+	bm *backup.Manager
+	st *store.Store
+}
+
+func (a mcpS3BackupAdapter) S3Status(context.Context) (any, error) {
+	cfg, err := a.bm.LoadS3Config()
+	if err != nil {
+		return map[string]any{"enabled": false, "has_secret": false}, nil
+	}
+	hasSecret := cfg.SecretKeyName != "" && a.st.HasSecret(cfg.SecretKeyName)
+	return map[string]any{
+		"enabled":             cfg.Enabled,
+		"auto_upload_s3":      cfg.AutoUploadS3,
+		"endpoint":            cfg.Endpoint,
+		"region":              cfg.Region,
+		"bucket":              cfg.Bucket,
+		"prefix":              cfg.Prefix,
+		"access_key_id":       cfg.AccessKeyID,
+		"secret_key_name":     cfg.SecretKeyName,
+		"has_secret":          hasSecret,
+		"use_path_style":      cfg.UsePathStyle,
+		"allow_insecure_http": cfg.AllowInsecureHTTP,
+		"retention_count":     cfg.RetentionCount,
+	}, nil
+}
+
+func (a mcpS3BackupAdapter) ListS3Objects(ctx context.Context) (any, error) {
+	cfg, err := a.bm.LoadS3Config()
+	if err != nil || !cfg.Enabled || cfg.SecretKeyName == "" || !a.st.HasSecret(cfg.SecretKeyName) {
+		return []any{}, nil
+	}
+	return a.bm.ListS3Archives(ctx, nil)
 }

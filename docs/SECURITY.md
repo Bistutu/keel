@@ -1,4 +1,4 @@
-# Keel Security Architecture & Hardening Guide (`v1.1.2`)
+# Keel Security Architecture & Hardening Guide (`v1.3.0`)
 
 Keel treats **every caller** — browser session, API token, AI agent, uploaded archive, remote URL, and disk file outside its manifest — as untrusted until validated.
 
@@ -28,43 +28,46 @@ For deployment steps and reverse-proxy snippets, see [CONFIGURATION.md](./CONFIG
 
 ---
 
-## 3. Complete `sessionOnly` Boundary (`42` Routes)
+## 3. Complete `sessionOnly` Boundary (`59` Routes)
 
-Bearer API tokens — even with `operator` scope — are rejected (`403 session_required`) on **42** sensitive administrative routes that require an interactive browser session:
+Bearer API tokens — even with `operator` scope — are rejected (`403 session_required`) on **59** sensitive administrative routes that require an interactive browser session:
 
 | Domain | `[session]` Endpoints |
 | :--- | :--- |
 | **Account, TOTP & Sessions (7)** | `POST /auth/totp/setup`, `POST /auth/totp/verify`, `POST /auth/totp/disable`, `POST /auth/password`, `GET /auth/sessions`, `DELETE /auth/sessions/{id}`, `POST /auth/sessions/revoke-others` |
 | **Users & API Tokens (6)** | `GET /users`, `POST /users`, `DELETE /users/{username}`, `GET /tokens`, `POST /tokens`, `DELETE /tokens/{id}` |
 | **Databases (7 + write query)** | `POST /databases/connections`, `PUT /databases/connections/{id}`, `DELETE /databases/connections/{id}`, `POST /databases/connections/{id}/dbs`, `DELETE /databases/connections/{id}/dbs/{db}`, `POST /databases/connections/{id}/users`, `POST /databases/connections/{id}/dbs/{db}/dump` — plus `POST /databases/connections/{id}/query` whenever `allow_write: true` |
-| **SSH, Fail2ban & `/etc/hosts` (5)** | `PUT /security/ssh`, `POST /security/ssh/keys`, `DELETE /security/ssh/keys/{id}`, `POST /security/fail2ban/unban`, `PUT /toolbox/hosts` |
+| **SSH, Fail2ban & `/etc/hosts` (6)** | `PUT /security/ssh`, `POST /security/ssh/keys`, `DELETE /security/ssh/keys/{id}`, `POST /security/fail2ban/ban`, `POST /security/fail2ban/unban`, `PUT /toolbox/hosts` |
 | **Files & Docker (4)** | `POST /files/chmod`, `POST /files/batch`, `DELETE /files/trash`, `POST /docker/prune` |
-| **Console & Terminal (3)** | `POST /console/exec`, `GET /terminal/ws`, `GET /terminal/sessions` |
-| **Alerts (3)** | `POST /alerts/channels`, `DELETE /alerts/channels/{id}`, `POST /alerts/channels/{id}/test` |
-| **Certs, ACME & Settings (3)** | `POST /certs/import`, `PUT /acme/cloudflare-token`, `PUT /settings` |
-| **Backups, Cron, Processes & Audit (4)** | `POST /backups/archives/{id}/restore`, `POST /schedules/{id}/run`, `POST /processes/{pid}/signal`, `GET /audit/export` |
+| **Console, Terminal & Snippets (5)** | `POST /console/exec`, `GET /terminal/ws`, `GET /terminal/sessions`, `POST /terminal/snippets`, `DELETE /terminal/snippets/{id}` |
+| **Alerts & Probes (6)** | `POST /alerts/channels`, `DELETE /alerts/channels/{id}`, `POST /alerts/channels/{id}/test`, `POST /probes`, `PUT /probes/{id}`, `DELETE /probes/{id}` |
+| **Certs, ACME & Settings (6)** | `POST /certs/import`, `PUT /acme/auto-renew`, `PUT /acme/cloudflare-token`, `PUT /acme/dns-credentials/{provider}`, `DELETE /acme/dns-credentials/{provider}`, `PUT /settings` |
+| **Backups, S3, Cron, Drift, Processes & Audit (12)** | `POST /backups/archives/{id}/restore`, `PUT /backups/s3`, `POST /backups/s3/test`, `GET /backups/s3/objects/download`, `DELETE /backups/s3/objects`, `POST /backups/s3/restore`, `POST /backups/s3/upload`, `POST /backups/s3/prune`, `POST /schedules/{id}/run`, `POST /drift/revert`, `POST /processes/{pid}/signal`, `GET /audit/export` |
 
-This prevents a leaked automation or MCP token from minting persistent credentials, modifying SSH keys, enabling shell access, restoring backups, or exporting audit logs.
+This prevents a leaked automation or MCP token from minting persistent credentials, modifying SSH keys, enabling shell access, mutating probes/S3 targets, restoring backups, reverting drift, or exporting audit logs.
 
 ---
 
-## 4. Secrets Vault & `KEELENC2` Backup Cryptography
+## 4. Secrets Vault, S3 Off-Site & `KEELENC2` Backup Cryptography
 
 ### Isolated Vault (`secrets/`)
 
 - Directory mode `0700`; file mode `0600`.
-- Holds `backup_passphrase`, `acme_cloudflare_token`, database connection passwords, alert channel secrets (HMAC keys, Slack/Discord webhooks, Telegram bot tokens), and staged `.env` values for pending Change Plans (`plan_env_*`).
+- Holds `backup_passphrase`, DNS-01 provider credentials (Cloudflare token, AliDNS `access_key_id`/`access_key_secret`, DNSPod `secret_id`/`secret_key`), database connection passwords, S3 secret keys (`backup/s3.json` stores only the vault key reference), notification channel secrets across all 9 channel types, and staged `.env` values for pending Change Plans (`plan_env_*`).
 - Never written into `revisions/`, `plans/*.json`, Git commits, backup archives, or exposed through the File Manager API.
 - `ListStacks` and `GetStack` always mask `.env` values (`env_masked: true`). Reading plaintext values requires `read_sensitive` scope (`GET /api/v1/stacks/{name}/env` or MCP `keel_get_secret_env`), and **every access appends a `secret.read` audit entry without logging secret values**.
-- Automatic redaction strips sensitive values from container inspect (`Config.Env`), alert channel listings (bot tokens matched by `/bot[^/]+/`), and console/database query audit summaries.
+- Automatic redaction strips sensitive values from container inspect (`Config.Env`), alert channel listings/errors across all 9 types (Telegram bot tokens matched by `/bot[^/]+/`, `sign=` query params, secrets/URLs), ACME errors and `orders.json` (raw, query-escaped, and percent-encoded, plus `Authorization`/`Signature`), global search (`database`, ACME, alert channels), MCP resources (`databases`, `security`, `alerts`, `acme/orders`, `backups/s3`), and console/database query audit summaries.
+- `auth` session validation acquires an `RLock` and performs session persistence `fsync` outside the auth mutex (`persistMu`), eliminating lock stalls without weakening durability.
+- `store` stat-fingerprint caches re-hash files modified within `<10ms` (coarse mtime guard) and never cache secret contents.
 
-### Streaming Backup Encryption (`KEELENC2`)
+### Streaming Backup Encryption (`KEELENC2`) & S3 Off-Site Backups
 
 - **Format**: Chunked AES-256-GCM (`internal/backup/backup.go`) with `8 B` magic (`KEELENC2`), `16 B` random salt, `8 B` random nonce prefix, `4 B` chunk size (`64 KiB` default, `16 MiB` max), length-prefixed ciphertext chunks (nonce = `prefix || uint32(chunkIdx)`, AAD = `KEELENC2 || uint32(chunkIdx) || finalFlag`), and a mandatory `4 B` zero-length EOF marker that detects silent truncation.
 - **KDF**: PBKDF2-HMAC-SHA256 with `120,000` iterations producing a 32-byte AES-256 key (distinct from login auth's `210,000` iterations).
 - **Backward compatibility**: Transparently verifies and decrypts legacy single-shot `KEELENC1` archives.
 - **Fail-closed passphrase check**: Encrypted backup policies fail loudly if the passphrase is missing rather than silently downgrading to plaintext.
 - **Backup exclusions**: `isExcludedFromBackup` excludes `auth`, `secrets`, `backups/archives`, `.git`, and `revisions/blobs`. Note honestly that `certs/private` is **not** excluded by `isExcludedFromBackup`, so enable backup encryption whenever managed TLS private keys are present.
+- **S3-compatible off-site (`internal/backup/s3.go`)**: Pure-stdlib AWS SigV4 streaming uploads, vault-only secret keys (validated before storing), `https://` enforced unless `allow_insecure_http: true`, prefix and traversal guards on object keys (`HTTP 400` on missing config or invalid keys vs `502` on upstream errors), sanitized `Content-Disposition` filenames, and credential/`Credential=`/`Signature=` redaction from XML and transport errors.
 
 ---
 
@@ -73,7 +76,7 @@ This prevents a leaked automation or MCP token from minting persistent credentia
 ### HTTP Headers & Input Parsing
 
 Every HTTP response sets:
-- `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'`
+- `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'` (`'unsafe-inline'` in `style-src` is permitted solely for vendored `@xterm/xterm@6.0.0` dynamic styles; `script-src 'self'` remains strict and Keel's own assets remain zero-inline-style)
 - `X-Content-Type-Options: nosniff`
 - `X-Frame-Options: DENY`
 - `Referrer-Policy: no-referrer`
@@ -92,20 +95,20 @@ JSON request decoders enforce `DisallowUnknownFields` with a `4 MiB` body cap (`
 
 ### Outbound SSRF Guard (`internal/netguard`)
 
-- Uses `SafeDialContext`: resolves the hostname once via `net.DefaultResolver.LookupNetIP(ctx, "ip", host)`, rejects the request if **any** resolved record is blocked (preventing dual-record DNS bypasses), and dials the validated IP directly (preventing DNS rebinding).
+- Uses `SafeDialContext` (with pooled transport reuse): resolves the hostname once via `net.DefaultResolver.LookupNetIP(ctx, "ip", host)`, rejects the request if **any** resolved record is blocked (preventing dual-record DNS bypasses), and dials the validated IP directly (preventing DNS rebinding).
 - Sets `Proxy: nil` (ignores ambient proxy env vars) and disables HTTP redirects (`http.ErrUseLastResponse`) to block redirect-to-metadata bypasses.
 - **Always blocked**: invalid, unspecified, multicast, link-local unicast (`169.254.0.0/16`, `fe80::/10`), link-local multicast, and AWS IPv6 metadata (`fd00:ec2::254/128`).
-- **Blocked unless `allowPrivate=true`**: loopback, RFC 1918 / IPv6 ULA private ranges, and CGNAT (`100.64.0.0/10`). Only explicit local reverse-proxy upstream probes (`ProbeSite`) and certificate checks (`keel_certs(action=check)`) enable `allowPrivate=true`. Alert webhooks, ACME requests, cron `url_curl`, and remote file fetches run with `allowPrivate=false`.
+- **Blocked unless `allowPrivate=true`**: loopback, RFC 1918 / IPv6 ULA private ranges, and CGNAT (`100.64.0.0/10`). Only explicit local reverse-proxy upstream probes (`ProbeSite`), certificate checks (`keel_certs(action=check)`), uptime probes with `allow_private: true` (`internal/probes`, which also reject URL userinfo and cap response discards at `4 KiB`), or S3 endpoints with `allow_insecure_http: true` allow private targets — cloud metadata remains **always blocked**. Alert webhooks, ACME requests, cron `url_curl`, and remote file fetches run with `allowPrivate=false`.
 
 ---
 
 ## 6. Host Access: Console, Terminal, Databases, SSH, Fail2ban & Cron
 
-- **Diagnostic Console (`POST /api/v1/console/exec`)**: Defaults to a strict read-only binary allow-list with argument validation (blocks metacharacters, `512`-char max, `10s` timeout, `256 KiB` output cap), audited with sensitive-token redaction.
-- **Interactive WebSocket Terminal (`GET /api/v1/terminal/ws`)**: Requires **both** the daemon `--allow-shell` flag (`KEEL_ALLOW_SHELL=true`) **and** `settings.allow_shell: true` (settings API cannot override `--allow-shell=false`), an interactive `sessionOnly` browser session, and a passing `sameOriginCheck`. Capped at `4` concurrent sessions, `2h` timeout, and `64 KiB` RFC 6455 frame size. Uses native Linux PTY with pipe fallback (`pty_available: false` reported honestly when unavailable).
+- **Diagnostic Console (`POST /api/v1/console/exec`)**: Defaults to a strict read-only binary allow-list with argument validation (blocks `date -s`, `ps eww`/`-E`/`auxe`, `ls /etc`/`..`, `hostname <arg>`, and all shell metacharacters; `512`-char max, `10s` timeout, `256 KiB` output cap), audited with sensitive-token redaction.
+- **Interactive WebSocket Terminal (`GET /api/v1/terminal/ws`)**: Requires **both** the daemon `--allow-shell` flag (`KEEL_ALLOW_SHELL=true`) **and** `settings.allow_shell: true` (settings API cannot override `--allow-shell=false`), an interactive `sessionOnly` browser session, and a passing `sameOriginCheck`. Capped at `4` concurrent sessions, `2h` timeout, and `64 KiB` RFC 6455 frame size. Uses native pure-Go zero-CGO Linux PTY (`pty_linux.go` with `TIOCSWINSZ` resize) and vendored `@xterm/xterm@6.0.0` + `addon-fit@0.11.0` with pipe fallback (`pty_available: false` reported honestly when unavailable).
 - **Databases (`internal/dbmgr`)**: Passwords vaulted in `secrets/`; SQL/Redis query workbench defaults to read-only (`allow_write: true` returns `403 session_required` for Bearer tokens); dumps are saved `0600` gzip + SHA-256.
-- **SSH Hardening & Fail2ban (`internal/syssec`)**: Saving `/etc/ssh/sshd_config` previews the diff, writes a backup, and runs `sshd -t -f <tmp>` when `sshd` is installed before replacing the file. `authorized_keys` rejects malformed or duplicate keys. Fail2ban unban enforces strict IP validation and `sessionOnly`.
-- **Cron Execution (`internal/backup`)**: Blocks shell interpreters and inline eval flags (`-c`, `-e`, `-r`, `--eval`, `--exec`) and shell metacharacters unless **both** `--allow-shell` and `settings.allow_shell` are enabled.
+- **SSH Hardening & Fail2ban (`internal/syssec`)**: Saving `/etc/ssh/sshd_config` previews the diff, writes a backup, and runs `sshd -t -f <tmp>` when `sshd` is installed before replacing the file. `authorized_keys` rejects malformed or duplicate keys. Fail2ban ban/unban enforce strict IP/CIDR + jail validation and `sessionOnly`.
+- **Cron Execution (`internal/backup`)**: Supports 6 canonical task types (`shell`, `backup_site_config` [legacy alias `backup_site`], `backup_db`, `url_curl`, `clean_keel_logs` [legacy alias `clean_logs`], `renew_ssl`). Blocks shell interpreters and inline eval flags (`-c`, `-e`, `-r`, `--eval`, `--exec`) and shell metacharacters unless **both** `--allow-shell` and `settings.allow_shell` are enabled.
 
 ---
 
@@ -120,14 +123,14 @@ JSON request decoders enforce `DisallowUnknownFields` with a `4 MiB` body cap (`
 
 ---
 
-## 8. MCP Scope Isolation & Audit Trail
+## 8. MCP Scope Isolation & Tamper-Evident Audit Trail
 
 - API tokens (`keel_...`) store only SHA-256 hashes at rest in `auth/tokens.json`.
 - Scopes enforce strict separation: `read_only` (`17` tools), `read_sensitive` (`18` tools, adds `keel_get_secret_env`), `propose_only` (`18` tools, adds `keel_propose_change`), `operator` (`20` tools, adds `keel_decide_plan`).
 - Unauthorized tools are hidden from `tools/list`, return `isError: true` on direct invocation, and emit `mcp.denied` audit entries.
 - High-risk plan approvals, high-risk rollbacks, and firewall rollbacks require explicit `confirm_high_risk: true`.
 - Tool responses are capped at `32 KiB` (`truncated: true`). Prompt arguments strip control characters and truncate at `512` bytes.
-- `audit/events.jsonl` is append-only (secrets redacted), rotates to gzip archives, and retains up to `10` archives.
+- `audit/events.jsonl` is append-only (secrets redacted) with a **SHA-256 hash chain** (`prev_hash` + canonical JSON), verified via `GET /api/v1/audit/verify[?full=1]`, MCP `keel://audit/verify`, or `keel audit verify [--full]` (detects edits, deletions, reordering, hash swaps, injected unknown fields, and unhashed-after-chain lines; incremental verification uses a 4 KiB prefix + boundary SHA-256 checkpoint while `--full` / `?full=1` re-scans the entire file). Rotates cleanly to gzip archives (retaining up to `10` archives).
 
 ---
 

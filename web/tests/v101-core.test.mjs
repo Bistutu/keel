@@ -272,6 +272,10 @@ test('static CSP & zero-CDN hygiene audit across all web/dist assets', () => {
   const walk = (dir) => {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
+      const rel = path.relative(DIST_ROOT, full);
+      // Third-party vendored bundles (e.g. @xterm/xterm@6.0.0) are excluded from the
+      // strict inline-style check; our own code under web/dist/{index.html,css,js} stays locked.
+      if (rel === 'vendor' || rel.startsWith(`vendor${path.sep}`)) continue;
       if (ent.isDirectory()) walk(full);
       else files.push(full);
     }
@@ -287,6 +291,7 @@ test('static CSP & zero-CDN hygiene audit across all web/dist assets', () => {
       assert.ok(!/\son[a-z]+\s*=/i.test(content), `inline event handler found in ${rel}`);
       assert.ok(!/\bstyle\s*=/i.test(content), `inline style= found in ${rel}`);
       assert.ok(!/(?:href|src)\s*=\s*["']https?:\/\//i.test(content), `external CDN URL found in ${rel}`);
+      assert.ok(!/vendor\/xterm\//i.test(content), `index.html must lazy-load xterm instead of eager tag in ${rel}`);
     } else if (rel.endsWith('.css')) {
       assert.ok(!/url\(\s*["']?https?:\/\//i.test(content), `external CSS URL found in ${rel}`);
       assert.ok(!/@import\s+["']?https?:\/\//i.test(content), `external @import found in ${rel}`);

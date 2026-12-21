@@ -5,14 +5,12 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"mime"
 	"net"
 	"net/http"
@@ -24,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bistutu/keel/internal/acme"
@@ -36,6 +35,7 @@ import (
 	"github.com/Bistutu/keel/internal/model"
 	"github.com/Bistutu/keel/internal/netguard"
 	"github.com/Bistutu/keel/internal/plans"
+	"github.com/Bistutu/keel/internal/probes"
 	"github.com/Bistutu/keel/internal/proxy"
 	"github.com/Bistutu/keel/internal/runtime"
 	"github.com/Bistutu/keel/internal/store"
@@ -56,25 +56,46 @@ type Config struct {
 }
 
 type Server struct {
-	cfg        Config
-	setupToken string
-	store      *store.Store
-	auth       *auth.Manager
-	proxy      *proxy.Manager
-	runtime    *runtime.Manager
-	firewall   *firewall.Manager
-	backup     *backup.Manager
-	alerts     *alerts.Engine
-	dbmgr      *dbmgr.Manager
-	acme       *acme.Manager
-	plans      *plans.Manager
-	mcp        *mcp.Server
-	sampler    *sysinfo.Sampler
-	terminals  *terminalRegistry
-	mux        *http.ServeMux
-	limiter    *auth.LoginGuard
-	assetOnce  sync.Once
-	assetSum   map[string]string
+	cfg              Config
+	setupToken       string
+	store            *store.Store
+	auth             *auth.Manager
+	proxy            *proxy.Manager
+	runtime          *runtime.Manager
+	firewall         *firewall.Manager
+	backup           *backup.Manager
+	alerts           *alerts.Engine
+	dbmgr            *dbmgr.Manager
+	acme             *acme.Manager
+	probes           *probes.Engine
+	plans            *plans.Manager
+	mcp              *mcp.Server
+	sampler          *sysinfo.Sampler
+	terminals        *terminalRegistry
+	mux              *http.ServeMux
+	limiter          *auth.LoginGuard
+	logHub           *logFanoutHub
+	eventsHub        *eventsFanoutHub
+	alertInterval    time.Duration
+	alertCancel      context.CancelFunc
+	alertWG          sync.WaitGroup
+	alertStopOnce    sync.Once
+	alertEvalMu      sync.Mutex
+	acmeTickInterval time.Duration
+	acmeStartDelay   time.Duration
+	acmeCancel       context.CancelFunc
+	acmeWG           sync.WaitGroup
+	acmeStopOnce     sync.Once
+	acmeRunMu        sync.Mutex
+	acmeCfgMu        sync.Mutex
+	settingsCache    atomic.Pointer[model.Settings]
+	capsCacheMu      sync.RWMutex
+	capsCacheAt      time.Time
+	capsCacheVal     model.Capabilities
+	capsCacheBins    map[string]bool
+	doctorCacheMu    sync.RWMutex
+	doctorCacheAt    time.Time
+	doctorCacheVal   []doctorCheck
 }
 
 type ctxKey string
@@ -96,7 +117,7 @@ func New(cfg Config) (*Server, error) {
 		cfg.DeadmanSeconds = 60
 	}
 	if cfg.Version == "" {
-		cfg.Version = "1.0.1"
+		cfg.Version = "1.3.0"
 	}
 
 	st, err := store.New(cfg.DataDir)
@@ -179,9 +200,7 @@ func New(cfg Config) (*Server, error) {
 	})
 	bm.SetEventCallback(func(kind, target, detail string) {
 		if kind == "backup_failed" && al != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_, _ = al.Evaluate(ctx, alerts.Snapshot{BackupFailed: true})
+			notifyBackupFailedAlert(al)
 		}
 	})
 
@@ -201,6 +220,19 @@ func New(cfg Config) (*Server, error) {
 		}
 	}
 
+	var srv *Server
+	prb, err := probes.New(probes.Options{
+		Store: st,
+		OnTransition: func(status probes.TargetStatus, prevState string) {
+			if srv != nil {
+				srv.notifyProbeTransition(status, prevState)
+			}
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	s := &Server{
 		cfg:        cfg,
 		setupToken: setupTok,
@@ -213,6 +245,7 @@ func New(cfg Config) (*Server, error) {
 		alerts:     al,
 		dbmgr:      dm,
 		acme:       ac,
+		probes:     prb,
 		plans:      pm,
 		mcp:        mc,
 		sampler:    sampler,
@@ -221,9 +254,15 @@ func New(cfg Config) (*Server, error) {
 		limiter:    auth.NewLoginGuard(2048),
 	}
 	pr.SetCertResolver(s.resolveCertPaths)
+	s.refreshSettingsCache()
+	s.wirePlanAppliers()
 	s.wireMCPProviders()
-	s.precomputeAssetETags()
+	s.initStreamHubs()
 	s.registerRoutes()
+	s.startAlertsLoop()
+	s.startACMELoop()
+	srv = s
+	s.probes.Start(context.Background())
 	return s, nil
 }
 
@@ -231,12 +270,36 @@ func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) SetupToken() string  { return s.setupToken }
 
 func (s *Server) Close() error {
-	s.terminals.closeAll()
-	s.sampler.Close()
-	s.backup.Close()
-	s.firewall.Close()
-	_ = s.auth.Close()
-	_ = s.store.Close()
+	if s.logHub != nil {
+		s.logHub.Close()
+	}
+	if s.eventsHub != nil {
+		s.eventsHub.Close()
+	}
+	if s.probes != nil {
+		s.probes.Close()
+	}
+	s.stopACMELoop()
+	s.stopAlertsLoop()
+	if s.terminals != nil {
+		s.terminals.closeAll()
+	}
+	if s.sampler != nil {
+		s.sampler.Close()
+	}
+	if s.backup != nil {
+		s.backup.Close()
+	}
+	if s.firewall != nil {
+		s.firewall.Close()
+	}
+	if s.auth != nil {
+		_ = s.auth.Close()
+	}
+	if s.store != nil {
+		cleanupSysSecState(s.store)
+		_ = s.store.Close()
+	}
 	return nil
 }
 
@@ -270,26 +333,6 @@ func (s *Server) resolveCertPaths(certID string) (certPath, keyPath string, ok b
 	return certAbs, keyAbs, true
 }
 
-func (s *Server) precomputeAssetETags() {
-	s.assetOnce.Do(func() {
-		sums := make(map[string]string)
-		dist := web.DistFS()
-		_ = fs.WalkDir(dist, ".", func(p string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			data, rErr := fs.ReadFile(dist, p)
-			if rErr != nil {
-				return nil
-			}
-			h := sha256.Sum256(data)
-			sums[p] = `W/"` + hex.EncodeToString(h[:8]) + `"`
-			return nil
-		})
-		s.assetSum = sums
-	})
-}
-
 // ---- Middleware ----
 
 func requestIDMiddleware(next http.Handler) http.Handler {
@@ -315,12 +358,39 @@ func recoverJSON(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) storeSettingsCache(st model.Settings) model.Settings {
+	cp := st
+	if len(st.TrustedProxies) > 0 {
+		cp.TrustedProxies = append([]string(nil), st.TrustedProxies...)
+	}
+	s.settingsCache.Store(&cp)
+	return cp
+}
+
+func (s *Server) refreshSettingsCache() model.Settings {
+	st, err := s.store.LoadSettings()
+	if err != nil {
+		if cur := s.settingsCache.Load(); cur != nil {
+			return *cur
+		}
+		st = store.DefaultSettings()
+	}
+	return s.storeSettingsCache(st)
+}
+
+func (s *Server) cachedSettings() model.Settings {
+	if cur := s.settingsCache.Load(); cur != nil {
+		return *cur
+	}
+	return s.refreshSettingsCache()
+}
+
 func (s *Server) trustedProxyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		remoteHost := splitHost(r.RemoteAddr)
 		ip := remoteHost
 		isHTTPS := r.TLS != nil
-		if settings, err := s.store.LoadSettings(); err == nil && len(settings.TrustedProxies) > 0 {
+		if settings := s.cachedSettings(); len(settings.TrustedProxies) > 0 {
 			if ipInCIDRs(remoteHost, settings.TrustedProxies) {
 				if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 					first := strings.TrimSpace(strings.Split(xff, ",")[0])
@@ -346,6 +416,8 @@ func (s *Server) trustedProxyMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+const minGzipBytes = 1024
+
 var gzipPool = sync.Pool{
 	New: func() any {
 		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
@@ -356,8 +428,11 @@ var gzipPool = sync.Pool{
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	gz          *gzip.Writer
+	status      int
 	wroteHeader bool
+	committed   bool
 	bypass      bool
+	buf         []byte
 }
 
 func (g *gzipResponseWriter) shouldBypass(status int) bool {
@@ -366,6 +441,11 @@ func (g *gzipResponseWriter) shouldBypass(status int) bool {
 	}
 	if g.Header().Get("Content-Encoding") != "" {
 		return true
+	}
+	if cl := g.Header().Get("Content-Length"); cl != "" {
+		if n, err := strconv.Atoi(cl); err == nil && n < minGzipBytes {
+			return true
+		}
 	}
 	ct := strings.ToLower(g.Header().Get("Content-Type"))
 	switch {
@@ -382,20 +462,59 @@ func (g *gzipResponseWriter) shouldBypass(status int) bool {
 	return false
 }
 
+func (g *gzipResponseWriter) commitRaw(setContentLength bool) {
+	if g.committed {
+		return
+	}
+	g.committed = true
+	g.bypass = true
+	if !g.wroteHeader {
+		g.wroteHeader = true
+		g.status = http.StatusOK
+	}
+	if setContentLength &&
+		g.Header().Get("Content-Length") == "" &&
+		g.status != http.StatusNoContent &&
+		g.status != http.StatusNotModified &&
+		!(g.status >= 100 && g.status < 200) {
+		g.Header().Set("Content-Length", strconv.Itoa(len(g.buf)))
+	}
+	g.ResponseWriter.WriteHeader(g.status)
+	if len(g.buf) > 0 {
+		_, _ = g.ResponseWriter.Write(g.buf)
+		g.buf = nil
+	}
+}
+
+func (g *gzipResponseWriter) commitGzip() {
+	if g.committed {
+		return
+	}
+	g.committed = true
+	if !g.wroteHeader {
+		g.wroteHeader = true
+		g.status = http.StatusOK
+	}
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.Header().Del("Content-Length")
+	g.ResponseWriter.WriteHeader(g.status)
+	g.gz = gzipPool.Get().(*gzip.Writer)
+	g.gz.Reset(g.ResponseWriter)
+}
+
 func (g *gzipResponseWriter) WriteHeader(status int) {
 	if g.wroteHeader {
 		return
 	}
 	g.wroteHeader = true
+	g.status = status
 	if g.shouldBypass(status) {
 		g.bypass = true
+		g.committed = true
 		g.ResponseWriter.WriteHeader(status)
 		return
 	}
-	g.Header().Set("Content-Encoding", "gzip")
-	g.Header().Add("Vary", "Accept-Encoding")
-	g.Header().Del("Content-Length")
-	g.ResponseWriter.WriteHeader(status)
 }
 
 func (g *gzipResponseWriter) Write(p []byte) (int, error) {
@@ -406,17 +525,34 @@ func (g *gzipResponseWriter) Write(p []byte) (int, error) {
 		g.WriteHeader(http.StatusOK)
 	}
 	if g.bypass {
+		if !g.committed {
+			g.commitRaw(false)
+		}
 		return g.ResponseWriter.Write(p)
 	}
-	if g.gz == nil {
-		g.gz = gzipPool.Get().(*gzip.Writer)
-		g.gz.Reset(g.ResponseWriter)
+	if g.gz != nil {
+		return g.gz.Write(p)
 	}
-	return g.gz.Write(p)
+	if len(g.buf) == 0 && len(p) >= minGzipBytes {
+		g.commitGzip()
+		return g.gz.Write(p)
+	}
+	g.buf = append(g.buf, p...)
+	if len(g.buf) >= minGzipBytes {
+		g.commitGzip()
+		_, err := g.gz.Write(g.buf)
+		g.buf = nil
+		if err != nil {
+			return len(p), err
+		}
+	}
+	return len(p), nil
 }
 
 func (g *gzipResponseWriter) Flush() {
-	if g.gz != nil && !g.bypass {
+	if !g.committed {
+		g.commitRaw(false)
+	} else if g.gz != nil && !g.bypass {
 		_ = g.gz.Flush()
 	}
 	if f, ok := g.ResponseWriter.(http.Flusher); ok {
@@ -430,6 +566,7 @@ func (g *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return nil, nil, errors.New("hijacking unsupported")
 	}
 	g.bypass = true
+	g.committed = true
 	return hj.Hijack()
 }
 
@@ -438,6 +575,9 @@ func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
 }
 
 func (g *gzipResponseWriter) close() {
+	if !g.committed && (g.wroteHeader || len(g.buf) > 0) {
+		g.commitRaw(true)
+	}
 	if g.gz != nil {
 		_ = g.gz.Close()
 		gzipPool.Put(g.gz)
@@ -453,6 +593,7 @@ func conditionalGzip(next http.Handler) http.Handler {
 			strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
 			p == "/healthz" ||
 			strings.HasPrefix(p, "/.well-known/acme-challenge/") ||
+			p == "/api/v1/events" ||
 			p == "/api/v1/logs/stream" ||
 			p == "/api/v1/terminal/ws" ||
 			strings.HasSuffix(p, "/download") ||
@@ -461,7 +602,7 @@ func conditionalGzip(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		gw := &gzipResponseWriter{ResponseWriter: w}
+		gw := &gzipResponseWriter{ResponseWriter: w, status: http.StatusOK}
 		defer gw.close()
 		next.ServeHTTP(gw, r)
 	})
@@ -473,7 +614,8 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+		// style-src includes 'unsafe-inline' solely for vendored xterm.js dynamic styles; script-src stays strictly 'self'.
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -488,6 +630,13 @@ func (s *Server) registerRoutes() {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": "ok", "version": s.cfg.Version})
+	})
+	m.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#0b1020"/><path d="M9 7v18M22 8l-9 8 10 9" stroke="#38bdf8" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>`))
 	})
 	m.HandleFunc("GET /.well-known/acme-challenge/{token}", s.handleACMEHTTP01)
 
@@ -527,9 +676,11 @@ func (s *Server) registerRoutes() {
 
 	// UX Batch, Capabilities, Metrics, Search & Topology
 	m.HandleFunc("GET /api/v1/meta/capabilities", s.withAuth(model.ScopeReadOnly, false, s.handleCapabilities))
+	m.HandleFunc("GET /api/v1/meta/doctor", s.withAuth(model.ScopeReadOnly, false, s.handleMetaDoctor))
 	m.HandleFunc("GET /api/v1/dashboard/snapshot", s.withAuth(model.ScopeReadOnly, false, s.handleDashboardSnapshot))
 	m.HandleFunc("GET /api/v1/metrics/history", s.withAuth(model.ScopeReadOnly, false, s.handleMetricsHistory))
 	m.HandleFunc("GET /api/v1/search", s.withAuth(model.ScopeReadOnly, false, s.handleGlobalSearch))
+	m.HandleFunc("GET /api/v1/events", s.withAuth(model.ScopeReadOnly, false, s.handleEventsSSE))
 	m.HandleFunc("GET /api/v1/overview", s.withAuth(model.ScopeReadOnly, false, s.handleOverview))
 	m.HandleFunc("GET /api/v1/host/metrics", s.withAuth(model.ScopeReadOnly, false, func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 		writeOK(w, http.StatusOK, s.sampler.Latest())
@@ -618,8 +769,18 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/revisions/{id}/rollback", s.withAuth(model.ScopeOperator, false, s.handleRollbackRevision))
 	m.HandleFunc("GET /api/v1/drift", s.withAuth(model.ScopeReadOnly, false, s.handleListDrift))
 	m.HandleFunc("POST /api/v1/drift/adopt", s.withAuth(model.ScopeOperator, false, s.handleAdoptDrift))
+	m.HandleFunc("POST /api/v1/drift/revert", s.withAuth(model.ScopeOperator, true, s.handleRevertDrift))
 	m.HandleFunc("GET /api/v1/audit", s.withAuth(model.ScopeReadOnly, false, s.handleListAudit))
+	m.HandleFunc("GET /api/v1/audit/verify", s.withAuth(model.ScopeReadOnly, false, s.handleVerifyAuditChain))
 	m.HandleFunc("GET /api/v1/audit/export", s.withAuth(model.ScopeOperator, true, s.handleExportAudit))
+
+	// Uptime Probes
+	m.HandleFunc("GET /api/v1/probes", s.withAuth(model.ScopeReadOnly, false, withWeakETag(s.handleListProbes)))
+	m.HandleFunc("POST /api/v1/probes", s.withAuth(model.ScopeOperator, true, s.handleSaveProbe))
+	m.HandleFunc("PUT /api/v1/probes/{id}", s.withAuth(model.ScopeOperator, true, s.handleUpdateProbe))
+	m.HandleFunc("DELETE /api/v1/probes/{id}", s.withAuth(model.ScopeOperator, true, s.handleDeleteProbe))
+	m.HandleFunc("POST /api/v1/probes/{id}/run", s.withAuth(model.ScopeOperator, false, s.handleRunProbe))
+	m.HandleFunc("GET /api/v1/probes/{id}/history", s.withAuth(model.ScopeReadOnly, false, s.handleProbeHistory))
 
 	// Alerts & Notifications
 	m.HandleFunc("GET /api/v1/alerts/rules", s.withAuth(model.ScopeReadOnly, false, s.handleListAlertRules))
@@ -648,6 +809,16 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST /api/v1/backups/archives/{id}/restore-preview", s.withAuth(model.ScopeOperator, false, s.handleRestorePreview))
 	m.HandleFunc("POST /api/v1/backups/archives/{id}/restore", s.withAuth(model.ScopeOperator, true, s.handleRestoreArchive))
 	m.HandleFunc("DELETE /api/v1/backups/archives/{id}", s.withAuth(model.ScopeOperator, false, s.handleDeleteArchive))
+
+	m.HandleFunc("GET /api/v1/backups/s3", s.withAuth(model.ScopeReadOnly, false, s.handleGetS3Config))
+	m.HandleFunc("PUT /api/v1/backups/s3", s.withAuth(model.ScopeOperator, true, s.handleSaveS3Config))
+	m.HandleFunc("POST /api/v1/backups/s3/test", s.withAuth(model.ScopeOperator, true, s.handleTestS3Connection))
+	m.HandleFunc("GET /api/v1/backups/s3/objects", s.withAuth(model.ScopeReadOnly, false, s.handleListS3Objects))
+	m.HandleFunc("GET /api/v1/backups/s3/objects/download", s.withAuth(model.ScopeOperator, true, s.handleS3DownloadObject))
+	m.HandleFunc("DELETE /api/v1/backups/s3/objects", s.withAuth(model.ScopeOperator, true, s.handleS3DeleteObject))
+	m.HandleFunc("POST /api/v1/backups/s3/restore", s.withAuth(model.ScopeOperator, true, s.handleS3RestoreObject))
+	m.HandleFunc("POST /api/v1/backups/s3/upload", s.withAuth(model.ScopeOperator, true, s.handleUploadS3Archive))
+	m.HandleFunc("POST /api/v1/backups/s3/prune", s.withAuth(model.ScopeOperator, true, s.handlePruneS3Archives))
 
 	m.HandleFunc("GET /api/v1/schedules", s.withAuth(model.ScopeReadOnly, false, s.handleListSchedules))
 	m.HandleFunc("GET /api/v1/schedules/preview", s.withAuth(model.ScopeReadOnly, false, s.handleSchedulePreview))
@@ -705,7 +876,10 @@ func (s *Server) registerRoutes() {
 
 	// ACME / Let's Encrypt (PR #6)
 	m.HandleFunc("GET /api/v1/acme/info", s.withAuth(model.ScopeReadOnly, false, s.handleACMEInfo))
+	m.HandleFunc("PUT /api/v1/acme/auto-renew", s.withAuth(model.ScopeOperator, true, s.handleACMESetAutoRenew))
 	m.HandleFunc("PUT /api/v1/acme/cloudflare-token", s.withAuth(model.ScopeOperator, true, s.handleACMESetCloudflareToken))
+	m.HandleFunc("PUT /api/v1/acme/dns-credentials/{provider}", s.withAuth(model.ScopeOperator, true, s.handleACMESetDNSCredentials))
+	m.HandleFunc("DELETE /api/v1/acme/dns-credentials/{provider}", s.withAuth(model.ScopeOperator, true, s.handleACMEDeleteDNSCredentials))
 	m.HandleFunc("GET /api/v1/acme/orders", s.withAuth(model.ScopeReadOnly, false, s.handleACMEListOrders))
 	m.HandleFunc("POST /api/v1/acme/orders", s.withAuth(model.ScopeOperator, false, s.handleACMECreateOrder))
 	m.HandleFunc("GET /api/v1/acme/orders/{id}", s.withAuth(model.ScopeReadOnly, false, s.handleACMEGetOrder))
@@ -1007,7 +1181,19 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request, id au
 
 // ---- Overview & Topology ----
 
+type overviewBundle struct {
+	overview model.Overview
+	sites    []model.Site
+	stacks   []model.Stack
+	services []model.ServiceSpec
+	caps     model.Capabilities
+}
+
 func (s *Server) buildOverview(rng string) model.Overview {
+	return s.buildOverviewData(rng).overview
+}
+
+func (s *Server) buildOverviewData(rng string) overviewBundle {
 	metrics := s.sampler.Latest()
 	sites, _ := s.proxy.ListSites()
 	stacks, _ := s.runtime.ListStacks()
@@ -1015,13 +1201,14 @@ func (s *Server) buildOverview(rng string) model.Overview {
 	drifts, _ := s.store.DetectDrift()
 	pending := s.plans.CountPending()
 	dm := s.firewall.Deadman()
+	caps, _ := s.capabilitiesCached(false)
 	bindWarn := ""
 	if sysinfo.IsNonLoopbackBind(s.cfg.BindAddr) {
 		bindWarn = fmt.Sprintf("Control plane is bound to non-loopback address %s; prefer 127.0.0.1 with SSH tunnel or Tailscale.", s.cfg.BindAddr)
 	}
 	audit, _ := s.store.ListAudit(10, "")
 	history := s.sampler.HistoryRange(rng)
-	return model.Overview{
+	ov := model.Overview{
 		Host:      metrics,
 		History:   history,
 		Attention: sysinfo.BuildAttention(metrics, sites, stacks, drifts, pending, dm, s.cfg.BindAddr),
@@ -1032,18 +1219,25 @@ func (s *Server) buildOverview(rng string) model.Overview {
 			"drift":         len(drifts),
 			"pending_plans": pending,
 		},
-		ProxyEngine:     s.proxy.DetectEngine(),
-		DockerAvailable: s.runtime.DockerAvailable(),
-		GitEnabled:      s.store.IsGitEnabled(),
+		ProxyEngine:     caps.ProxyEngine,
+		DockerAvailable: caps.Docker,
+		GitEnabled:      caps.GitEnabled,
 		Deadman:         dm,
 		BindWarning:     bindWarn,
 		RecentAudit:     audit,
 		Version:         s.cfg.Version,
 	}
+	return overviewBundle{
+		overview: ov,
+		sites:    sites,
+		stacks:   stacks,
+		services: services,
+		caps:     caps,
+	}
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	writeOK(w, http.StatusOK, s.buildOverview("1h"))
+	writeOKWithETag(w, r, http.StatusOK, s.buildOverview("1h"))
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -1653,6 +1847,131 @@ func (s *Server) handleAdoptDrift(w http.ResponseWriter, r *http.Request, id aut
 	writeOK(w, http.StatusOK, rev)
 }
 
+func (s *Server) handleRevertDrift(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Target  string   `json:"target"`
+		Targets []string `json:"targets"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	seen := make(map[string]bool)
+	var requested []string
+	addReq := func(v string) bool {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return true
+		}
+		if strings.HasPrefix(v, "/") || strings.Contains(v, "\\") || strings.Contains(v, "..") {
+			writeErr(w, http.StatusBadRequest, "validation_failed", fmt.Sprintf("invalid drift target %q", v))
+			return false
+		}
+		if !seen[v] {
+			seen[v] = true
+			requested = append(requested, v)
+		}
+		return true
+	}
+	if !addReq(req.Target) {
+		return
+	}
+	for _, t := range req.Targets {
+		if !addReq(t) {
+			return
+		}
+	}
+	if len(requested) == 0 {
+		writeErr(w, http.StatusBadRequest, "validation_failed", "target or targets is required")
+		return
+	}
+
+	drifts, err := s.store.DetectDriftFresh()
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	matches := make([]model.DriftItem, 0, len(requested))
+	for _, key := range requested {
+		found := false
+		for _, item := range drifts {
+			if item.Path == key || item.Target == key {
+				matches = append(matches, item)
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeErr(w, http.StatusNotFound, "not_found", fmt.Sprintf("drifted managed target %q not found", key))
+			return
+		}
+	}
+
+	reverted := make([]string, 0, len(matches))
+	var lastRev model.Revision
+	for _, item := range matches {
+		revs, rErr := s.store.ListRevisions(item.Target, 20)
+		if rErr != nil {
+			writeStoreErr(w, rErr)
+			return
+		}
+		var chosen *model.Revision
+		for i := range revs {
+			if revs[i].Path == item.Path && revs[i].SHA256 == item.ExpectedSHA256 && revs[i].SHA256 != "" {
+				chosen = &revs[i]
+				break
+			}
+		}
+		if chosen == nil {
+			for i := range revs {
+				if revs[i].Path == item.Path && revs[i].SHA256 != "" {
+					chosen = &revs[i]
+					break
+				}
+			}
+		}
+		if chosen == nil {
+			writeErr(w, http.StatusConflict, "no_snapshot", fmt.Sprintf("no restorable snapshot found for %q", item.Path))
+			return
+		}
+		newRev, rbErr := s.store.RollbackRevision(chosen.ID, actorOf(id), id.Kind)
+		if rbErr != nil {
+			writeStoreErr(w, rbErr)
+			return
+		}
+		switch {
+		case strings.HasPrefix(newRev.Path, "sites/"):
+			_ = s.proxy.ReconcileRenderedConfig(actorOf(id), id.Kind)
+		case strings.HasPrefix(newRev.Path, "firewall/"):
+			_ = s.firewall.ReconcileRenderedConfig(actorOf(id), id.Kind)
+		}
+		_ = s.store.AppendAudit(model.AuditEvent{
+			Actor:   actorOf(id),
+			Source:  id.Kind,
+			Action:  "drift.reverted",
+			Target:  newRev.Path,
+			Status:  "ok",
+			Summary: "reverted external edit to " + newRev.Path,
+		})
+		reverted = append(reverted, newRev.Path)
+		lastRev = newRev
+	}
+
+	if len(reverted) == 1 && len(req.Targets) == 0 {
+		writeOK(w, http.StatusOK, map[string]any{
+			"reverted": true,
+			"target":   reverted[0],
+			"revision": lastRev,
+		})
+		return
+	}
+	writeOK(w, http.StatusOK, map[string]any{
+		"reverted":         true,
+		"target":           reverted[0],
+		"reverted_targets": reverted,
+		"count":            len(reverted),
+	})
+}
+
 func (s *Server) handleListAudit(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
@@ -1855,90 +2174,6 @@ func (s *Server) handleTailLogs(w http.ResponseWriter, r *http.Request, id auth.
 	writeOK(w, http.StatusOK, entries)
 }
 
-func (s *Server) handleStreamLogs(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	source, err := s.validateLogSource(r.URL.Query().Get("source"), r.URL.Query().Get("target"))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "logs_error", err.Error())
-		return
-	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		writeErr(w, http.StatusInternalServerError, "sse_unsupported", "streaming unsupported")
-		return
-	}
-	query := r.URL.Query().Get("q")
-	level := r.URL.Query().Get("level")
-	since := strings.TrimSpace(r.URL.Query().Get("since"))
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-
-	seen := make(map[string]bool)
-	entryKey := func(e runtime.LogEntry) string {
-		return e.Timestamp + "|" + e.Source + "|" + e.Message
-	}
-
-	sendDelta := func(initial bool) {
-		cursor := ""
-		if initial {
-			cursor = since
-		}
-		entries, tErr := s.runtime.TailLogsSince(source, "", 120, query, level, cursor)
-		if tErr != nil {
-			return
-		}
-		batch := make([]runtime.LogEntry, 0, len(entries))
-		for _, e := range entries {
-			if since != "" && e.Timestamp != "" && e.Timestamp <= since && initial {
-				seen[entryKey(e)] = true
-				continue
-			}
-			k := entryKey(e)
-			if seen[k] {
-				continue
-			}
-			seen[k] = true
-			batch = append(batch, e)
-		}
-		// Keep seen map bounded for long-lived streams.
-		if len(seen) > 1000 {
-			seen = make(map[string]bool, len(entries))
-			for _, e := range entries {
-				seen[entryKey(e)] = true
-			}
-		}
-		if len(batch) == 0 {
-			if initial {
-				_, _ = fmt.Fprint(w, "event: logs\ndata: []\n\n")
-				flusher.Flush()
-			}
-			return
-		}
-		b, _ := json.Marshal(batch)
-		_, _ = fmt.Fprintf(w, "event: logs\ndata: %s\n\n", b)
-		flusher.Flush()
-	}
-
-	sendDelta(true)
-	pollTicker := time.NewTicker(1500 * time.Millisecond)
-	hbTicker := time.NewTicker(15 * time.Second)
-	defer pollTicker.Stop()
-	defer hbTicker.Stop()
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-pollTicker.C:
-			sendDelta(false)
-		case <-hbTicker.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
-			flusher.Flush()
-		}
-	}
-}
-
 var secretArgRe = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*|bearer\s+|password\s*[:=]\s*|--password\s+|token\s*[:=]\s*|secret\s*[:=]\s*|api[_-]?key\s*[:=]\s*)([^\s"']+)`)
 
 func redactCommand(cmd string) string {
@@ -2032,6 +2267,10 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request, id a
 		writeErr(w, http.StatusBadRequest, "settings_invalid", err.Error())
 		return
 	}
+	s.storeSettingsCache(saved)
+	s.capsCacheMu.Lock()
+	s.capsCacheAt = time.Time{}
+	s.capsCacheMu.Unlock()
 	s.auth.SetSessionPolicy(
 		time.Duration(saved.SessionTTLMinutes)*time.Minute,
 		time.Duration(saved.SessionIdleMinutes)*time.Minute,
@@ -2044,25 +2283,46 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request, id a
 
 // ---- SPA static server ----
 
-func setAssetHeaders(w http.ResponseWriter, reqPath, etag string) {
+func setAssetHeaders(w http.ResponseWriter, reqPath, etag string, versioned bool) {
 	w.Header().Set("ETag", etag)
+	base := path.Base(reqPath)
 	ext := strings.ToLower(path.Ext(reqPath))
 	switch ext {
 	case ".js", ".mjs":
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
+		if versioned {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 	case ".css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
+		if versioned {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
 	case ".html":
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 	case ".svg":
 		w.Header().Set("Content-Type", "image/svg+xml")
-		w.Header().Set("Cache-Control", "public, max-age=3600")
+		if versioned {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+		}
 	default:
+		if strings.HasPrefix(strings.ToUpper(base), "LICENSE") {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			return
+		}
 		if mt := mime.TypeByExtension(ext); mt != "" {
 			w.Header().Set("Content-Type", mt)
+		}
+		if versioned {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}
 	}
 }
@@ -2076,46 +2336,46 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if reqPath == "" || reqPath == "." {
 		reqPath = "index.html"
 	}
-	// Fast path: match precomputed immutable ETag before touching embedded FS bytes.
-	if reqPath != "index.html" {
-		if etag, ok := s.assetSum[reqPath]; ok && r.Header.Get("If-None-Match") == etag {
-			setAssetHeaders(w, reqPath, etag)
-			w.WriteHeader(http.StatusNotModified)
-			return
-		}
-	}
-	dist := web.DistFS()
-	data, err := fs.ReadFile(dist, reqPath)
-	if err != nil {
+	versioned := strings.TrimSpace(r.URL.Query().Get("v")) != ""
+	raw, gz, etag, ct, ok := web.AssetEntry(reqPath)
+	if !ok {
 		// Never mask missing static assets with 200 index.html.
 		if ext := strings.ToLower(path.Ext(reqPath)); ext != "" && ext != ".html" {
 			writeErr(w, http.StatusNotFound, "not_found", "asset not found")
 			return
 		}
-		data, err = fs.ReadFile(dist, "index.html")
-		if err != nil {
+		raw, gz, etag, ct, ok = web.AssetEntry("index.html")
+		if !ok {
 			http.Error(w, "UI assets missing", http.StatusInternalServerError)
 			return
 		}
 		reqPath = "index.html"
+		versioned = false
 	}
-	etag := s.assetSum[reqPath]
-	if etag == "" {
-		sum := sha256.Sum256(data)
-		etag = `W/"` + hex.EncodeToString(sum[:8]) + `"`
+	setAssetHeaders(w, reqPath, etag, versioned)
+	if w.Header().Get("Content-Type") == "" && ct != "" {
+		w.Header().Set("Content-Type", ct)
 	}
-	setAssetHeaders(w, reqPath, etag)
-	if reqPath != "index.html" && r.Header.Get("If-None-Match") == etag {
+	if reqPath != "index.html" && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if len(gz) > 0 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gz)
+		return
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = w.Write(raw)
 }
 
 // ---- Helpers ----

@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Bistutu/keel/internal/acme"
 	"github.com/Bistutu/keel/internal/alerts"
 	"github.com/Bistutu/keel/internal/auth"
 	"github.com/Bistutu/keel/internal/backup"
@@ -44,7 +45,27 @@ var (
 
 // ---- Capabilities, Snapshot, History & Global Search ----
 
+const metaCacheTTL = 5 * time.Minute
+
 func (s *Server) capabilities() model.Capabilities {
+	caps, _ := s.capabilitiesCached(false)
+	return caps
+}
+
+func (s *Server) capabilitiesCached(fresh bool) (model.Capabilities, map[string]bool) {
+	if !fresh {
+		s.capsCacheMu.RLock()
+		if !s.capsCacheAt.IsZero() && time.Since(s.capsCacheAt) < metaCacheTTL {
+			caps := s.capsCacheVal
+			bins := s.capsCacheBins
+			s.capsCacheMu.RUnlock()
+			caps.GitEnabled = s.store.IsGitEnabled()
+			caps.AllowShell = s.cfg.AllowShell && s.cachedSettings().AllowShell
+			return caps, bins
+		}
+		s.capsCacheMu.RUnlock()
+	}
+
 	initSys := "other"
 	if _, err := exec.LookPath("systemctl"); err == nil {
 		initSys = "systemd"
@@ -53,28 +74,46 @@ func (s *Server) capabilities() model.Capabilities {
 	} else if runtime.GOOS == "darwin" {
 		initSys = "launchd"
 	}
+	dockerAvail := s.runtime.DockerAvailable()
 	composeEngine := s.runtime.ComposeEngine()
 	if composeEngine == "" {
 		composeEngine = "none"
 	}
 	fwDriver := s.firewall.DriverName()
-	settings, _ := s.store.LoadSettings()
-	return model.Capabilities{
+	proxyEngine := s.proxy.DetectEngine()
+	ptyAvail := platformPTYAvailable()
+	bins := map[string]bool{
+		"caddy":    binExists("caddy"),
+		"nginx":    binExists("nginx"),
+		"nftables": binExists("nft"),
+		"ufw":      binExists("ufw"),
+		"git":      binExists("git"),
+	}
+	caps := model.Capabilities{
 		OS:             runtime.GOOS,
 		Arch:           runtime.GOARCH,
 		InitSystem:     initSys,
-		Docker:         s.runtime.DockerAvailable(),
+		Docker:         dockerAvail,
 		ComposeEngine:  composeEngine,
-		ProxyEngine:    s.proxy.DetectEngine(),
+		ProxyEngine:    proxyEngine,
 		FirewallDriver: fwDriver,
-		GitEnabled:     s.store.IsGitEnabled(),
-		PTYAvailable:   platformPTYAvailable(),
-		AllowShell:     s.cfg.AllowShell && settings.AllowShell,
+		PTYAvailable:   ptyAvail,
 	}
+
+	s.capsCacheMu.Lock()
+	s.capsCacheVal = caps
+	s.capsCacheBins = bins
+	s.capsCacheAt = time.Now()
+	s.capsCacheMu.Unlock()
+
+	caps.GitEnabled = s.store.IsGitEnabled()
+	caps.AllowShell = s.cfg.AllowShell && s.cachedSettings().AllowShell
+	return caps, bins
 }
 
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	caps := s.capabilities()
+	fresh := r.URL.Query().Get("fresh") == "1"
+	caps, bins := s.capabilitiesCached(fresh)
 	writeOK(w, http.StatusOK, map[string]any{
 		"os":              caps.OS,
 		"arch":            caps.Arch,
@@ -88,11 +127,11 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request, id a
 		"pty_available":   caps.PTYAvailable,
 		"allow_shell":     caps.AllowShell,
 		"systemd":         caps.InitSystem == "systemd",
-		"caddy":           binExists("caddy"),
-		"nginx":           binExists("nginx"),
-		"nftables":        binExists("nft"),
-		"ufw":             binExists("ufw"),
-		"git":             binExists("git"),
+		"caddy":           bins["caddy"],
+		"nginx":           bins["nginx"],
+		"nftables":        bins["nftables"],
+		"ufw":             bins["ufw"],
+		"git":             bins["git"],
 		"version":         s.cfg.Version,
 		"bind_addr":       s.cfg.BindAddr,
 		"non_loopback":    sysinfo.IsNonLoopbackBind(s.cfg.BindAddr),
@@ -112,10 +151,8 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 	if rng == "" {
 		rng = "1h"
 	}
-	ov := s.buildOverview(rng)
-	sites, _ := s.proxy.ListSites()
-	stacks, _ := s.runtime.ListStacks()
-	services, _ := s.runtime.ListServices()
+	b := s.buildOverviewData(rng)
+	ov := b.overview
 	certs := s.loadCertMeta()
 	certWarn := 0
 	for _, c := range certs {
@@ -124,12 +161,12 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 		}
 	}
 	var containers []model.DockerContainer
-	if s.runtime.DockerAvailable() {
+	if b.caps.Docker {
 		if cs, cErr := s.runtime.ListContainers(r.Context(), true); cErr == nil {
 			containers = cs
 		}
 	}
-	topo := topology.BuildWithOptions(sites, stacks, services, ov.Host.Ports, ov.ProxyEngine, topology.Options{
+	topo := topology.BuildWithOptions(b.sites, b.stacks, b.services, ov.Host.Ports, ov.ProxyEngine, topology.Options{
 		Certs:      certs,
 		Containers: containers,
 	})
@@ -141,86 +178,194 @@ func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request,
 			}
 		}
 	}
-	caps := s.capabilities()
-	writeOK(w, http.StatusOK, map[string]any{
+	collectedAt := ov.Host.CollectedAt
+	if collectedAt.IsZero() {
+		collectedAt = time.Now().UTC()
+	}
+	writeOKWithETag(w, r, http.StatusOK, map[string]any{
 		"overview":      ov,
 		"sites_count":   ov.Counts["sites"],
 		"stacks_count":  ov.Counts["stacks"],
 		"pending_plans": ov.Counts["pending_plans"],
 		"drift_count":   ov.Counts["drift"],
 		"cert_warnings": certWarn,
-		"history":       ov.History,
 		"topology":      topo,
 		"active_alerts": activeAlerts,
-		"capabilities":  caps,
-		"collected_at":  time.Now().UTC(),
+		"capabilities":  b.caps,
+		"collected_at":  collectedAt,
+	})
+}
+
+type doctorCheck struct {
+	Name        string `json:"name"`
+	Status      string `json:"status"` // "ok" | "warn" | "error"
+	Detail      string `json:"detail"`
+	InstallHint string `json:"install_hint,omitempty"`
+}
+
+func (s *Server) doctorCLIChecks(ctx context.Context, fresh bool) []doctorCheck {
+	if !fresh {
+		s.doctorCacheMu.RLock()
+		if !s.doctorCacheAt.IsZero() && time.Since(s.doctorCacheAt) < metaCacheTTL {
+			cached := make([]doctorCheck, len(s.doctorCacheVal))
+			copy(cached, s.doctorCacheVal)
+			s.doctorCacheMu.RUnlock()
+			return cached
+		}
+		s.doctorCacheMu.RUnlock()
+	}
+
+	checks := make([]doctorCheck, 0, 9)
+	add := func(name, status, detail, hint string) {
+		checks = append(checks, doctorCheck{Name: name, Status: status, Detail: detail, InstallHint: hint})
+	}
+	lookAny := func(bins ...string) string {
+		for _, b := range bins {
+			if _, err := exec.LookPath(b); err == nil {
+				return b
+			}
+		}
+		return ""
+	}
+
+	if b := lookAny("caddy", "nginx"); b != "" {
+		add("proxy", "ok", b+" available", "")
+	} else {
+		add("proxy", "warn", "neither caddy nor nginx found in PATH", "apt install caddy || apt install nginx")
+	}
+
+	if acme.CertbotAvailable() {
+		add("certbot", "ok", "certbot available", "")
+	} else {
+		add("certbot", "warn", "certbot not found (built-in RFC 8555 ACME client remains available)", "apt install certbot")
+	}
+
+	dockerBin := lookAny("docker")
+	if dockerBin != "" {
+		add("docker", "ok", "docker CLI available", "")
+	} else {
+		add("docker", "warn", "docker not found in PATH", "curl -fsSL https://get.docker.com | sh")
+	}
+
+	hasCompose := lookAny("docker-compose") != ""
+	if !hasCompose && dockerBin != "" {
+		cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := exec.CommandContext(cCtx, dockerBin, "compose", "version").Run(); err == nil {
+			hasCompose = true
+		}
+		cancel()
+	}
+	if hasCompose {
+		add("docker_compose", "ok", "docker compose available", "")
+	} else {
+		add("docker_compose", "warn", "docker compose plugin not available", "apt install docker-compose-plugin")
+	}
+
+	if lookAny("git") != "" {
+		add("git", "ok", "git available", "")
+	} else {
+		add("git", "warn", "git not found (config revision git mirror disabled)", "apt install git")
+	}
+
+	if lookAny("systemctl") != "" {
+		add("systemctl", "ok", "systemctl available", "")
+	} else {
+		add("systemctl", "warn", "systemctl not found (native systemd management unavailable)", "systemd host required")
+	}
+
+	if fw := lookAny("nft", "ufw", "iptables"); fw != "" {
+		add("firewall", "ok", fw+" available", "")
+	} else {
+		add("firewall", "warn", "no supported firewall CLI found (dry-run mode)", "apt install nftables")
+	}
+
+	if lookAny("fail2ban-client") != "" {
+		add("fail2ban-client", "ok", "fail2ban-client available", "")
+	} else {
+		add("fail2ban-client", "warn", "fail2ban-client not found", "apt install fail2ban")
+	}
+
+	var dbFound []string
+	for _, bin := range []string{"mysql", "psql", "redis-cli", "sqlite3"} {
+		if lookAny(bin) != "" {
+			dbFound = append(dbFound, bin)
+		}
+	}
+	if len(dbFound) > 0 {
+		add("db_clis", "ok", strings.Join(dbFound, ", "), "")
+	} else {
+		add("db_clis", "warn", "no database client CLIs found in PATH", "apt install mariadb-client postgresql-client redis-tools sqlite3")
+	}
+
+	stored := make([]doctorCheck, len(checks))
+	copy(stored, checks)
+	s.doctorCacheMu.Lock()
+	s.doctorCacheVal = stored
+	s.doctorCacheAt = time.Now()
+	s.doctorCacheMu.Unlock()
+	return checks
+}
+
+func (s *Server) handleMetaDoctor(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	fresh := r.URL.Query().Get("fresh") == "1"
+	cliChecks := s.doctorCLIChecks(r.Context(), fresh)
+	checks := make([]doctorCheck, 0, len(cliChecks)+4)
+	checks = append(checks, cliChecks...)
+	add := func(name, status, detail, hint string) {
+		checks = append(checks, doctorCheck{Name: name, Status: status, Detail: detail, InstallHint: hint})
+	}
+
+	settings := s.cachedSettings()
+	if s.cfg.AllowShell && settings.AllowShell {
+		add("allow_shell", "ok", "interactive shell enabled", "")
+	} else {
+		add("allow_shell", "warn", "interactive shell disabled", "start with --allow-shell and enable settings.allow_shell")
+	}
+
+	if s.store.HasSecret("backup_passphrase") {
+		add("backup_passphrase_set", "ok", "encrypted backup passphrase configured", "")
+	} else {
+		add("backup_passphrase_set", "warn", "backup encryption passphrase not set", "Settings -> Backup Passphrase")
+	}
+
+	chCount := 0
+	if s.alerts != nil {
+		chCount = len(s.alerts.ListChannels())
+	}
+	if chCount > 0 {
+		add("alert_channel_count", "ok", fmt.Sprintf("%d notification channel(s) configured", chCount), "")
+	} else {
+		add("alert_channel_count", "warn", "no alert notification channels configured", "Alerts -> Channels")
+	}
+
+	s3Enabled := false
+	if s.backup != nil {
+		if cfg, err := s.backup.LoadS3Config(); err == nil && cfg.Enabled {
+			s3Enabled = true
+		}
+	}
+	if s3Enabled {
+		add("s3_enabled", "ok", "off-site S3 backup storage enabled", "")
+	} else {
+		add("s3_enabled", "warn", "off-site S3 backup storage disabled", "Automation -> Backups -> Off-Site S3")
+	}
+
+	ready := 0
+	for _, c := range checks {
+		if c.Status == "ok" {
+			ready++
+		}
+	}
+	writeOK(w, http.StatusOK, map[string]any{
+		"checks":      checks,
+		"ready_count": ready,
+		"total_count": len(checks),
 	})
 }
 
 func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-	if q == "" {
-		writeOK(w, http.StatusOK, []model.SearchHit{})
-		return
-	}
-	hits := make([]model.SearchHit, 0, 24)
-	add := func(h model.SearchHit) {
-		if len(hits) < 40 {
-			hits = append(hits, h)
-		}
-	}
-	if sites, err := s.proxy.ListSites(); err == nil {
-		for _, st := range sites {
-			if strings.Contains(strings.ToLower(st.Name), q) || strings.Contains(strings.ToLower(strings.Join(st.Domains, " ")), q) {
-				add(model.SearchHit{Kind: "site", ID: st.Name, Title: st.Name, Subtitle: strings.Join(st.Domains, ", "), Route: "sites"})
-			}
-		}
-	}
-	if stacks, err := s.runtime.ListStacks(); err == nil {
-		for _, st := range stacks {
-			if strings.Contains(strings.ToLower(st.Name), q) || strings.Contains(strings.ToLower(st.Description), q) {
-				add(model.SearchHit{Kind: "stack", ID: st.Name, Title: st.Name, Subtitle: st.Status, Route: "docker"})
-			}
-		}
-	}
-	if svcs, err := s.runtime.ListServices(); err == nil {
-		for _, sv := range svcs {
-			if strings.Contains(strings.ToLower(sv.Name), q) || strings.Contains(strings.ToLower(sv.Description), q) {
-				add(model.SearchHit{Kind: "service", ID: sv.Name, Title: sv.Name, Subtitle: sv.ExecStart, Route: "services"})
-			}
-		}
-	}
-	if s.runtime.DockerAvailable() {
-		if cs, err := s.runtime.ListContainers(r.Context(), true); err == nil {
-			for _, c := range cs {
-				if strings.Contains(strings.ToLower(c.Name), q) || strings.Contains(strings.ToLower(c.Image), q) {
-					add(model.SearchHit{Kind: "container", ID: c.ID, Title: c.Name, Subtitle: c.Image, Route: "docker"})
-				}
-			}
-		}
-	}
-	if plist, err := s.plans.List(""); err == nil {
-		for _, p := range plist {
-			if strings.Contains(strings.ToLower(p.Title), q) || strings.Contains(strings.ToLower(p.ResourceName), q) {
-				add(model.SearchHit{Kind: "plan", ID: p.ID, Title: p.Title, Subtitle: p.Status, Route: "plans"})
-			}
-		}
-	}
-	for _, tpl := range catalog.List("", q) {
-		add(model.SearchHit{Kind: "app", ID: tpl.ID, Title: tpl.Name, Subtitle: tpl.Category + " · " + tpl.Summary, Route: "apps"})
-	}
-	for _, c := range s.loadCertMeta() {
-		if strings.Contains(strings.ToLower(c.Host), q) || strings.Contains(strings.ToLower(c.Issuer), q) {
-			add(model.SearchHit{Kind: "cert", ID: c.ID, Title: c.Host, Subtitle: fmt.Sprintf("%dd left", c.DaysRemaining), Route: "sites"})
-		}
-	}
-	if scheds, err := s.backup.ListSchedules(); err == nil {
-		for _, sc := range scheds {
-			if strings.Contains(strings.ToLower(sc.Name), q) || strings.Contains(strings.ToLower(sc.Command), q) {
-				add(model.SearchHit{Kind: "schedule", ID: sc.ID, Title: sc.Name, Subtitle: sc.CronExpr, Route: "cron-backups"})
-			}
-		}
-	}
+	fresh := r.URL.Query().Get("fresh") == "1"
+	hits := s.querySearchIndex(r.Context(), r.URL.Query().Get("q"), fresh)
 	writeOK(w, http.StatusOK, hits)
 }
 
@@ -960,12 +1105,6 @@ func (s *Server) handleSaveAlertChannel(w http.ResponseWriter, r *http.Request, 
 			break
 		}
 	}
-	if req.Secret != "" && req.Secret != "********" {
-		if err := s.store.SetSecret(secretKey, req.Secret); err != nil {
-			writeStoreErr(w, err)
-			return
-		}
-	}
 	ch := alerts.Channel{
 		ID:        chID,
 		Name:      req.Name,
@@ -973,11 +1112,34 @@ func (s *Server) handleSaveAlertChannel(w http.ResponseWriter, r *http.Request, 
 		TargetURL: req.TargetURL,
 		SecretKey: secretKey,
 		ChatID:    req.ChatID,
-		HasSecret: s.store.HasSecret(secretKey),
 		Enabled:   req.Enabled,
 	}
+	if err := alerts.ValidateChannel(&ch); err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	writingSecret := req.Secret != "" && req.Secret != "********"
+	hadSecret := s.store.HasSecret(secretKey)
+	prevSecret := ""
+	if writingSecret && hadSecret {
+		prevSecret, _ = s.store.GetSecret(secretKey)
+	}
+	if writingSecret {
+		if err := s.store.SetSecret(secretKey, req.Secret); err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+	}
+	ch.HasSecret = writingSecret || hadSecret
 	saved, err := s.alerts.SaveChannel(ch)
 	if err != nil {
+		if writingSecret {
+			if hadSecret {
+				_ = s.store.SetSecret(secretKey, prevSecret)
+			} else {
+				_ = s.store.DeleteSecret(secretKey)
+			}
+		}
 		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
 		return
 	}
@@ -1031,10 +1193,10 @@ func (s *Server) handleAlertHistory(w http.ResponseWriter, r *http.Request, id a
 
 func (s *Server) handleAlertState(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	if s.alerts == nil {
-		writeOK(w, http.StatusOK, map[string]alerts.RuleState{})
+		writeOKWithETag(w, r, http.StatusOK, map[string]alerts.RuleState{})
 		return
 	}
-	writeOK(w, http.StatusOK, s.alerts.State())
+	writeOKWithETag(w, r, http.StatusOK, s.alerts.State())
 }
 
 // ---- Processes, Cron Previews/Runs, OS Updates ----
@@ -1316,6 +1478,31 @@ func (s *Server) handleLogSources(w http.ResponseWriter, r *http.Request, id aut
 			sources = append(sources, map[string]string{"source": "service:" + sv.Name, "target": sv.Name, "label": "Service: " + sv.Name})
 		}
 	}
+	if s.runtime.DockerAvailable() {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		cs, err := s.runtime.ListContainers(ctx, false)
+		cancel()
+		if err == nil {
+			for _, c := range cs {
+				cid := strings.TrimSpace(c.ID)
+				if !validDockerIDRe.MatchString(cid) {
+					cid = strings.TrimSpace(c.Name)
+				}
+				if !validDockerIDRe.MatchString(cid) {
+					continue
+				}
+				label := strings.TrimSpace(c.Name)
+				if label == "" {
+					label = cid
+				}
+				sources = append(sources, map[string]string{
+					"source": "container:" + cid,
+					"target": cid,
+					"label":  "Container: " + label,
+				})
+			}
+		}
+	}
 	writeOK(w, http.StatusOK, sources)
 }
 
@@ -1395,11 +1582,15 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 	}
 	cols, _ := strconv.Atoi(r.URL.Query().Get("cols"))
 	rows, _ := strconv.Atoi(r.URL.Query().Get("rows"))
-	if cols <= 0 {
-		cols = 120
+	if cols < 1 {
+		cols = 80
+	} else if cols > 500 {
+		cols = 500
 	}
-	if rows <= 0 {
-		rows = 36
+	if rows < 1 {
+		rows = 24
+	} else if rows > 500 {
+		rows = 500
 	}
 	sid := store.NewID("term")
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Hour)
@@ -1440,7 +1631,7 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 		})
 	}()
 
-	ready, _ := json.Marshal(map[string]any{"type": "ready", "session_id": sid, "mode": sh.Mode()})
+	ready, _ := json.Marshal(map[string]any{"type": "ready", "session_id": sid, "mode": sh.Mode(), "interactive": true})
 	_ = ws.writeText(ready)
 
 	doneCh := make(chan struct{})
@@ -1516,7 +1707,9 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 			if json.Unmarshal(payload, &ctrl) == nil {
 				switch ctrl.Type {
 				case "resize":
-					_ = sh.Resize(ctrl.Cols, ctrl.Rows)
+					if c, rr, ok := parseTerminalResize(ctrl.Cols, ctrl.Rows); ok {
+						_ = sh.Resize(c, rr)
+					}
 					continue
 				case "ping":
 					continue
@@ -1532,6 +1725,13 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 			}
 		}
 	}
+}
+
+func parseTerminalResize(cols, rows int) (int, int, bool) {
+	if cols < 1 || cols > 500 || rows < 1 || rows > 500 {
+		return 0, 0, false
+	}
+	return cols, rows, true
 }
 
 func sameOriginCheck(r *http.Request) bool {

@@ -4,47 +4,66 @@ import { keelAPI } from '../api.js';
 import { esc, asArray, openDrawer, confirmDialog, toast, withBusy, badgeForStatus } from '../core/dom.js';
 import { renderDiff, renderCommands, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
-import { cardHead, emptyState } from '../core/widgets.js';
+import { emptyState } from '../core/widgets.js';
+
+function isServiceActive(svc) {
+  const st = String(svc?.status || '').toLowerCase();
+  if (st === 'active' || st === 'running' || st === 'reloading' || st === 'activating') return true;
+  if (st === 'inactive' || st === 'stopped' || st === 'dead' || st === 'failed' || st === 'not-found') return false;
+  return Boolean(svc?.pid);
+}
 
 export async function mount(el, ctx) {
   const t = ctx.t;
   const services = asArray(await keelAPI.services(ctx.scope.signal));
 
   el.innerHTML = `
-    <div class="card">
-      ${cardHead({
-        title: t('servicesTitle'),
-        subtitle: t('servicesSub'),
-        actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="btn-new-svc">${icon('plus', 13)}<span>${esc(t('create'))}</span></button>`,
-      })}
-      <div class="table-wrap is-cards">
-        <table class="responsive-table">
-          <thead><tr><th>Name</th><th>Status</th><th>ExecStart</th><th>Restart</th><th></th></tr></thead>
-          <tbody>
-            ${
-              services.length === 0
-                ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'services', title: t('servicesEmpty'), ctaLabel: t('create'), ctaAttr: 'id="empty-new-svc"' })}</td></tr>`
-                : services
-                    .map(
-                      (s) => `<tr>
-                        <td class="col-primary mono bold">${esc(s.name)}</td>
-                        <td data-label="Status">${badgeForStatus(s.status || (s.enabled ? 'enabled' : 'disabled'))}${s.pid ? ` <span class="badge mono num">PID ${esc(s.pid)}</span>` : ''}${s.boot_enabled ? ' <span class="badge info">boot</span>' : ''}</td>
-                        <td class="mono text-xs truncate max-w-220" data-label="Exec">${esc(s.exec_start)}</td>
-                        <td data-label="Restart"><span class="badge">${esc(s.restart_policy || 'on-failure')}</span></td>
-                        <td class="col-actions"><div class="table-actions">
-                          <button type="button" class="btn btn-sm" data-sact="start" data-sname="${esc(s.name)}">${esc(t('svcStart'))}</button>
-                          <button type="button" class="btn btn-sm" data-sact="restart" data-sname="${esc(s.name)}">${esc(t('svcRestart'))}</button>
-                          <button type="button" class="btn btn-sm" data-sact="stop" data-sname="${esc(s.name)}">${esc(t('svcStop'))}</button>
-                          <button type="button" class="btn btn-sm btn-ghost" data-slog="${esc(s.name)}">${esc(t('svcJournal'))}</button>
-                          <button type="button" class="btn btn-sm" data-edit-svc="${esc(s.name)}">${esc(t('edit'))}</button>
-                          <button type="button" class="btn btn-sm btn-danger" data-del-svc="${esc(s.name)}">${esc(t('delete'))}</button>
-                        </div></td>
-                      </tr>`
-                    )
-                    .join('')
-            }
-          </tbody>
-        </table>
+    <div class="stack-v">
+      <div class="page-header">
+        <div>
+          <h2 class="page-title">${esc(t('servicesTitle'))}</h2>
+          <p class="page-sub">${esc(t('pageSub_services'))}</p>
+        </div>
+        ${services.length > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="btn-new-svc">${icon('plus', 13)}<span>${esc(t('create'))}</span></button>` : ''}
+      </div>
+      <div class="card">
+        <div class="table-wrap is-cards">
+          <table class="responsive-table">
+            <thead><tr>
+              <th>${esc(t('colName'))}</th>
+              <th>${esc(t('colStatus'))}</th>
+              <th>ExecStart</th>
+              <th>${esc(t('svcRestart'))}</th>
+              <th>${esc(t('colActions'))}</th>
+            </tr></thead>
+            <tbody>
+              ${
+                services.length === 0
+                  ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'services', title: t('servicesEmpty'), ctaLabel: t('create'), ctaAttr: 'id="empty-new-svc"' })}</td></tr>`
+                  : services
+                      .map((s) => {
+                        const active = isServiceActive(s);
+                        const statusKey = s.status || (s.enabled ? 'enabled' : 'inactive');
+                        return `<tr>
+                          <td class="col-primary mono bold">${esc(s.name)}</td>
+                          <td data-label="${esc(t('colStatus'))}">${badgeForStatus(statusKey)}${s.pid ? ` <span class="badge mono num">PID ${esc(s.pid)}</span>` : ''}${s.boot_enabled ? ` <span class="badge info">${esc(t('svcEnable'))}</span>` : ''}</td>
+                          <td class="mono text-xs truncate max-w-220" data-label="ExecStart" title="${esc(s.exec_start)}">${esc(s.exec_start)}</td>
+                          <td data-label="${esc(t('svcRestart'))}"><span class="badge mono">${esc(s.restart_policy || 'on-failure')}</span></td>
+                          <td class="col-actions"><div class="table-actions">
+                            <button type="button" class="btn btn-sm${active ? '' : ' btn-primary'}" data-sact="start" data-sname="${esc(s.name)}"${active ? ' disabled' : ''}>${esc(t('svcStart'))}</button>
+                            <button type="button" class="btn btn-sm" data-sact="restart" data-sname="${esc(s.name)}"${active ? '' : ' disabled'}>${esc(t('svcRestart'))}</button>
+                            <button type="button" class="btn btn-sm" data-sact="stop" data-sname="${esc(s.name)}"${active ? '' : ' disabled'}>${esc(t('svcStop'))}</button>
+                            <button type="button" class="btn btn-sm btn-ghost" data-slog="${esc(s.name)}">${esc(t('svcJournal'))}</button>
+                            <button type="button" class="btn btn-sm" data-edit-svc="${esc(s.name)}">${esc(t('edit'))}</button>
+                            <button type="button" class="btn btn-sm btn-danger" data-del-svc="${esc(s.name)}">${esc(t('delete'))}</button>
+                          </div></td>
+                        </tr>`;
+                      })
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
   `;
@@ -56,18 +75,18 @@ export async function mount(el, ctx) {
       size: 'lg',
       bodyHTML: `
         <div class="row mb-md">
-          <button type="button" class="btn btn-sm" id="tpl-go">Go</button>
-          <button type="button" class="btn btn-sm" id="tpl-node">Node</button>
-          <button type="button" class="btn btn-sm" id="tpl-py">Python</button>
+          <button type="button" class="btn btn-sm" id="tpl-go">${esc('Go')}</button>
+          <button type="button" class="btn btn-sm" id="tpl-node">${esc('Node.js')}</button>
+          <button type="button" class="btn btn-sm" id="tpl-py">${esc('Python')}</button>
         </div>
         <div class="form-row">
-          <div class="field"><label for="sv-name">Service ID</label><input class="input mono" id="sv-name" value="${esc(s.name)}" ${existing ? 'readonly' : ''} placeholder="api-worker" /></div>
-          <div class="field"><label for="sv-user">User</label><input class="input mono" id="sv-user" value="${esc(s.user || '')}" /></div>
+          <div class="field"><label for="sv-name">${esc(t('colName'))}</label><input class="input mono" id="sv-name" value="${esc(s.name)}" ${existing ? 'readonly' : ''} placeholder="api-worker" /></div>
+          <div class="field"><label for="sv-user">${esc(t('username'))}</label><input class="input mono" id="sv-user" value="${esc(s.user || '')}" /></div>
         </div>
         <div class="field"><label for="sv-exec">ExecStart</label><input class="input mono" id="sv-exec" value="${esc(s.exec_start)}" /></div>
         <div class="form-row">
           <div class="field"><label for="sv-dir">WorkingDirectory</label><input class="input mono" id="sv-dir" value="${esc(s.working_dir || '')}" /></div>
-          <div class="field"><label for="sv-restart">Restart</label><select class="select" id="sv-restart"><option value="on-failure"${s.restart_policy === 'on-failure' ? ' selected' : ''}>on-failure</option><option value="always"${s.restart_policy === 'always' ? ' selected' : ''}>always</option><option value="no"${s.restart_policy === 'no' ? ' selected' : ''}>no</option></select></div>
+          <div class="field"><label for="sv-restart">${esc(t('svcRestart'))}</label><select class="select" id="sv-restart"><option value="on-failure"${s.restart_policy === 'on-failure' ? ' selected' : ''}>on-failure</option><option value="always"${s.restart_policy === 'always' ? ' selected' : ''}>always</option><option value="no"${s.restart_policy === 'no' ? ' selected' : ''}>no</option></select></div>
         </div>
         <div id="sv-prev" class="mt-md"></div>
       `,
@@ -98,7 +117,7 @@ export async function mount(el, ctx) {
           withBusy(e.currentTarget, async () => {
             try {
               await keelAPI.saveService(read(), Boolean(existing));
-              toast(t('save'), 'ok');
+              toast(t('common.saved'), 'ok');
               close();
               ctx.refresh();
             } catch (err) { toast(err.message, 'error'); }
@@ -133,7 +152,7 @@ export async function mount(el, ctx) {
       const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name }), message: t('confirmDeleteReversible'), danger: true });
       if (!ok) return;
       withBusy(b, async () => {
-        try { await keelAPI.deleteService(name); toast(name, 'ok'); ctx.refresh(); }
+        try { await keelAPI.deleteService(name); toast(t('common.deleted'), 'ok'); ctx.refresh(); }
         catch (err) { toast(err.message, 'error'); }
       });
     })

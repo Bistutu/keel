@@ -314,3 +314,493 @@ func TestDeleteRevisionRollbackPreviewShowsRestoredContent(t *testing.T) {
 		t.Fatalf("expected delete-revision preview to restore content, got content=%q diff=%q", p.ProposedContent, p.Diff)
 	}
 }
+
+type fakeExtApplier struct {
+	kind     string
+	items    map[string]string
+	failKey  string
+	ops      *[]string
+	errOnGet bool
+}
+
+func newFakeExtApplier(kind string, ops *[]string) *fakeExtApplier {
+	return &fakeExtApplier{kind: kind, items: make(map[string]string), ops: ops}
+}
+
+func (f *fakeExtApplier) get(key string) (string, bool, error) {
+	if f.errOnGet {
+		return "", false, errors.New("simulated get error")
+	}
+	v, ok := f.items[key]
+	return v, ok, nil
+}
+
+func (f *fakeExtApplier) apply(action, key, payload string) error {
+	if f.ops != nil {
+		*f.ops = append(*f.ops, f.kind+":"+action+":"+key)
+	}
+	if key == f.failKey && action != "delete" {
+		return errors.New("simulated " + f.kind + " apply failure")
+	}
+	if action == "delete" {
+		delete(f.items, key)
+		return nil
+	}
+	f.items[key] = payload
+	return nil
+}
+
+func (f *fakeExtApplier) GetRuleJSON(id string) (string, bool, error)        { return f.get(id) }
+func (f *fakeExtApplier) ApplyRuleJSON(a, id, p, _, _ string) error          { return f.apply(a, id, p) }
+func (f *fakeExtApplier) GetScheduleJSON(id string) (string, bool, error)    { return f.get(id) }
+func (f *fakeExtApplier) ApplyScheduleJSON(a, id, p, _, _ string) error      { return f.apply(a, id, p) }
+func (f *fakeExtApplier) GetHostsEntryJSON(key string) (string, bool, error) { return f.get(key) }
+func (f *fakeExtApplier) ApplyHostsEntryJSON(a, key, p, _, _ string) error   { return f.apply(a, key, p) }
+
+func TestExtendedResourcesPreviewApplyRollback(t *testing.T) {
+	pm, _, _, _, _ := newTestManager(t)
+	var ops []string
+	ar := newFakeExtApplier("alert_rule", &ops)
+	sc := newFakeExtApplier("schedule", &ops)
+	ho := newFakeExtApplier("hosts", &ops)
+	pm.SetAlertRuleApplier(ar)
+	pm.SetScheduleApplier(sc)
+	pm.SetHostsApplier(ho)
+
+	// 1. alert_rule: create -> update -> delete, each rolled back cleanly.
+	r1, _ := json.Marshal(AlertRulePayload{ID: "r-cpu", Name: "CPU High", Type: "cpu_high", Threshold: 85, Severity: "warning", Enabled: true})
+	pCreate, err := pm.Create(CreateRequest{Title: "Add CPU rule", ResourceType: "alert_rule", Action: "create", Payload: r1})
+	if err != nil {
+		t.Fatalf("create alert_rule plan: %v", err)
+	}
+	if pCreate.Risk != "low" || !strings.Contains(pCreate.Diff, "CPU High") {
+		t.Fatalf("unexpected alert_rule create plan: risk=%s diff=%s", pCreate.Risk, pCreate.Diff)
+	}
+	if _, err := pm.Approve(pCreate.ID, "admin", "web"); err != nil {
+		t.Fatalf("approve alert_rule create: %v", err)
+	}
+	if _, ok := ar.items["r-cpu"]; !ok {
+		t.Fatalf("expected r-cpu created")
+	}
+	if _, err := pm.Rollback(pCreate.ID, "admin", "web", false); err != nil {
+		t.Fatalf("rollback alert_rule create: %v", err)
+	}
+	if _, ok := ar.items["r-cpu"]; ok {
+		t.Fatalf("expected r-cpu deleted on rollback")
+	}
+
+	origRule := `{"id":"r-cpu","name":"CPU Old","type":"cpu_high","threshold":80,"severity":"info","enabled":true}`
+	ar.items["r-cpu"] = origRule
+	r2, _ := json.Marshal(AlertRulePayload{ID: "r-cpu", Name: "CPU New", Type: "cpu_high", Threshold: 95, Severity: "critical", Enabled: true})
+	pUpd, err := pm.Create(CreateRequest{Title: "Update CPU rule", ResourceType: "alert_rule", Action: "update", Payload: r2})
+	if err != nil || !strings.Contains(pUpd.Diff, "-  \"name\": \"CPU Old\"") || !strings.Contains(pUpd.Diff, "+  \"name\": \"CPU New\"") {
+		t.Fatalf("unexpected alert_rule update diff: err=%v diff=%s", err, pUpd.Diff)
+	}
+	if _, err := pm.Approve(pUpd.ID, "admin", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Rollback(pUpd.ID, "admin", "web", false); err != nil {
+		t.Fatal(err)
+	}
+	if ar.items["r-cpu"] != origRule {
+		t.Fatalf("expected exact original rule restored, got %s", ar.items["r-cpu"])
+	}
+
+	pDel, err := pm.Create(CreateRequest{Title: "Delete CPU rule", ResourceType: "alert_rule", ResourceName: "r-cpu", Action: "delete"})
+	if err != nil || pDel.Risk != "high" {
+		t.Fatalf("expected high-risk delete plan: err=%v risk=%s", err, pDel.Risk)
+	}
+	if _, err := pm.Approve(pDel.ID, "admin", "web"); !errors.Is(err, ErrHighRiskConfirmationRequired) {
+		t.Fatalf("expected high-risk gate on alert_rule delete, got %v", err)
+	}
+	if _, err := pm.ApproveWithOptions(pDel.ID, "admin", "web", ApproveOptions{ConfirmHighRisk: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ar.items["r-cpu"]; ok {
+		t.Fatalf("expected r-cpu deleted")
+	}
+	if _, err := pm.Rollback(pDel.ID, "admin", "web", true); err != nil {
+		t.Fatal(err)
+	}
+	if ar.items["r-cpu"] != origRule {
+		t.Fatalf("expected deleted rule restored on rollback")
+	}
+
+	// 2. schedule: backup_site (medium) + shell (high) + rollback.
+	sBackup, _ := json.Marshal(SchedulePayload{ID: "s-bak", Name: "Nightly backup", TaskType: "backup_site", CronExpr: "0 3 * * *", Enabled: true})
+	ps, err := pm.Create(CreateRequest{Title: "Add backup cron", ResourceType: "schedule", Action: "create", Payload: sBackup})
+	if err != nil || ps.Risk != "medium" {
+		t.Fatalf("expected medium-risk backup schedule: err=%v risk=%s", err, ps.Risk)
+	}
+	if _, err := pm.Approve(ps.ID, "admin", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Rollback(ps.ID, "admin", "web", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := sc.items["s-bak"]; ok {
+		t.Fatalf("expected schedule deleted on rollback")
+	}
+
+	sShell, _ := json.Marshal(SchedulePayload{ID: "s-sh", Name: "Shell task", TaskType: "shell", CronExpr: "*/5 * * * *", Command: "echo ok", Enabled: true})
+	psShell, err := pm.Create(CreateRequest{Title: "Shell cron", ResourceType: "schedule", Action: "create", Payload: sShell})
+	if err != nil || psShell.Risk != "high" {
+		t.Fatalf("expected high-risk shell schedule: err=%v risk=%s", err, psShell.Risk)
+	}
+
+	// 3. hosts: IPv4 + IPv6 create/update/delete + rollback.
+	h1, _ := json.Marshal(HostsEntryPayload{IP: "10.0.0.5", Hostnames: []string{"api.internal", "svc.internal"}, Comment: "internal API", Enabled: true})
+	ph, err := pm.Create(CreateRequest{Title: "Add host", ResourceType: "hosts", Action: "create", Payload: h1})
+	if err != nil || ph.ResourceName != "api.internal" || ph.Risk != "medium" {
+		t.Fatalf("unexpected hosts create plan: err=%v name=%s risk=%s", err, ph.ResourceName, ph.Risk)
+	}
+	if _, err := pm.Approve(ph.ID, "admin", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ho.items["api.internal"], "10.0.0.5") {
+		t.Fatalf("expected hosts entry created")
+	}
+	if _, err := pm.Rollback(ph.ID, "admin", "web", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ho.items["api.internal"]; ok {
+		t.Fatalf("expected hosts entry removed on rollback")
+	}
+
+	h6, _ := json.Marshal(HostsEntryPayload{IP: "::1", Hostnames: []string{"ipv6.local"}, Enabled: true})
+	if _, err := pm.Create(CreateRequest{Title: "Add IPv6 host", ResourceType: "hosts", Action: "create", Payload: h6}); err != nil {
+		t.Fatalf("expected IPv6 host entry valid: %v", err)
+	}
+}
+
+func TestExtendedResourcesValidationNilAppliersAndTOCTOU(t *testing.T) {
+	pm, _, _, _, _ := newTestManager(t)
+
+	// Nil appliers: preview succeeds with message, approve fails cleanly before mutating anything.
+	rRaw, _ := json.Marshal(AlertRulePayload{ID: "r1", Name: "Mem", Type: "mem_high", Threshold: 90, Enabled: true})
+	dryPlan, err := pm.Create(CreateRequest{Title: "Dry rule", ResourceType: "alert_rule", Action: "create", Payload: rRaw})
+	if err != nil || !dryPlan.ValidationOK || len(dryPlan.ValidationMessages) == 0 {
+		t.Fatalf("expected dry-run plan with nil applier: err=%v plan=%+v", err, dryPlan)
+	}
+	if _, err := pm.Approve(dryPlan.ID, "admin", "web"); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("expected not configured error on approve, got %v", err)
+	}
+
+	// Validation error matrix across alert_rule, schedule, hosts.
+	for name, req := range map[string]CreateRequest{
+		"alert_bad_action":     {ResourceType: "alert_rule", ResourceName: "r1", Action: "adopt"},
+		"alert_bad_id":         {ResourceType: "alert_rule", ResourceName: "../evil", Action: "delete"},
+		"alert_missing_name":   {ResourceType: "alert_rule", ResourceName: "r1", Action: "create", Payload: json.RawMessage(`{"type":"cpu_high"}`)},
+		"alert_bad_type":       {ResourceType: "alert_rule", ResourceName: "r1", Action: "create", Payload: json.RawMessage(`{"name":"x","type":"bogus"}`)},
+		"alert_bad_severity":   {ResourceType: "alert_rule", ResourceName: "r1", Action: "create", Payload: json.RawMessage(`{"name":"x","type":"cpu_high","severity":"urgent"}`)},
+		"alert_neg_threshold":  {ResourceType: "alert_rule", ResourceName: "r1", Action: "create", Payload: json.RawMessage(`{"name":"x","type":"cpu_high","threshold":-1}`)},
+		"sched_missing_name":   {ResourceType: "schedule", ResourceName: "s1", Action: "create", Payload: json.RawMessage(`{"cron_expr":"* * * * *","command":"ls"}`)},
+		"sched_bad_cron":       {ResourceType: "schedule", ResourceName: "s1", Action: "create", Payload: json.RawMessage(`{"name":"x","cron_expr":"nope","command":"ls"}`)},
+		"sched_bad_type":       {ResourceType: "schedule", ResourceName: "s1", Action: "create", Payload: json.RawMessage(`{"name":"x","cron_expr":"0 1 * * *","task_type":"bogus"}`)},
+		"sched_shell_no_cmd":   {ResourceType: "schedule", ResourceName: "s1", Action: "create", Payload: json.RawMessage(`{"name":"x","cron_expr":"0 1 * * *","task_type":"shell"}`)},
+		"hosts_bad_ip":         {ResourceType: "hosts", Action: "create", Payload: json.RawMessage(`{"ip":"not-an-ip","hostnames":["a.local"]}`)},
+		"hosts_no_hostnames":   {ResourceType: "hosts", Action: "create", Payload: json.RawMessage(`{"ip":"127.0.0.1"}`)},
+		"hosts_bad_hostname":   {ResourceType: "hosts", Action: "create", Payload: json.RawMessage(`{"ip":"127.0.0.1","hostnames":["bad host!"]}`)},
+		"hosts_dash_label":     {ResourceType: "hosts", Action: "create", Payload: json.RawMessage(`{"ip":"127.0.0.1","hostnames":["-bad.local"]}`)},
+		"hosts_newline_cmt":    {ResourceType: "hosts", Action: "create", Payload: json.RawMessage(`{"ip":"127.0.0.1","hostnames":["ok.local"],"comment":"line1\nline2"}`)},
+		"hosts_bad_delete_key": {ResourceType: "hosts", ResourceName: ".bad", Action: "delete"},
+	} {
+		if _, err := pm.Create(req); err == nil {
+			t.Errorf("case %s: expected validation error, got nil", name)
+		}
+	}
+
+	// Delete of nonexistent alert_rule fails validation; TOCTOU detects out-of-band modification.
+	ar := newFakeExtApplier("alert_rule", nil)
+	pm.SetAlertRuleApplier(ar)
+	delMissing, err := pm.Create(CreateRequest{Title: "Del missing", ResourceType: "alert_rule", ResourceName: "missing", Action: "delete"})
+	if err != nil || delMissing.ValidationOK {
+		t.Fatalf("expected invalid delete plan for missing rule: err=%v ok=%v", err, delMissing.ValidationOK)
+	}
+	if _, err := pm.Approve(delMissing.ID, "admin", "web"); !errors.Is(err, ErrPlanInvalid) {
+		t.Fatalf("expected ErrPlanInvalid, got %v", err)
+	}
+
+	pConflict, err := pm.Create(CreateRequest{Title: "Conflict rule", ResourceType: "alert_rule", Action: "create", Payload: rRaw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ar.items["r1"] = `{"id":"r1","name":"Out-of-band","type":"mem_high","threshold":50,"enabled":true}`
+	if _, err := pm.Approve(pConflict.ID, "admin", "web"); !errors.Is(err, ErrPlanConflict) {
+		t.Fatalf("expected ErrPlanConflict on out-of-band rule edit, got %v", err)
+	}
+}
+
+func TestExtendedMixedBatchLIFORollback(t *testing.T) {
+	pm, st, _, _, _ := newTestManager(t)
+	var ops []string
+	ar := newFakeExtApplier("alert_rule", &ops)
+	sc := newFakeExtApplier("schedule", &ops)
+	ho := newFakeExtApplier("hosts", &ops)
+	pm.SetAlertRuleApplier(ar)
+	pm.SetScheduleApplier(sc)
+	pm.SetHostsApplier(ho)
+
+	origSched := `{"id":"s1","name":"Old backup","task_type":"backup_site","cron_expr":"0 1 * * *","enabled":true}`
+	sc.items["s1"] = origSched
+
+	siteRaw, _ := json.Marshal(model.Site{Name: "mix", Domains: []string{"mix.local"}, StaticRoot: "/var/www", Enabled: true})
+	ruleRaw, _ := json.Marshal(AlertRulePayload{ID: "r1", Name: "Disk", Type: "disk_high", Threshold: 80, Enabled: true})
+	schedRaw, _ := json.Marshal(SchedulePayload{ID: "s1", Name: "New backup", TaskType: "backup_site", CronExpr: "0 2 * * *", Enabled: true})
+	hostRaw, _ := json.Marshal(HostsEntryPayload{IP: "10.1.2.3", Hostnames: []string{"mix.local"}, Enabled: true})
+
+	// 1. Mid-batch failure on step 3 (hosts) triggers LIFO rollback of schedule -> alert_rule -> site.
+	ho.failKey = "mix.local"
+	failBatch, err := pm.Create(CreateRequest{
+		Title: "Mixed failing batch",
+		Steps: []StepRequest{
+			{ResourceType: "site", ResourceName: "mix", Action: "create", Payload: siteRaw},
+			{ResourceType: "alert_rule", Action: "create", Payload: ruleRaw},
+			{ResourceType: "schedule", Action: "update", Payload: schedRaw},
+			{ResourceType: "hosts", Action: "create", Payload: hostRaw},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 4 steps => automatically elevated to high risk.
+	if failBatch.Risk != "high" {
+		t.Fatalf("expected 4-step batch to be high risk, got %q", failBatch.Risk)
+	}
+	ops = nil
+	if _, err := pm.ApproveWithOptions(failBatch.ID, "admin", "web", ApproveOptions{ConfirmHighRisk: true}); err == nil {
+		t.Fatalf("expected mid-batch failure on hosts step")
+	}
+	if _, err := st.ReadFile("sites/mix.json"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected mix site rolled back, err=%v", err)
+	}
+	if _, ok := ar.items["r1"]; ok {
+		t.Fatalf("expected alert_rule r1 rolled back")
+	}
+	if sc.items["s1"] != origSched {
+		t.Fatalf("expected schedule s1 restored to %s, got %s", origSched, sc.items["s1"])
+	}
+	// Assert exact LIFO order of extended compensating operations after the failing hosts apply.
+	gotOps := strings.Join(ops, ",")
+	wantSuffix := "schedule:update:s1,alert_rule:delete:r1"
+	if !strings.HasSuffix(gotOps, wantSuffix) {
+		t.Fatalf("expected LIFO rollback suffix %q, got %q", wantSuffix, gotOps)
+	}
+
+	// 2. Successful mixed batch followed by explicit Rollback replays LIFO across all 4 types.
+	ho.failKey = ""
+	okBatch, err := pm.Create(CreateRequest{
+		Title: "Mixed ok batch",
+		Steps: []StepRequest{
+			{ResourceType: "site", ResourceName: "mix", Action: "create", Payload: siteRaw},
+			{ResourceType: "alert_rule", Action: "create", Payload: ruleRaw},
+			{ResourceType: "schedule", Action: "update", Payload: schedRaw},
+			{ResourceType: "hosts", Action: "create", Payload: hostRaw},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.ApproveWithOptions(okBatch.ID, "admin", "web", ApproveOptions{ConfirmHighRisk: true}); err != nil {
+		t.Fatalf("approve ok mixed batch: %v", err)
+	}
+	ops = nil
+	if _, err := pm.Rollback(okBatch.ID, "admin", "web", true); err != nil {
+		t.Fatalf("rollback ok mixed batch: %v", err)
+	}
+	wantRB := "hosts:delete:mix.local,schedule:update:s1,alert_rule:delete:r1"
+	if strings.Join(ops, ",") != wantRB {
+		t.Fatalf("expected LIFO explicit rollback %q, got %q", wantRB, strings.Join(ops, ","))
+	}
+	if _, err := st.ReadFile("sites/mix.json"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected mix site removed on rollback")
+	}
+	if sc.items["s1"] != origSched {
+		t.Fatalf("expected schedule s1 restored on explicit rollback")
+	}
+}
+
+func TestPlansLifecycleServiceFirewallFileAndPrune(t *testing.T) {
+	pm, st, _, _, _ := newTestManager(t)
+
+	// Service create -> approve -> rollback.
+	svcRaw, _ := json.Marshal(model.ServiceSpec{Name: "runner", ExecStart: "/usr/bin/true", User: "nobody", Enabled: true})
+	pSvc, err := pm.Create(CreateRequest{Title: "Add runner", ResourceType: "service", Action: "create", Payload: svcRaw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Approve(pSvc.ID, "admin", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Rollback(pSvc.ID, "admin", "web", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Firewall update (high risk) -> approve -> rollback.
+	fwRaw, _ := json.Marshal(model.FirewallState{Enabled: true, DefaultInbound: "deny", DefaultOutbound: "allow", ProtectedPorts: []int{22, 8090}})
+	pFW, err := pm.Create(CreateRequest{Title: "Update fw", ResourceType: "firewall", Payload: fwRaw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.ApproveWithOptions(pFW.ID, "admin", "web", ApproveOptions{ConfirmHighRisk: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Rollback(pFW.ID, "admin", "web", false); !errors.Is(err, ErrHighRiskConfirmationRequired) {
+		t.Fatalf("expected high-risk confirm on firewall rollback, got %v", err)
+	}
+	if _, err := pm.Rollback(pFW.ID, "admin", "web", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// File create -> delete -> rollback, plus adopt_drift.
+	pFile, err := pm.Create(CreateRequest{Title: "Write doc", ResourceType: "file", TargetPath: "docs/a.txt", ProposedContent: "hello\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Approve(pFile.ID, "admin", "web"); err != nil {
+		t.Fatal(err)
+	}
+	pDel, err := pm.Create(CreateRequest{Title: "Del doc", ResourceType: "file", TargetPath: "docs/a.txt", Action: "delete"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.ApproveWithOptions(pDel.ID, "admin", "web", ApproveOptions{ConfirmHighRisk: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Rollback(pDel.ID, "admin", "web", true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := st.ReadFile("docs/a.txt"); got != "hello\n" {
+		t.Fatalf("expected file restored, got %q", got)
+	}
+
+	// Reject, List, ListSummaries, Get, Prune, duplicate target & max step errors.
+	pRej, err := pm.Create(CreateRequest{Title: "To reject", ResourceType: "file", TargetPath: "docs/b.txt", ProposedContent: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Reject(pRej.ID, "admin", "web", "no"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pm.Approve(pRej.ID, "admin", "web"); !errors.Is(err, ErrPlanNotPending) {
+		t.Fatalf("expected ErrPlanNotPending, got %v", err)
+	}
+	if list, err := pm.List("all"); err != nil || len(list) < 4 {
+		t.Fatalf("List(all) failed: len=%d err=%v", len(list), err)
+	}
+	if sums, err := pm.ListSummaries("all", 2); err != nil || len(sums) != 2 {
+		t.Fatalf("ListSummaries failed: len=%d err=%v", len(sums), err)
+	}
+	if got, err := pm.Get(pRej.ID); err != nil || got.Status != "rejected" {
+		t.Fatalf("Get failed: %+v err=%v", got, err)
+	}
+	if removed, err := pm.Prune(0, 1); err != nil || removed == 0 {
+		t.Fatalf("Prune failed: removed=%d err=%v", removed, err)
+	}
+
+	// Duplicate target rejection and >maxBatchSteps rejection.
+	if _, err := pm.Create(CreateRequest{Title: "Dup", Steps: []StepRequest{
+		{ResourceType: "file", TargetPath: "docs/dup.txt", ProposedContent: "a"},
+		{ResourceType: "file", TargetPath: "docs/dup.txt", ProposedContent: "b"},
+	}}); err == nil {
+		t.Fatalf("expected duplicate target error")
+	}
+	tooMany := make([]StepRequest, maxBatchSteps+1)
+	for i := range tooMany {
+		tooMany[i] = StepRequest{ResourceType: "file", TargetPath: "docs/f" + string(rune('a'+i)) + ".txt", ProposedContent: "x"}
+	}
+	if _, err := pm.Create(CreateRequest{Title: "Too many", Steps: tooMany}); err == nil {
+		t.Fatalf("expected maxBatchSteps error")
+	}
+}
+
+func TestPlansListCacheFullFieldsIsolationAndInvalidation(t *testing.T) {
+	pm, _, _, _, _ := newTestManager(t)
+
+	siteRaw, _ := json.Marshal(model.Site{Name: "cache-site", Domains: []string{"cache.example.com"}, Upstream: "http://127.0.0.1:8080", AutoHTTPS: true, Enabled: true})
+	p1, err := pm.Create(CreateRequest{
+		Title:        "Rich cached plan",
+		Rationale:    "verify full fields stay intact in cache",
+		Source:       "mcp",
+		Author:       "agent",
+		ResourceType: "site",
+		ResourceName: "cache-site",
+		Action:       "create",
+		Payload:      siteRaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate cache and verify full fields match persisted plan (note saveLocked pretty-prints RawJSON).
+	diskPlan, err := pm.Get(p1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := pm.List("")
+	if err != nil || len(list) != 1 {
+		t.Fatalf("expected 1 plan, got len=%d err=%v", len(list), err)
+	}
+	got := list[0]
+	if got.ID != diskPlan.ID || got.Title != diskPlan.Title || got.Rationale != diskPlan.Rationale ||
+		got.ProposedContent != diskPlan.ProposedContent || got.Diff != diskPlan.Diff ||
+		string(got.Payload) != string(diskPlan.Payload) || len(got.Steps) != len(diskPlan.Steps) ||
+		len(got.RiskReasons) == 0 || got.ExpiresAt == nil {
+		t.Fatalf("cached List() lost fields:\ngot:  %+v\nwant: %+v", got, diskPlan)
+	}
+
+	// Mutating returned slices/pointers must not corrupt cached state.
+	origReason := got.RiskReasons[0]
+	origPayload := string(got.Payload)
+	origStepPayload := string(got.Steps[0].Payload)
+	origExp := *got.ExpiresAt
+	got.RiskReasons[0] = "MUTATED"
+	got.Payload[0] = 'X'
+	got.Steps[0].Payload[0] = 'X'
+	*got.ExpiresAt = origExp.Add(-48 * time.Hour)
+	got.Status = "tampered"
+
+	list2, err := pm.List("pending")
+	if err != nil || len(list2) != 1 {
+		t.Fatalf("expected 1 pending plan after caller mutation, got len=%d err=%v", len(list2), err)
+	}
+	if list2[0].RiskReasons[0] != origReason || string(list2[0].Payload) != origPayload ||
+		string(list2[0].Steps[0].Payload) != origStepPayload || !list2[0].ExpiresAt.Equal(origExp) ||
+		list2[0].Status != "pending" {
+		t.Fatalf("cache was corrupted by caller mutation: %+v", list2[0])
+	}
+
+	// Approve -> cache immediately reflects applied status.
+	if _, err := pm.Approve(p1.ID, "admin", "web"); err != nil {
+		t.Fatal(err)
+	}
+	if pend, _ := pm.List("pending"); len(pend) != 0 {
+		t.Fatalf("expected 0 pending after Approve, got %d", len(pend))
+	}
+	if app, _ := pm.List("applied"); len(app) != 1 || app[0].ID != p1.ID || app[0].DecidedBy != "admin" {
+		t.Fatalf("expected applied plan immediately after Approve, got %+v", app)
+	}
+
+	// Rollback -> cache immediately reflects rolled_back status.
+	if _, err := pm.Rollback(p1.ID, "admin", "web", false); err != nil {
+		t.Fatal(err)
+	}
+	if rb, _ := pm.List("rolled_back"); len(rb) != 1 || rb[0].ID != p1.ID {
+		t.Fatalf("expected rolled_back plan immediately after Rollback, got %+v", rb)
+	}
+
+	// Create + Reject -> cache immediately reflects rejected status.
+	p2, err := pm.Create(CreateRequest{Title: "Reject me", ResourceType: "file", TargetPath: "docs/rj.txt", ProposedContent: "v1\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all, _ := pm.List(""); len(all) != 2 {
+		t.Fatalf("expected 2 plans after Create, got %d", len(all))
+	}
+	if _, err := pm.Reject(p2.ID, "admin", "web", "no"); err != nil {
+		t.Fatal(err)
+	}
+	if rej, _ := pm.List("rejected"); len(rej) != 1 || rej[0].ID != p2.ID {
+		t.Fatalf("expected rejected plan immediately after Reject, got %+v", rej)
+	}
+}

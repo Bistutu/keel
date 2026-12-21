@@ -2,6 +2,34 @@
 
 All notable changes to Keel are documented in this file.
 
+## [Unreleased] — Sprint 1–3 Hardening & Panel Parity
+
+Branch `feat/v113-sprint1-hardening` (still **zero third-party Go deps**, **zero runtime npm deps**, `CGO_ENABLED=0`):
+
+- **Sprint 1 (`f2eb36c` — Hardening & Parity)**:
+  - Wired all optional MCP providers into `keel mcp` stdio (`cmd/keel/mcp_wire.go`, skipping `bm.StartScheduler()` to avoid racing `keel serve`) and added optional v1.1.0 tool probes (`mysql`/`mariadb`/`psql`/`redis-cli`/`sqlite3`/`sshd`/`fail2ban-client`) to `keel doctor`.
+  - Added bounded background alert evaluator loop (`internal/server/alerts_loop.go`) with `EvaluateTypes` isolating continuous rules from event-driven `backup_failed` alerts, cleanly stopped in `Server.Close()`.
+  - Moved Docker network/volume creation into `internal/runtime/docker_create.go`, replaced global syssec/snippet state with store-keyed registry (`cleanupSysSecState` on close), aligned snippet mutations (`POST/DELETE /terminal/snippets`) to `sessionOnly=true`, and hardened `AccessLogPath` validation & symlink checks (`internal/proxy/accesslog.go`).
+  - Upgraded `internal/mcp` recursive schema validation (lifting coverage `26.9% → 76.7%`), bumped default `1.0.1` version fallbacks → `1.1.2`, expanded CI `gofmt -l .` & macOS smoke tests, and synced docs.
+- **Sprint 2 (`68459d2` — Panel Parity)**:
+  - Expanded alert channels `4 → 9` (`dingtalk`, `feishu`, `wecom`, `bark`, `ntfy`) with HMAC-SHA256 signing, provider error checks, secret/`sign=` redaction, and matching Web UI (`target_url` parity).
+  - Expanded MCP resources `6 → 10` static (`keel://databases`, `keel://security`, `keel://alerts`, `keel://acme/orders`) and `4 → 6` templates (`keel://sites/{name}/access-stats`, `keel://services/{name}`) with strict secret redaction and stdio/HTTP parity.
+  - Replaced Nginx rate-limit comment stub with real `limit_req_zone` + `limit_req` (`burst=max(5,rps*2) nodelay`), updated Caddy comment honestly (`caddy-ratelimit`), and added one-click Security Headers / CORS / Block Sensitive Files presets in Sites UI.
+  - Expanded `/api/v1/search` (DBs, ACME orders, alert rules/channels, firewall rules, backup archives; 40-hit cap, secrets redacted; fixed schedule route to `automation?tab=cron`), added running Docker `container:<id>` log sources, and added Regex/Invert/Errors-only safe DOM highlighting in Logs UI.
+  - Added background ACME auto-renewal loop (`acme/auto_renew.json`, `GET /api/v1/acme/info` `auto_renew`, `PUT /api/v1/acme/auto-renew`).
+- **Sprint 3 (`1889e9d` + integration wiring — Engines, API, UI & MCP)**:
+  - **Audit Hash Chain**: SHA-256 tamper-evident chaining on `audit/events.jsonl` (`internal/store/audit_chain.go`), `keel audit verify [--data] [--json]` CLI (exit `0`/`2`), `GET /api/v1/audit/verify`, and Audit UI Integrity Verification bar.
+  - **DNS-01 Providers & ACME UI**: Pure-stdlib Aliyun DNS POP (`HMAC-SHA1`) and Tencent Cloud DNSPod v3 (`TC3-HMAC-SHA256`) DNS-01 providers with secret redaction, `GET /api/v1/acme/info` credential flags/`dns_providers`, and Sites ACME UI for AliDNS/DNSPod + Auto-Renew.
+  - **S3-Compatible Off-Site Backups**: Pure-stdlib AWS SigV4 streaming client (`internal/backup/s3.go`), vault-only secret refs, HTTPS enforcement, `GET/PUT /api/v1/backups/s3`, `POST /api/v1/backups/s3/{test,upload,prune}`, `GET /api/v1/backups/s3/objects`, and Backups S3 UI.
+  - **Active Uptime Probes**: `netguard`-guarded HTTP/HTTPS & TCP probe engine (`internal/probes`, metadata always blocked, TLS expiry days, lock-free transitions), `/api/v1/probes*` routes, and Overview Uptime Probes card.
+  - **Change Plans v2**: Extended Change Plans & MCP `keel_propose_change` to support `alert_rule`, `schedule`, and `hosts` with TOCTOU checks and LIFO mixed-batch rollback (`internal/plans/extended.go`, `internal/server/plans_appliers.go`).
+- **Wave 1 (`7c33b70` — UX Foundation, S3 DR, `probe_down`, DNS Creds & xterm.js)**:
+  - Added `GET /favicon.ico` inline SVG, bumped default version `1.1.2 → 1.3.0`, added `GET /api/v1/meta/doctor` (`read_only`), `POST /api/v1/drift/revert` (`sessionOnly`), and `PUT /api/v1/probes/{id}` (`sessionOnly`).
+  - Added `probe_down` alert rule type (9 total), `PUT/DELETE /api/v1/acme/dns-credentials/{provider}` (`sessionOnly`, zero secret echo), and canonical truthful cron task types `backup_site_config` & `clean_keel_logs` (legacy aliases preserved).
+  - Completed S3 round-trip DR: `GET /api/v1/backups/s3/objects/download`, `DELETE /api/v1/backups/s3/objects`, `POST /api/v1/backups/s3/restore` (`sessionOnly`), `auto_upload_s3`, and HTTP `400` on missing S3 config / invalid key (`502` on upstream error).
+  - Vendored `@xterm/xterm@6.0.0` + `addon-fit@0.11.0` under `web/dist/vendor/xterm/` (`style-src 'self' 'unsafe-inline'` solely for xterm.js dynamic styles; `script-src 'self'` strictly locked), added Linux `TIOCSWINSZ` PTY resize, and upgraded core frontend UX primitives (`api.js`, `dom.js`, `charts.js`, `router.js`, `i18n.js`).
+  - Expanded MCP static resources `10 → 13` (`keel://probes`, `keel://backups/s3` redacted, `keel://audit/verify`).
+
 ## [1.1.2] - 2026-12-19
 
 ### Added

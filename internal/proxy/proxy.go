@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,8 +10,10 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,6 +90,41 @@ func (nginxDriver) Available() bool {
 	_, err := exec.LookPath("nginx")
 	return err == nil
 }
+
+var (
+	nginxListenPortRe = regexp.MustCompile(`(?m)^(\s*listen\s+)(?:(?:\[::\]|0\.0\.0\.0|127\.0\.0\.1):)?(\d+)((?:\s+[^;]*)?;)`)
+	nginxTempOnce     sync.Once
+	nginxTempMods     []string
+)
+
+func nginxTempPathDirectives(tmpDir string) string {
+	nginxTempOnce.Do(func() {
+		out, err := exec.Command("nginx", "-V").CombinedOutput()
+		info := string(out)
+		if err != nil {
+			info = ""
+		}
+		nginxTempMods = []string{"client_body_temp_path", "proxy_temp_path"}
+		for _, opt := range []struct {
+			flag string
+			dir  string
+		}{
+			{"--without-http_fastcgi_module", "fastcgi_temp_path"},
+			{"--without-http_uwsgi_module", "uwsgi_temp_path"},
+			{"--without-http_scgi_module", "scgi_temp_path"},
+		} {
+			if !strings.Contains(info, opt.flag) {
+				nginxTempMods = append(nginxTempMods, opt.dir)
+			}
+		}
+	})
+	var sb strings.Builder
+	for _, dir := range nginxTempMods {
+		fmt.Fprintf(&sb, "    %s %q;\n", dir, tmpDir)
+	}
+	return sb.String()
+}
+
 func (nginxDriver) Validate(ctx context.Context, cfgPath string) error {
 	// Wrap single server block snippets inside a minimal events/http harness.
 	raw, err := os.ReadFile(cfgPath)
@@ -95,18 +133,40 @@ func (nginxDriver) Validate(ctx context.Context, cfgPath string) error {
 	}
 	target := cfgPath
 	if !strings.Contains(string(raw), "events") {
-		tmp, tErr := os.CreateTemp("", "keel-nginx-test-*.conf")
-		if tErr != nil {
-			return tErr
+		tmpDir, dErr := os.MkdirTemp("", "kn-*")
+		if dErr != nil {
+			return dErr
 		}
-		defer os.Remove(tmp.Name())
-		wrapped := "events {}\nhttp {\n" + string(raw) + "\n}\n"
-		if _, wErr := tmp.WriteString(wrapped); wErr != nil {
-			_ = tmp.Close()
+		defer os.RemoveAll(tmpDir)
+		cfgFile := filepath.Join(tmpDir, "nginx.conf")
+		pidFile := filepath.Join(tmpDir, "nginx.pid")
+		errLog := filepath.Join(tmpDir, "error.log")
+		// Bind syntax-check listeners to temp unix sockets so non-root runs
+		// and live hosts with :80/:443 already bound don't fail on EACCES/EADDRINUSE.
+		sockIdx := 0
+		body := nginxListenPortRe.ReplaceAllStringFunc(string(raw), func(m string) string {
+			sub := nginxListenPortRe.FindStringSubmatch(m)
+			if len(sub) != 4 {
+				return m
+			}
+			port, pErr := strconv.Atoi(sub[2])
+			if pErr != nil || port <= 0 || port >= 1024 {
+				return m
+			}
+			sockIdx++
+			return fmt.Sprintf("%sunix:%s/l%d.sock%s", sub[1], tmpDir, sockIdx, sub[3])
+		})
+		wrapped := fmt.Sprintf(
+			"pid %q;\nerror_log %q;\nevents {}\nhttp {\n    access_log off;\n%s%s\n}\n",
+			pidFile,
+			errLog,
+			nginxTempPathDirectives(tmpDir),
+			body,
+		)
+		if wErr := os.WriteFile(cfgFile, []byte(wrapped), 0o600); wErr != nil {
 			return wErr
 		}
-		_ = tmp.Close()
-		target = tmp.Name()
+		target = cfgFile
 	}
 	rctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
@@ -141,6 +201,13 @@ func (dryRunDriver) Available() bool                        { return false }
 func (dryRunDriver) Validate(context.Context, string) error { return nil }
 func (dryRunDriver) Reload(context.Context, string) error   { return nil }
 
+const proxyEngineCacheTTL = 5 * time.Minute
+
+type binCacheEntry struct {
+	found     bool
+	checkedAt time.Time
+}
+
 // Manager manages declarative Site specs, renders Caddyfile and Nginx dialects,
 // performs real validation/reload with rollback, and caches upstream probes without revision spam.
 type Manager struct {
@@ -150,6 +217,8 @@ type Manager struct {
 	certResolver CertPathResolver
 	probes       map[string]model.ProbeResult
 	probeClient  *http.Client
+	cachedPath   string
+	binCache     map[string]binCacheEntry
 }
 
 func New(st *store.Store) *Manager {
@@ -157,6 +226,7 @@ func New(st *store.Store) *Manager {
 		store:       st,
 		probes:      make(map[string]model.ProbeResult),
 		probeClient: netguard.NewSafeClient(5*time.Second, true), // allow local loopback upstreams, always block metadata IPs
+		binCache:    make(map[string]binCacheEntry),
 	}
 }
 
@@ -172,6 +242,42 @@ func (m *Manager) SetCertResolver(fn CertPathResolver) {
 	m.mu.Unlock()
 }
 
+// InvalidateEngineCache clears cached proxy binary LookPath results.
+func (m *Manager) InvalidateEngineCache() {
+	m.mu.Lock()
+	m.cachedPath = ""
+	m.binCache = make(map[string]binCacheEntry)
+	m.mu.Unlock()
+}
+
+func (m *Manager) hasProxyBinary(name string) bool {
+	curPath := os.Getenv("PATH")
+	now := time.Now()
+	m.mu.RLock()
+	if m.cachedPath == curPath {
+		if ent, ok := m.binCache[name]; ok && now.Sub(ent.checkedAt) < proxyEngineCacheTTL {
+			m.mu.RUnlock()
+			return ent.found
+		}
+	}
+	m.mu.RUnlock()
+
+	_, err := exec.LookPath(name)
+	found := err == nil
+
+	m.mu.Lock()
+	if m.cachedPath != curPath {
+		m.cachedPath = curPath
+		m.binCache = make(map[string]binCacheEntry)
+	}
+	if m.binCache == nil {
+		m.binCache = make(map[string]binCacheEntry)
+	}
+	m.binCache[name] = binCacheEntry{found: found, checkedAt: time.Now()}
+	m.mu.Unlock()
+	return found
+}
+
 func (m *Manager) activeDriver(engine string) Driver {
 	m.mu.RLock()
 	custom := m.driver
@@ -181,12 +287,12 @@ func (m *Manager) activeDriver(engine string) Driver {
 	}
 	switch engine {
 	case "nginx":
-		if (nginxDriver{}).Available() {
+		if m.hasProxyBinary("nginx") {
 			return nginxDriver{}
 		}
 		return dryRunDriver{}
 	case "caddy":
-		if (caddyDriver{}).Available() {
+		if m.hasProxyBinary("caddy") {
 			return caddyDriver{}
 		}
 		return dryRunDriver{}
@@ -196,10 +302,10 @@ func (m *Manager) activeDriver(engine string) Driver {
 }
 
 func (m *Manager) DetectEngine() string {
-	if (caddyDriver{}).Available() {
+	if m.hasProxyBinary("caddy") {
 		return "caddy"
 	}
-	if (nginxDriver{}).Available() {
+	if m.hasProxyBinary("nginx") {
 		return "nginx"
 	}
 	if s, err := m.store.LoadSettings(); err == nil && (s.ProxyEngine == "caddy" || s.ProxyEngine == "nginx") {
@@ -277,8 +383,8 @@ func ValidateSite(s model.Site) []string {
 		msgs = append(msgs, "rate_limit_rps must be between 0 and 100000")
 	}
 	if lp := strings.TrimSpace(s.AccessLogPath); lp != "" {
-		if !strings.HasPrefix(lp, "/") || strings.Contains(lp, "..") || strings.ContainsAny(lp, "\r\n\t ;{}'\"`\\") {
-			msgs = append(msgs, fmt.Sprintf("access_log_path %q must be a safe absolute path", lp))
+		if err := ValidateAccessLogPath(lp); err != nil {
+			msgs = append(msgs, fmt.Sprintf("access_log_path %q %s", lp, err.Error()))
 		}
 	}
 	if s.CustomSnippet != "" {
@@ -415,7 +521,7 @@ func renderCaddyfileWithResolver(sites []model.Site, resolver CertPathResolver) 
 			fmt.Fprintf(&sb, "    log {\n        output file %s\n        format json\n    }\n", s.AccessLogPath)
 		}
 		if s.RateLimitRPS > 0 {
-			fmt.Fprintf(&sb, "    # rate_limit %d rps (requires caddy-ratelimit module if enforced at edge)\n", s.RateLimitRPS)
+			fmt.Fprintf(&sb, "    # rate_limit %d rps (edge enforcement requires optional caddy-ratelimit plugin)\n", s.RateLimitRPS)
 		}
 		if len(s.IPDeny) > 0 {
 			fmt.Fprintf(&sb, "    @keel_deny remote_ip %s\n    abort @keel_deny\n", strings.Join(s.IPDeny, " "))
@@ -493,6 +599,34 @@ func (m *Manager) renderNginxSite(s model.Site) string {
 	return renderNginxSiteWithResolver(s, fn)
 }
 
+var nonZoneCharRe = regexp.MustCompile(`[^a-z0-9]+`)
+
+// nginxRateLimitZone derives a deterministic, bounded, collision-safe Nginx
+// limit_req_zone name strictly matching ^keel_[a-z0-9_]+$.
+func nginxRateLimitZone(name string) string {
+	raw := strings.TrimSpace(name)
+	slug := strings.Trim(nonZoneCharRe.ReplaceAllString(strings.ToLower(raw), "_"), "_")
+	if slug == "" {
+		slug = "site"
+	}
+	const maxSlug = 36 // "keel_" (5) + slug (<=36) + "_" (1) + hash6 (6) <= 48
+	if len(slug) > maxSlug {
+		slug = strings.TrimRight(slug[:maxSlug], "_")
+		if slug == "" {
+			slug = "site"
+		}
+	}
+	sum := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("keel_%s_%x", slug, sum[:3])
+}
+
+func nginxRateLimitBurst(rps int) int {
+	if b := rps * 2; b > 5 {
+		return b
+	}
+	return 5
+}
+
 func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string {
 	tlsMode := effectiveTLSMode(s)
 	var certPath, keyPath string
@@ -501,8 +635,18 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 		certPath, keyPath, hasCert = resolver(s.TLSCertID)
 	}
 
+	var rateZone string
+	var rateBurst int
+	if s.RateLimitRPS > 0 {
+		rateZone = nginxRateLimitZone(s.Name)
+		rateBurst = nginxRateLimitBurst(s.RateLimitRPS)
+	}
+
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "# Generated by Keel Control Plane — site: %s (tls=%s)\n", s.Name, tlsMode)
+	if rateZone != "" {
+		fmt.Fprintf(&sb, "limit_req_zone $binary_remote_addr zone=%s:10m rate=%dr/s;\n\n", rateZone, s.RateLimitRPS)
+	}
 	upstreams := collectUpstreams(s)
 	upstreamName := "keel_" + strings.ReplaceAll(s.Name, "-", "_")
 	if len(upstreams) > 1 {
@@ -550,9 +694,6 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 	if s.AccessLogPath != "" {
 		fmt.Fprintf(&sb, "    access_log %s;\n", s.AccessLogPath)
 	}
-	if s.RateLimitRPS > 0 {
-		fmt.Fprintf(&sb, "    # rate_limit %dr/s (configure limit_req_zone in http{} block)\n", s.RateLimitRPS)
-	}
 	for _, cidr := range s.IPDeny {
 		fmt.Fprintf(&sb, "    deny %s;\n", cidr)
 	}
@@ -589,6 +730,9 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 			}
 		}
 		sb.WriteString("    location / {\n")
+		if rateZone != "" {
+			fmt.Fprintf(&sb, "        limit_req zone=%s burst=%d nodelay;\n", rateZone, rateBurst)
+		}
 		writeHeaders("        ")
 		fmt.Fprintf(&sb, "        proxy_pass %s;\n", target)
 		sb.WriteString("        proxy_set_header Host $host;\n")
@@ -607,6 +751,9 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 		fmt.Fprintf(&sb, "    root %s;\n", s.StaticRoot)
 		sb.WriteString("    index index.html;\n")
 		sb.WriteString("    location / {\n")
+		if rateZone != "" {
+			fmt.Fprintf(&sb, "        limit_req zone=%s burst=%d nodelay;\n", rateZone, rateBurst)
+		}
 		writeHeaders("        ")
 		sb.WriteString("        try_files $uri $uri/ =404;\n")
 		sb.WriteString("    }\n")
@@ -677,13 +824,22 @@ func (m *Manager) GetSite(name string) (model.Site, error) {
 
 func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult, error) {
 	settings, _ := m.store.LoadSettings()
+	var allSites []model.Site
+	if action != "delete" {
+		allSites, _ = m.ListSites()
+	}
+	res, _, _, _, err := m.previewSiteWith(s, action, settings, allSites, false)
+	return res, err
+}
+
+func (m *Manager) previewSiteWith(s model.Site, action string, settings model.Settings, allSites []model.Site, needBothConfigs bool) (res model.PreviewResult, caddyRendered string, nginxRendered string, sOut model.Site, err error) {
 	if s.ProxyEngine == "" {
 		s.ProxyEngine = settings.ProxyEngine
 	}
 	if action == "" {
 		action = "update"
 	}
-	res := model.PreviewResult{
+	res = model.PreviewResult{
 		TargetPath: "sites/" + s.Name + ".json",
 		Risk:       "medium",
 	}
@@ -699,10 +855,9 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 			res.Messages = append(res.Messages, "Delete preserves a full snapshot for one-click rollback.")
 		}
 		res.EquivalentCommands = m.equivCommands(s.ProxyEngine, s.Name)
-		return res, nil
+		return res, "", "", s, nil
 	}
 
-	allSites, _ := m.ListSites()
 	errs := ValidateSite(s)
 	errs = append(errs, ValidateDomainsConflict(allSites, s)...)
 	res.Valid = len(errs) == 0
@@ -721,13 +876,19 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 	res.Diff = diff.Unified(res.TargetPath, before, after, 3)
 
 	merged := mergeSite(allSites, sCopy)
+	if needBothConfigs || s.ProxyEngine == "nginx" {
+		nginxRendered = m.renderNginxSite(sCopy)
+	}
+	if needBothConfigs || s.ProxyEngine != "nginx" {
+		caddyRendered = m.renderCaddyfile(merged)
+	}
 	if s.ProxyEngine == "nginx" {
-		res.RenderedConfig = m.renderNginxSite(sCopy)
+		res.RenderedConfig = nginxRendered
 		if effectiveTLSMode(sCopy) == "auto" {
 			res.Messages = append(res.Messages, "warning: Nginx auto TLS requires certbot/custom PEM paths; serving HTTP until attached")
 		}
 	} else {
-		res.RenderedConfig = m.renderCaddyfile(merged)
+		res.RenderedConfig = caddyRendered
 	}
 	res.EquivalentCommands = m.equivCommands(s.ProxyEngine, s.Name)
 
@@ -741,10 +902,11 @@ func (m *Manager) PreviewSite(s model.Site, action string) (model.PreviewResult,
 		}
 		res.Messages = append(res.Messages, msg)
 	}
-	return res, nil
+	return res, caddyRendered, nginxRendered, sCopy, nil
 }
 
-// SaveSite validates and persists site JSON + rendered Caddyfile + Nginx conf in a single batch write.
+// SaveSite validates and persists site JSON + rendered Caddyfile + Nginx conf in a single batch write,
+// avoiding redundant renders and skipping unchanged Nginx conf rewrites.
 func (m *Manager) SaveSite(s model.Site, author, source string) (model.Site, model.Revision, model.PreviewResult, error) {
 	settings, _ := m.store.LoadSettings()
 	if s.ProxyEngine == "" {
@@ -752,45 +914,48 @@ func (m *Manager) SaveSite(s model.Site, author, source string) (model.Site, mod
 	}
 	s.LastProbe = nil
 	s.UpdatedAt = time.Now().UTC()
-	preview, err := m.PreviewSite(s, "update")
-	if err != nil {
-		return s, model.Revision{}, preview, err
-	}
-	if !preview.Valid {
-		return s, model.Revision{}, preview, errors.New(strings.Join(preview.Messages, "; "))
-	}
 
 	allSites, _ := m.ListSites()
-	merged := mergeSite(allSites, s)
-	raw, _ := json.MarshalIndent(s, "", "  ")
-	revs, err := m.store.AtomicWriteBatch([]store.WriteOp{
+	preview, caddyRendered, nginxRendered, savedSite, err := m.previewSiteWith(s, "update", settings, allSites, true)
+	if err != nil {
+		return savedSite, model.Revision{}, preview, err
+	}
+	if !preview.Valid {
+		return savedSite, model.Revision{}, preview, errors.New(strings.Join(preview.Messages, "; "))
+	}
+
+	ops := []store.WriteOp{
 		{
-			Rel:     "sites/" + s.Name + ".json",
-			Content: string(raw) + "\n",
-			Target:  "site:" + s.Name,
-			Summary: fmt.Sprintf("save site %s (%s)", s.Name, strings.Join(s.Domains, ", ")),
+			Rel:     "sites/" + savedSite.Name + ".json",
+			Content: preview.After,
+			Target:  "site:" + savedSite.Name,
+			Summary: fmt.Sprintf("save site %s (%s)", savedSite.Name, strings.Join(savedSite.Domains, ", ")),
 		},
 		{
 			Rel:     "reverse-proxy/Caddyfile",
-			Content: m.renderCaddyfile(merged),
+			Content: caddyRendered,
 			Target:  "proxy:caddy",
-			Summary: "regenerate Caddyfile for " + s.Name,
+			Summary: "regenerate Caddyfile for " + savedSite.Name,
 		},
-		{
-			Rel:     "reverse-proxy/nginx/" + s.Name + ".conf",
-			Content: m.renderNginxSite(s),
-			Target:  "proxy:nginx:" + s.Name,
-			Summary: "regenerate Nginx conf for " + s.Name,
-		},
-	}, store.WriteMeta{
+	}
+	nginxRel := "reverse-proxy/nginx/" + savedSite.Name + ".conf"
+	if existingNginx, rErr := m.store.ReadFile(nginxRel); rErr != nil || existingNginx != nginxRendered {
+		ops = append(ops, store.WriteOp{
+			Rel:     nginxRel,
+			Content: nginxRendered,
+			Target:  "proxy:nginx:" + savedSite.Name,
+			Summary: "regenerate Nginx conf for " + savedSite.Name,
+		})
+	}
+	revs, err := m.store.AtomicWriteBatch(ops, store.WriteMeta{
 		Author:  author,
 		Source:  source,
-		Summary: fmt.Sprintf("save site %s", s.Name),
+		Summary: fmt.Sprintf("save site %s", savedSite.Name),
 	})
 	if err != nil || len(revs) == 0 {
-		return s, model.Revision{}, preview, err
+		return savedSite, model.Revision{}, preview, err
 	}
-	return s, revs[0], preview, nil
+	return savedSite, revs[0], preview, nil
 }
 
 func (m *Manager) DeleteSite(name, author, source string) (model.Revision, error) {

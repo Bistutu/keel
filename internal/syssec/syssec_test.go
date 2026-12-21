@@ -133,6 +133,15 @@ func TestFail2banHostsAndToolbox(t *testing.T) {
 	if err := m.Fail2banUnban(context.Background(), "sshd", "203.0.113.10"); err != nil || len(unbanned) != 4 {
 		t.Fatalf("unban failed: err=%v args=%v", err, unbanned)
 	}
+	if err := m.Fail2banBan(context.Background(), "sshd;rm", "203.0.113.10"); !errors.Is(err, ErrInvalidJail) {
+		t.Fatalf("expected ErrInvalidJail on ban, got %v", err)
+	}
+	if err := m.Fail2banBan(context.Background(), "sshd", "not-an-ip"); !errors.Is(err, ErrInvalidIP) {
+		t.Fatalf("expected ErrInvalidIP on ban, got %v", err)
+	}
+	if err := m.Fail2banBan(context.Background(), "sshd", "203.0.113.10"); err != nil || len(unbanned) != 4 || unbanned[2] != "banip" {
+		t.Fatalf("ban failed: err=%v args=%v", err, unbanned)
+	}
 	sess, err := m.ListActiveSessions(context.Background())
 	if err != nil || len(sess) != 1 || sess[0].Host != "203.0.113.5" {
 		t.Fatalf("unexpected sessions: %+v err=%v", sess, err)
@@ -158,5 +167,51 @@ func TestFail2banHostsAndToolbox(t *testing.T) {
 	snap := m.ToolboxInfo(context.Background())
 	if snap.Hostname == "" || len(snap.DNSServers) != 2 {
 		t.Fatalf("unexpected ToolboxInfo: %+v", snap)
+	}
+}
+
+func TestFail2banStatusCacheAndInvalidation(t *testing.T) {
+	calls := 0
+	m := New(Options{
+		LookPath: func(string) (string, error) { return "/usr/bin/fake", nil },
+		Runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "fail2ban-client" && len(args) == 1 && args[0] == "status" {
+				calls++
+				return []byte("Status\n|- Number of jail: 1\n`- Jail list: sshd\n"), nil
+			}
+			if name == "fail2ban-client" && len(args) == 2 && args[1] == "sshd" {
+				return []byte("Status for the jail: sshd\n|- Actions\n   |- Currently banned: 1\n   `- Banned IP list: 203.0.113.10\n"), nil
+			}
+			return []byte("1\n"), nil
+		},
+	})
+
+	ctx := context.Background()
+	rep1, err := m.Fail2banStatus(ctx)
+	if err != nil || !rep1.Active || calls != 1 {
+		t.Fatalf("expected 1 status call, got calls=%d rep=%+v err=%v", calls, rep1, err)
+	}
+	// Mutating caller slice must not corrupt cache.
+	rep1.Jails[0].BannedIPs[0] = "tampered"
+
+	rep2, err := m.Fail2banStatus(ctx)
+	if err != nil || calls != 1 || rep2.Jails[0].BannedIPs[0] != "203.0.113.10" {
+		t.Fatalf("expected cached report without re-running CLI, got calls=%d rep=%+v err=%v", calls, rep2, err)
+	}
+
+	// Ban invalidates cache.
+	if err := m.Fail2banBan(ctx, "sshd", "198.51.100.5"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Fail2banStatus(ctx); err != nil || calls != 2 {
+		t.Fatalf("expected cache invalidated after Ban (calls=2), got calls=%d err=%v", calls, err)
+	}
+
+	// Unban invalidates cache.
+	if err := m.Fail2banUnban(ctx, "sshd", "198.51.100.5"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Fail2banStatus(ctx); err != nil || calls != 3 {
+		t.Fatalf("expected cache invalidated after Unban (calls=3), got calls=%d err=%v", calls, err)
 	}
 }

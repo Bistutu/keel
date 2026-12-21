@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -317,10 +318,57 @@ func writeDBErr(w http.ResponseWriter, err error) {
 
 func (s *Server) handleACMEInfo(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	writeOK(w, http.StatusOK, map[string]any{
-		"certbot_available":    acme.CertbotAvailable(),
-		"default_staging":      true,
-		"has_cloudflare_token": s.store.HasSecret(acme.DefaultCloudflareKeyName),
+		"certbot_available":      acme.CertbotAvailable(),
+		"default_staging":        true,
+		"has_cloudflare_token":   s.store.HasSecret(acme.DefaultCloudflareKeyName),
+		"has_alidns_credentials": s.store.HasSecret(acme.DefaultAliDNSKeyName),
+		"has_dnspod_credentials": s.store.HasSecret(acme.DefaultDNSPodKeyName),
+		"dns_providers":          acme.SupportedDNSProviders(),
+		"auto_renew":             s.loadACMEAutoRenewConfig(),
 	})
+}
+
+func (s *Server) handleACMESetAutoRenew(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	var req struct {
+		Enabled       *bool `json:"enabled"`
+		WithinDays    *int  `json:"within_days"`
+		IntervalHours *int  `json:"interval_hours"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	s.acmeCfgMu.Lock()
+	cfg := s.loadACMEAutoRenewConfigLocked()
+	if req.Enabled != nil {
+		cfg.Enabled = *req.Enabled
+	}
+	if req.WithinDays != nil {
+		cfg.WithinDays = *req.WithinDays
+	}
+	if req.IntervalHours != nil {
+		cfg.IntervalHours = *req.IntervalHours
+	}
+	if err := validateACMEAutoRenewConfig(cfg); err != nil {
+		s.acmeCfgMu.Unlock()
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	if err := s.saveACMEAutoRenewConfigLocked(cfg); err != nil {
+		s.acmeCfgMu.Unlock()
+		writeStoreErr(w, err)
+		return
+	}
+	s.acmeCfgMu.Unlock()
+
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "acme.auto_renew_updated",
+		Target:  "auto_renew",
+		Status:  "ok",
+		Summary: fmt.Sprintf("enabled=%v within_days=%d interval_hours=%d", cfg.Enabled, cfg.WithinDays, cfg.IntervalHours),
+	})
+	writeOK(w, http.StatusOK, cfg)
 }
 
 func (s *Server) handleACMESetCloudflareToken(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -349,27 +397,153 @@ func (s *Server) handleACMESetCloudflareToken(w http.ResponseWriter, r *http.Req
 	writeOK(w, http.StatusOK, map[string]any{"has_cloudflare_token": true})
 }
 
+var acmeVaultKeyRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+func resolveDNSCredentialKey(provider, customKey string) (string, error) {
+	var defaultKey string
+	switch provider {
+	case acme.DNSProviderAliDNS:
+		defaultKey = acme.DefaultAliDNSKeyName
+	case acme.DNSProviderDNSPod:
+		defaultKey = acme.DefaultDNSPodKeyName
+	default:
+		return "", fmt.Errorf("unsupported dns provider %q (expected alidns or dnspod)", provider)
+	}
+	key := strings.TrimSpace(customKey)
+	if key == "" {
+		return defaultKey, nil
+	}
+	if strings.Contains(key, "..") || !acmeVaultKeyRe.MatchString(key) {
+		return "", fmt.Errorf("invalid vault key_name %q", key)
+	}
+	return key, nil
+}
+
+func validateDNSCredentialPair(provider, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("credential is required")
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var m map[string]string
+		if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+			return "", fmt.Errorf("invalid JSON credential: %w", err)
+		}
+		var idVal, secVal string
+		if provider == acme.DNSProviderAliDNS {
+			idVal = strings.TrimSpace(m["access_key_id"])
+			secVal = strings.TrimSpace(m["access_key_secret"])
+			if idVal == "" || secVal == "" {
+				return "", errors.New("alidns JSON credential requires non-empty access_key_id and access_key_secret")
+			}
+		} else {
+			idVal = strings.TrimSpace(m["secret_id"])
+			secVal = strings.TrimSpace(m["secret_key"])
+			if idVal == "" || secVal == "" {
+				return "", errors.New("dnspod JSON credential requires non-empty secret_id and secret_key")
+			}
+		}
+		if strings.ContainsAny(idVal+secVal, "\r\n") {
+			return "", errors.New("credential fields must not contain newlines")
+		}
+		return trimmed, nil
+	}
+	left, right, ok := strings.Cut(trimmed, ":")
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if !ok || left == "" || right == "" {
+		return "", fmt.Errorf("%s credential must be formatted as id:secret or JSON object", provider)
+	}
+	if strings.ContainsAny(left+right, " \t\r\n") {
+		return "", errors.New("credential id and secret must not contain whitespace")
+	}
+	return left + ":" + right, nil
+}
+
+func (s *Server) handleACMESetDNSCredentials(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	provider := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
+	var req struct {
+		Credential string `json:"credential"`
+		KeyName    string `json:"key_name"`
+	}
+	if !decodeStrict(w, r, &req) {
+		return
+	}
+	keyName, err := resolveDNSCredentialKey(provider, req.KeyName)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	cred, err := validateDNSCredentialPair(provider, req.Credential)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	if err := s.store.SetSecret(keyName, cred); err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "acme.dns_credentials_updated",
+		Target:  provider + ":" + keyName,
+		Status:  "ok",
+		Summary: fmt.Sprintf("updated %s DNS credentials (%s)", provider, keyName),
+	})
+	writeOK(w, http.StatusOK, map[string]any{
+		"provider":   provider,
+		"key_name":   keyName,
+		"configured": true,
+	})
+}
+
+func (s *Server) handleACMEDeleteDNSCredentials(w http.ResponseWriter, r *http.Request, id auth.Identity) {
+	provider := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
+	keyName, err := resolveDNSCredentialKey(provider, r.URL.Query().Get("key_name"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
+		return
+	}
+	_ = s.store.DeleteSecret(keyName)
+	_ = s.store.AppendAudit(model.AuditEvent{
+		Actor:   actorOf(id),
+		Source:  id.Kind,
+		Action:  "acme.dns_credentials_deleted",
+		Target:  provider + ":" + keyName,
+		Status:  "ok",
+		Summary: fmt.Sprintf("removed %s DNS credentials (%s)", provider, keyName),
+	})
+	writeOK(w, http.StatusOK, map[string]any{
+		"provider":   provider,
+		"key_name":   keyName,
+		"configured": false,
+	})
+}
+
 func (s *Server) handleACMEListOrders(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	writeOK(w, http.StatusOK, s.acme.ListOrders())
 }
 
 func (s *Server) handleACMECreateOrder(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 	var req struct {
-		Domains       []string `json:"domains"`
-		Email         string   `json:"email"`
-		ChallengeType string   `json:"challenge_type"`
-		DNSProvider   string   `json:"dns_provider"`
-		Staging       bool     `json:"staging"`
+		Domains          []string `json:"domains"`
+		Email            string   `json:"email"`
+		ChallengeType    string   `json:"challenge_type"`
+		DNSProvider      string   `json:"dns_provider"`
+		DNSCredentialKey string   `json:"dns_credential_key"`
+		Staging          bool     `json:"staging"`
 	}
 	if !decodeStrict(w, r, &req) {
 		return
 	}
 	order, err := s.acme.CreateOrder(r.Context(), acme.CreateOrderRequest{
-		Domains:       req.Domains,
-		Email:         req.Email,
-		ChallengeType: req.ChallengeType,
-		DNSProvider:   req.DNSProvider,
-		Staging:       req.Staging,
+		Domains:          req.Domains,
+		Email:            req.Email,
+		ChallengeType:    req.ChallengeType,
+		DNSProvider:      req.DNSProvider,
+		DNSCredentialKey: req.DNSCredentialKey,
+		Staging:          req.Staging,
 	})
 	if err != nil {
 		writeACMEErr(w, err)
@@ -447,7 +621,7 @@ func writeACMEErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, acme.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "ACME order not found")
-	case errors.Is(err, acme.ErrInvalidDomain), errors.Is(err, acme.ErrMissingCloudflareToken):
+	case errors.Is(err, acme.ErrInvalidDomain), errors.Is(err, acme.ErrMissingCloudflareToken), errors.Is(err, acme.ErrMissingAliDNSCredentials), errors.Is(err, acme.ErrMissingDNSPodCredentials):
 		writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())
 	default:
 		writeErr(w, http.StatusBadGateway, "acme_error", err.Error())

@@ -38,7 +38,7 @@ import (
 
 // Overridden via -ldflags "-X main.version=... -X main.commit=... -X main.buildDate=..."
 var (
-	version   = "1.1.2"
+	version   = "1.3.0"
 	commit    = "dev"
 	buildDate = "unknown"
 )
@@ -81,6 +81,8 @@ func main() {
 		runBackup(args)
 	case "token":
 		runToken(args)
+	case "audit":
+		runAudit(args)
 	case "seed":
 		runSeed(args)
 	case "version", "--version", "-v":
@@ -112,6 +114,7 @@ Usage:
   keel drift          [--data ./data]
   keel backup         [--data ./data] [--policy pol-default] [--passphrase-env KEEL_BACKUP_KEY]
   keel token          create|list|revoke [--data ./data] [--name n] [--scope s] [--ttl 0] [id]
+  keel audit          verify [--data ./data] [--json] [--full]
   keel seed           [--data ./data] (populate demo sites, stack, service, drift & AI plan)
   keel version        [--verbose] [--json]`)
 }
@@ -246,6 +249,8 @@ func runMCP(args []string) {
 		}
 	}
 	m := mcp.New(st, pr, rt, fw, pm, version, bindAddr)
+	cleanupProviders := wireMCPProviders(m, st, rt)
+	defer cleanupProviders()
 	caller := auth.Identity{Kind: "cli", Username: "stdio-mcp", Scope: *scope}
 	fmt.Fprintf(os.Stderr, "Keel MCP stdio server ready (scope=%s, data=%s)\n", *scope, st.DataDir())
 	if err := m.ServeStdio(context.Background(), os.Stdin, os.Stdout, caller); err != nil {
@@ -384,6 +389,14 @@ func runDoctor(args []string) {
 			addCheck("bin:"+tool, "ok", p)
 		} else {
 			addCheck("bin:"+tool, "warn", "not installed")
+		}
+	}
+	// Optional v1.1.0 database & security binaries (missing tools remain informational).
+	for _, tool := range []string{"mysql", "mariadb", "psql", "redis-cli", "sqlite3", "sshd", "fail2ban-client"} {
+		if p, lErr := exec.LookPath(tool); lErr == nil {
+			addCheck("bin:"+tool, "ok", p)
+		} else {
+			addCheck("bin:"+tool, "warn", "not installed (optional)")
 		}
 	}
 
@@ -611,7 +624,7 @@ WantedBy=multi-user.target
 
 func runUpgrade(args []string) {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
-	targetVer := fs.String("version", "latest", "release tag to install (e.g. latest or v1.0.1)")
+	targetVer := fs.String("version", "latest", fmt.Sprintf("release tag to install (e.g. latest or v%s)", version))
 	installDir := fs.String("install-dir", "/usr/local/bin", "target directory containing keel binary")
 	repo := fs.String("repo", defaultRepo, "GitHub owner/repo")
 	dryRun := fs.Bool("dry-run", false, "print download & verification plan without modifying disk")
@@ -907,6 +920,52 @@ func runToken(args []string) {
 		printJSON(map[string]string{"revoked": fs.Arg(0)})
 	default:
 		fatalf("unknown token subcommand: %s", sub)
+	}
+}
+
+func runAudit(args []string) {
+	if len(args) == 0 || args[0] != "verify" {
+		fatalf("usage: keel audit verify [--data ./data] [--json] [--full]")
+	}
+	fs := flag.NewFlagSet("audit verify", flag.ContinueOnError)
+	dataDir := fs.String("data", envOr("KEEL_DATA_DIR", "./data"), "data directory")
+	asJSON := fs.Bool("json", false, "output JSON")
+	full := fs.Bool("full", false, "force full scan from byte 0 without checkpoint")
+	parseFlags(fs, args[1:])
+
+	st, err := store.New(*dataDir)
+	if err != nil {
+		fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	var (
+		report store.AuditChainReport
+		verr   error
+	)
+	if *full {
+		report, verr = st.VerifyAuditChainFull()
+	} else {
+		report, verr = st.VerifyAuditChain()
+	}
+	if verr != nil {
+		fatalf("verify audit chain: %v", verr)
+	}
+	if *asJSON {
+		printJSON(report)
+	} else if report.OK {
+		head := report.HeadHash
+		if head == "" {
+			head = "(none)"
+		}
+		fmt.Printf("Audit chain OK: total=%d chained=%d legacy=%d head=%s\n",
+			report.TotalEvents, report.ChainedEvents, report.LegacyUnhashedEvents, head)
+	} else {
+		fmt.Fprintf(os.Stderr, "Audit chain BROKEN at line %d: %s (total=%d chained=%d legacy=%d)\n",
+			report.FirstBrokenLine, report.Reason, report.TotalEvents, report.ChainedEvents, report.LegacyUnhashedEvents)
+	}
+	if !report.OK {
+		os.Exit(2)
 	}
 }
 

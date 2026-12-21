@@ -54,23 +54,25 @@ export function parseUnifiedDiff(diffText) {
   });
 }
 
-export function diffStats(diffText) {
+export function diffStats(diffInput) {
   let added = 0;
   let removed = 0;
-  for (const l of parseUnifiedDiff(diffText)) {
+  const lines = Array.isArray(diffInput) ? diffInput : parseUnifiedDiff(diffInput);
+  for (const l of lines) {
     if (l.type === 'add') added++;
     else if (l.type === 'del') removed++;
   }
   return { added, removed };
 }
 
-export function pairSideBySide(diffText) {
+export function pairSideBySide(diffInput, { maxRows = Infinity } = {}) {
   const rows = [];
-  const lines = parseUnifiedDiff(diffText).filter(
+  const rawLines = Array.isArray(diffInput) ? diffInput : parseUnifiedDiff(diffInput);
+  const lines = rawLines.filter(
     (l, i, arr) => l.type !== 'meta' && !(i === arr.length - 1 && l.text === '')
   );
   let i = 0;
-  while (i < lines.length) {
+  while (i < lines.length && rows.length < maxRows) {
     const cur = lines[i];
     if (cur.type === 'hunk') {
       rows.push({ kind: 'hunk', text: cur.text });
@@ -83,7 +85,7 @@ export function pairSideBySide(diffText) {
       while (i < lines.length && lines[i].type === 'del') dels.push(lines[i++]);
       while (i < lines.length && lines[i].type === 'add') adds.push(lines[i++]);
       const n = Math.max(dels.length, adds.length);
-      for (let k = 0; k < n; k++) {
+      for (let k = 0; k < n && rows.length < maxRows; k++) {
         rows.push({ kind: 'pair', left: dels[k] || null, right: adds[k] || null });
       }
     } else if (cur.type === 'add') {
@@ -128,52 +130,9 @@ function renderUnifiedLine(l) {
   return `<div class="diff-line ${l.type}"><span class="diff-ln">${esc(l.oldLine)}</span><span class="diff-ln">${esc(l.newLine)}</span><span class="diff-txt">${esc(l.text || ' ')}</span></div>`;
 }
 
-// Store folded / overflow line blocks in memory so HTML stays tiny.
-const deferredBlocks = new Map();
-const MAX_DEFERRED = 128;
-
-function stashDeferred(html) {
-  const key = nextID('dfb');
-  deferredBlocks.set(key, html);
-  if (deferredBlocks.size > MAX_DEFERRED) {
-    deferredBlocks.delete(deferredBlocks.keys().next().value);
-  }
-  return key;
-}
-
-export function renderDiff(diffText, { emptyLabel = '', path = '', maxLines = 600, foldMinRun = 10 } = {}) {
-  const raw = String(diffText || '');
-  const empty = emptyLabel || diffLabels.empty;
-  const parsed = parseUnifiedDiff(raw).filter((l, i, arr) => !(i === arr.length - 1 && l.text === ''));
-  if (parsed.length === 0) {
-    return `<div class="diff-shell"><div class="diff-empty">${esc(empty)}</div></div>`;
-  }
-
-  const stats = diffStats(raw);
-  const id = nextID('df');
-  const copyRef = registerCopyPayload(raw);
-
-  const visibleSlice = parsed.length > maxLines ? parsed.slice(0, maxLines) : parsed;
-  const overflowSlice = parsed.length > maxLines ? parsed.slice(maxLines) : [];
-
-  const folded = foldContext(visibleSlice, { minRun: foldMinRun, keep: 3 });
-  const unifiedParts = folded.map((item) => {
-    if (item.type === 'fold') {
-      const fKey = stashDeferred(item.lines.map(renderUnifiedLine).join(''));
-      return `<button type="button" class="diff-fold-btn" data-expand-block="${fKey}">··· ${esc(fmt(diffLabels.fold, { n: item.count }))} ···</button>`;
-    }
-    return renderUnifiedLine(item);
-  });
-
-  if (overflowSlice.length > 0) {
-    const restKey = stashDeferred(overflowSlice.map(renderUnifiedLine).join(''));
-    unifiedParts.push(
-      `<button type="button" class="diff-fold-btn" data-expand-block="${restKey}">${esc(fmt(diffLabels.truncated, { shown: maxLines, rest: overflowSlice.length }))}</button>`
-    );
-  }
-
-  const splitRows = pairSideBySide(raw).slice(0, maxLines);
-  const splitHTML = splitRows
+function renderSplitHTML(parsed, maxLines) {
+  const splitRows = pairSideBySide(parsed, { maxRows: maxLines });
+  return splitRows
     .map((row) => {
       if (row.kind === 'hunk') {
         return `<div class="diff-split-cell hunk-span">${esc(row.text)}</div>`;
@@ -184,6 +143,60 @@ export function renderDiff(diffText, { emptyLabel = '', path = '', maxLines = 60
       return `<div class="diff-split-cell ${lCls}"><span class="diff-ln">${esc(left?.oldLine || '')}</span><span class="diff-txt">${esc(left ? left.text : '')}</span></div><div class="diff-split-cell ${rCls}"><span class="diff-ln">${esc(right?.newLine || '')}</span><span class="diff-txt">${esc(right ? right.text : '')}</span></div>`;
     })
     .join('');
+}
+
+// Store folded / overflow / split-view builders lazily so huge diffs stay tiny in memory until opened.
+const deferredBlocks = new Map();
+const MAX_DEFERRED = 128;
+
+function stashDeferred(entry) {
+  const key = nextID('dfb');
+  deferredBlocks.set(key, entry);
+  if (deferredBlocks.size > MAX_DEFERRED) {
+    deferredBlocks.delete(deferredBlocks.keys().next().value);
+  }
+  return key;
+}
+
+function resolveDeferred(key) {
+  const entry = deferredBlocks.get(key);
+  if (!entry) return '';
+  deferredBlocks.delete(key);
+  return typeof entry === 'function' ? entry() : entry;
+}
+
+export function renderDiff(diffText, { emptyLabel = '', path = '', maxLines = 600, foldMinRun = 10 } = {}) {
+  const raw = String(diffText || '');
+  const empty = emptyLabel || diffLabels.empty;
+  const parsed = parseUnifiedDiff(raw).filter((l, i, arr) => !(i === arr.length - 1 && l.text === ''));
+  if (parsed.length === 0) {
+    return `<div class="diff-shell"><div class="diff-empty">${esc(empty)}</div></div>`;
+  }
+
+  const stats = diffStats(parsed);
+  const id = nextID('df');
+  const copyRef = registerCopyPayload(raw);
+
+  const visibleSlice = parsed.length > maxLines ? parsed.slice(0, maxLines) : parsed;
+  const overflowSlice = parsed.length > maxLines ? parsed.slice(maxLines) : [];
+
+  const folded = foldContext(visibleSlice, { minRun: foldMinRun, keep: 3 });
+  const unifiedParts = folded.map((item) => {
+    if (item.type === 'fold') {
+      const fKey = stashDeferred(() => item.lines.map(renderUnifiedLine).join(''));
+      return `<button type="button" class="diff-fold-btn" data-expand-block="${fKey}">··· ${esc(fmt(diffLabels.fold, { n: item.count }))} ···</button>`;
+    }
+    return renderUnifiedLine(item);
+  });
+
+  if (overflowSlice.length > 0) {
+    const restKey = stashDeferred(() => overflowSlice.map(renderUnifiedLine).join(''));
+    unifiedParts.push(
+      `<button type="button" class="diff-fold-btn" data-expand-block="${restKey}">${esc(fmt(diffLabels.truncated, { shown: maxLines, rest: overflowSlice.length }))}</button>`
+    );
+  }
+
+  const splitKey = stashDeferred(() => renderSplitHTML(parsed, maxLines));
 
   return `<div class="diff-shell" data-diff-id="${id}">
     <div class="diff-toolbar">
@@ -199,7 +212,7 @@ export function renderDiff(diffText, { emptyLabel = '', path = '', maxLines = 60
       </div>
     </div>
     <div class="diff-box" data-diff-view="unified">${unifiedParts.join('')}</div>
-    <div class="diff-split" data-diff-view="split" hidden>${splitHTML}</div>
+    <div class="diff-split" data-diff-view="split" data-split-block="${splitKey}" hidden></div>
   </div>`;
 }
 
@@ -214,7 +227,13 @@ export function bindDiffControls(scope = document) {
       const shell = scope.querySelector(`[data-diff-id="${btn.dataset.target}"]`) || document.querySelector(`[data-diff-id="${btn.dataset.target}"]`);
       if (!shell) return;
       const mode = btn.dataset.diffMode;
-      shell.querySelectorAll('[data-diff-view]').forEach((v) => { v.hidden = v.dataset.diffView !== mode; });
+      shell.querySelectorAll('[data-diff-view]').forEach((v) => {
+        if (mode === 'split' && v.dataset.diffView === 'split' && v.dataset.splitBlock) {
+          v.innerHTML = resolveDeferred(v.dataset.splitBlock);
+          delete v.dataset.splitBlock;
+        }
+        v.hidden = v.dataset.diffView !== mode;
+      });
       shell.querySelectorAll('[data-diff-mode]').forEach((b) => { b.classList.toggle('btn-ghost', b.dataset.diffMode !== mode); });
     });
   });
@@ -234,12 +253,11 @@ export function bindDiffControls(scope = document) {
     if (btn.dataset.expandBound === '1') return;
     btn.dataset.expandBound = '1';
     btn.addEventListener('click', () => {
-      const html = deferredBlocks.get(btn.dataset.expandBlock);
+      const html = resolveDeferred(btn.dataset.expandBlock);
       if (!html) return;
       const tpl = document.createElement('template');
       tpl.innerHTML = html;
       btn.replaceWith(tpl.content);
-      deferredBlocks.delete(btn.dataset.expandBlock);
     });
   });
 }

@@ -35,13 +35,16 @@ import (
 )
 
 // Supported scheduled task types (BT & 1Panel parity).
+// TaskTypeBackupSite and TaskTypeCleanLogs remain accepted as backwards-compatible aliases.
 const (
-	TaskTypeShell      = "shell"
-	TaskTypeBackupSite = "backup_site"
-	TaskTypeBackupDB   = "backup_db"
-	TaskTypeURLCurl    = "url_curl"
-	TaskTypeCleanLogs  = "clean_logs"
-	TaskTypeRenewSSL   = "renew_ssl"
+	TaskTypeShell            = "shell"
+	TaskTypeBackupSiteConfig = "backup_site_config"
+	TaskTypeBackupSite       = "backup_site"
+	TaskTypeBackupDB         = "backup_db"
+	TaskTypeURLCurl          = "url_curl"
+	TaskTypeCleanKeelLogs    = "clean_keel_logs"
+	TaskTypeCleanLogs        = "clean_logs"
+	TaskTypeRenewSSL         = "renew_ssl"
 )
 
 const (
@@ -417,6 +420,9 @@ func (m *Manager) RunBackup(passphrase, policyID, author, source string) (model.
 		Status:  "ok",
 		Summary: fmt.Sprintf("created backup %s (encrypted=%v, %d bytes)", filename, encrypted, arch.SizeBytes),
 	})
+	if policyID != "pre-restore" {
+		m.maybeAutoUploadS3(arch)
+	}
 	return arch, nil
 }
 
@@ -484,99 +490,47 @@ func (m *Manager) PreviewRestore(id, passphrase string) (model.RestorePreview, e
 	}, nil
 }
 
-// RestoreArchive runs a strict two-pass restore: pass 1 validates every tar entry
-// (path jail, no symlinks, file/total size caps); pass 2 takes a pre-restore safety
-// snapshot then extracts atomically.
+const maxRestoreBatchBytes = 16 << 20 // 16 MiB peak RAM per AtomicWriteBatch
+
+var backupCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
+type stagedRestoreFile struct {
+	rel      string
+	tmpPath  string
+	size     int64
+	isSecret bool
+}
+
+// RestoreArchive runs a single-pass streaming validation + staging phase (hashing raw
+// bytes, deriving PBKDF2 once, decrypting/gunzipping into a private staging dir with
+// strict path/symlink/size caps), takes a pre-restore safety snapshot only after every
+// check passes, and commits via bounded store.AtomicWriteBatch calls.
 func (m *Manager) RestoreArchive(id, passphrase, author, source string) (int, model.BackupArchive, error) {
 	arch, abs, err := m.findArchive(id)
 	if err != nil {
 		return 0, model.BackupArchive{}, err
 	}
-	if err := verifyFileSHA256(abs, arch.SHA256); err != nil {
-		return 0, model.BackupArchive{}, err
-	}
 
-	// Pass 1: validate every entry before modifying disk or taking snapshot.
-	r1, close1, err := openArchiveTarGzReader(arch, abs, passphrase)
+	staged, _, cleanup, err := m.stageValidatedArchive(arch, abs, passphrase)
 	if err != nil {
 		return 0, model.BackupArchive{}, err
 	}
-	_, valErr := m.validateTarGzStream(r1)
-	close1()
-	if valErr != nil {
-		return 0, model.BackupArchive{}, valErr
-	}
+	defer cleanup()
 
-	// Pass 2a: safety pre-restore backup (preserve encryption if passphrase provided).
+	// Safety pre-restore backup runs only after staging passes every integrity/security check.
 	safety, err := m.RunBackup(passphrase, "pre-restore", author, source)
 	if err != nil {
 		return 0, model.BackupArchive{}, fmt.Errorf("create safety pre-restore backup: %w", err)
 	}
 
-	// Pass 2b: extract entries safely with streaming bounded reads.
-	r2, close2, err := openArchiveTarGzReader(arch, abs, passphrase)
+	restored, err := m.commitStagedRestore(arch, staged, author, source)
 	if err != nil {
-		return 0, safety, err
-	}
-	defer close2()
-
-	gr, err := gzip.NewReader(r2)
-	if err != nil {
-		return 0, safety, err
-	}
-	defer gr.Close()
-
-	tr := tar.NewReader(gr)
-	restored := 0
-	var totalWritten int64
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return restored, safety, err
-		}
-		if hdr.Typeflag == tar.TypeDir {
-			continue
-		}
-		if hdr.Typeflag != tar.TypeReg {
-			return restored, safety, fmt.Errorf("unsafe tar entry type %d for %q", hdr.Typeflag, hdr.Name)
-		}
-		rel, err := m.validateRestoreEntryPath(hdr.Name)
-		if err != nil {
-			return restored, safety, err
-		}
-		if hdr.Size < 0 || hdr.Size > maxRestoreFileBytes {
-			return restored, safety, fmt.Errorf("entry %q exceeds %d MiB per-file limit", rel, maxRestoreFileBytes>>20)
-		}
-		limited := io.LimitReader(tr, maxRestoreFileBytes+1)
-		data, err := io.ReadAll(limited)
-		if err != nil {
-			return restored, safety, err
-		}
-		if int64(len(data)) > maxRestoreFileBytes {
-			return restored, safety, fmt.Errorf("entry %q exceeded per-file decompression limit", rel)
-		}
-		totalWritten += int64(len(data))
-		if totalWritten > maxRestoreTotalBytes {
-			return restored, safety, fmt.Errorf("archive exceeded %d MiB total restore limit", maxRestoreTotalBytes>>20)
-		}
-		if store.IsSecretRel(rel) {
-			if err := m.store.WritePrivate(rel, string(data)); err != nil {
-				return restored, safety, err
-			}
-		} else {
-			if _, err := m.store.AtomicWrite(rel, string(data), store.WriteMeta{
-				Target:  "restore:" + arch.ID,
-				Summary: "restore " + rel + " from " + arch.Filename,
-				Author:  author,
-				Source:  source,
-			}); err != nil {
-				return restored, safety, err
-			}
-		}
-		restored++
+		return restored, safety, err
 	}
 	_ = m.store.AppendAudit(model.AuditEvent{
 		Actor:   author,
@@ -587,6 +541,246 @@ func (m *Manager) RestoreArchive(id, passphrase, author, source string) (int, mo
 		Summary: fmt.Sprintf("restored %d files (safety backup=%s)", restored, safety.Filename),
 	})
 	return restored, safety, nil
+}
+
+// stageValidatedArchive performs single-pass SHA-256 verification, decryption (1× PBKDF2),
+// gunzip, tar security validation, and streaming extraction into a private temp directory.
+// Returns the staged file list (last entry wins on duplicate paths), sorted file names,
+// and a cleanup callback that deletes the staging directory.
+func (m *Manager) stageValidatedArchive(arch model.BackupArchive, abs, passphrase string) ([]stagedRestoreFile, []string, func(), error) {
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer f.Close()
+
+	hasher := sha256.New()
+	tee := io.TeeReader(f, hasher)
+
+	var (
+		gzSrc io.Reader = tee
+		decR  *chunkedDecryptReader
+	)
+	if arch.Encrypted {
+		if strings.TrimSpace(passphrase) == "" {
+			return nil, nil, nil, errors.New("encrypted archive requires passphrase")
+		}
+		var magic [8]byte
+		if _, err := io.ReadFull(tee, magic[:]); err != nil {
+			return nil, nil, nil, errors.New("invalid encrypted backup header")
+		}
+		switch string(magic[:]) {
+		case encMagicV2:
+			decR, err = newChunkedDecryptReader(tee, passphrase)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("decryption failed: %w", err)
+			}
+			gzSrc = decR
+		case encMagicV1:
+			rest, err := io.ReadAll(tee)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if arch.SHA256 != "" && hex.EncodeToString(hasher.Sum(nil)) != arch.SHA256 {
+				return nil, nil, nil, errors.New("SHA-256 checksum mismatch")
+			}
+			blob := append(magic[:], rest...)
+			plain, err := decryptAESGCMV1(blob, passphrase)
+			if err != nil {
+				return nil, nil, nil, errors.New("decryption failed: invalid passphrase or corrupted archive")
+			}
+			gzSrc = bytes.NewReader(plain)
+		default:
+			return nil, nil, nil, errors.New("invalid encrypted backup header")
+		}
+	}
+
+	gr, err := gzip.NewReader(gzSrc)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	backupDir, err := m.store.SafePath("backups")
+	if err != nil {
+		_ = gr.Close()
+		return nil, nil, nil, err
+	}
+	if err := os.MkdirAll(backupDir, 0o700); err != nil {
+		_ = gr.Close()
+		return nil, nil, nil, err
+	}
+	stageDir, err := os.MkdirTemp(backupDir, ".restore-stage-*")
+	if err != nil {
+		_ = gr.Close()
+		return nil, nil, nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(stageDir) }
+
+	bufPtr := backupCopyBufPool.Get().(*[]byte)
+	copyBuf := *bufPtr
+	defer backupCopyBufPool.Put(bufPtr)
+
+	tr := tar.NewReader(gr)
+	var (
+		staged     []stagedRestoreFile
+		seen       = make(map[string]int)
+		files      []string
+		totalBytes int64
+		seq        int
+	)
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, err
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, fmt.Errorf("unsafe tar entry type %d for %q", hdr.Typeflag, hdr.Name)
+		}
+		rel, err := m.validateRestoreEntryPath(hdr.Name)
+		if err != nil {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, err
+		}
+		if hdr.Size < 0 || hdr.Size > maxRestoreFileBytes {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, fmt.Errorf("entry %q exceeds %d MiB per-file limit", rel, maxRestoreFileBytes>>20)
+		}
+		seq++
+		if seq > maxRestoreEntries {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, errors.New("archive exceeds maximum entry count")
+		}
+		tmpPath := filepath.Join(stageDir, fmt.Sprintf("f_%06d", seq))
+		out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+		if err != nil {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, err
+		}
+		n, copyErr := io.CopyBuffer(out, io.LimitReader(tr, maxRestoreFileBytes+1), copyBuf)
+		closeErr := out.Close()
+		if copyErr != nil || closeErr != nil {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, firstNonNil(copyErr, closeErr)
+		}
+		if n > maxRestoreFileBytes {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, fmt.Errorf("entry %q exceeded per-file decompression limit", rel)
+		}
+		totalBytes += n
+		if totalBytes > maxRestoreTotalBytes {
+			_ = gr.Close()
+			cleanup()
+			return nil, nil, nil, fmt.Errorf("archive exceeded %d MiB total restore limit", maxRestoreTotalBytes>>20)
+		}
+		entry := stagedRestoreFile{
+			rel:      rel,
+			tmpPath:  tmpPath,
+			size:     n,
+			isSecret: store.IsSecretRel(rel),
+		}
+		if prevIdx, dup := seen[rel]; dup {
+			_ = os.Remove(staged[prevIdx].tmpPath)
+			staged[prevIdx] = entry
+		} else {
+			seen[rel] = len(staged)
+			staged = append(staged, entry)
+			files = append(files, rel)
+		}
+	}
+	if err := gr.Close(); err != nil {
+		cleanup()
+		return nil, nil, nil, err
+	}
+	// Drain KEELENC2 stream so the explicit zero-length EOF marker is verified and hashed.
+	if decR != nil {
+		if _, err := io.CopyBuffer(io.Discard, decR, copyBuf); err != nil {
+			cleanup()
+			return nil, nil, nil, err
+		}
+	}
+	// Consume any remaining bytes in f so SHA-256 covers the full archive file.
+	if _, err := io.CopyBuffer(io.Discard, tee, copyBuf); err != nil {
+		cleanup()
+		return nil, nil, nil, err
+	}
+	if arch.SHA256 != "" && hex.EncodeToString(hasher.Sum(nil)) != arch.SHA256 {
+		cleanup()
+		return nil, nil, nil, errors.New("SHA-256 checksum mismatch")
+	}
+	sort.Strings(files)
+	return staged, files, cleanup, nil
+}
+
+func (m *Manager) commitStagedRestore(arch model.BackupArchive, staged []stagedRestoreFile, author, source string) (int, error) {
+	restored := 0
+	var (
+		batch      []store.WriteOpBytes
+		batchBytes int64
+	)
+	flushBatch := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		_, err := m.store.AtomicWriteBatchBytes(batch, store.WriteMeta{
+			Target:  "restore:" + arch.ID,
+			Summary: fmt.Sprintf("restore %d files from %s", len(batch), arch.Filename),
+			Author:  author,
+			Source:  source,
+		})
+		if err != nil {
+			return err
+		}
+		restored += len(batch)
+		batch = batch[:0]
+		batchBytes = 0
+		return nil
+	}
+
+	for _, sf := range staged {
+		data, err := os.ReadFile(sf.tmpPath)
+		if err != nil {
+			return restored, err
+		}
+		if sf.isSecret {
+			if err := m.store.WritePrivate(sf.rel, string(data)); err != nil {
+				return restored, err
+			}
+			restored++
+			continue
+		}
+		if len(batch) > 0 && batchBytes+int64(len(data)) > maxRestoreBatchBytes {
+			if err := flushBatch(); err != nil {
+				return restored, err
+			}
+		}
+		batch = append(batch, store.WriteOpBytes{
+			Rel:     sf.rel,
+			Content: data,
+			Target:  "restore:" + arch.ID,
+			Summary: "restore " + sf.rel + " from " + arch.Filename,
+		})
+		batchBytes += int64(len(data))
+	}
+	if err := flushBatch(); err != nil {
+		return restored, err
+	}
+	return restored, nil
 }
 
 func (m *Manager) validateRestoreEntryPath(name string) (string, error) {
@@ -716,9 +910,12 @@ func (m *Manager) saveArchiveIndexLocked(list []model.BackupArchive) error {
 }
 
 func (m *Manager) streamTarGz(dst io.Writer, includePaths []string) error {
-	gw := gzip.NewWriter(dst)
+	gw, _ := gzip.NewWriterLevel(dst, gzip.BestSpeed)
 	tw := tar.NewWriter(gw)
 	rootReal := m.store.DataDir()
+	bufPtr := backupCopyBufPool.Get().(*[]byte)
+	copyBuf := *bufPtr
+	defer backupCopyBufPool.Put(bufPtr)
 
 	for _, rawInc := range includePaths {
 		inc, err := store.CanonicalRel(rawInc)
@@ -777,8 +974,8 @@ func (m *Manager) streamTarGz(dst io.Writer, includePaths []string) error {
 			if fErr != nil {
 				return nil
 			}
-			defer f.Close()
-			_, err = io.Copy(tw, f)
+			_, err = io.CopyBuffer(tw, f, copyBuf)
+			_ = f.Close()
 			return err
 		})
 		if walkErr != nil {
@@ -916,6 +1113,7 @@ type chunkedEncryptWriter struct {
 	gcm         cipher.AEAD
 	noncePrefix [encNoncePrefix]byte
 	chunkBuf    []byte
+	ctBuf       []byte
 	chunkIdx    uint64
 	closed      bool
 }
@@ -952,6 +1150,7 @@ func newChunkedEncryptWriter(dst io.Writer, passphrase string) (*chunkedEncryptW
 		gcm:         gcm,
 		noncePrefix: prefix,
 		chunkBuf:    make([]byte, 0, encChunkSize),
+		ctBuf:       make([]byte, 0, encChunkSize+gcm.Overhead()),
 	}, nil
 }
 
@@ -989,7 +1188,8 @@ func (w *chunkedEncryptWriter) flushChunk(final bool) error {
 		if final {
 			aad[12] = 1
 		}
-		ct := w.gcm.Seal(nil, nonce[:], w.chunkBuf, aad[:])
+		ct := w.gcm.Seal(w.ctBuf[:0], nonce[:], w.chunkBuf, aad[:])
+		w.ctBuf = ct
 		var lenBuf [4]byte
 		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ct)))
 		if _, err := w.dst.Write(lenBuf[:]); err != nil {
@@ -1024,7 +1224,9 @@ type chunkedDecryptReader struct {
 	gcm         cipher.AEAD
 	noncePrefix [encNoncePrefix]byte
 	chunkIdx    uint64
+	ctBuf       []byte
 	plainBuf    []byte
+	readOff     int
 	eof         bool
 }
 
@@ -1050,17 +1252,20 @@ func newChunkedDecryptReader(src io.Reader, passphrase string) (*chunkedDecryptR
 	if err != nil {
 		return nil, err
 	}
+	initCap := int(cSize) + gcm.Overhead()
 	return &chunkedDecryptReader{
 		src:         src,
 		gcm:         gcm,
 		noncePrefix: prefix,
+		ctBuf:       make([]byte, 0, initCap),
+		plainBuf:    make([]byte, 0, int(cSize)),
 	}, nil
 }
 
 func (r *chunkedDecryptReader) Read(p []byte) (int, error) {
-	if len(r.plainBuf) > 0 {
-		n := copy(p, r.plainBuf)
-		r.plainBuf = r.plainBuf[n:]
+	if r.readOff < len(r.plainBuf) {
+		n := copy(p, r.plainBuf[r.readOff:])
+		r.readOff += n
 		return n, nil
 	}
 	if r.eof {
@@ -1078,7 +1283,11 @@ func (r *chunkedDecryptReader) Read(p []byte) (int, error) {
 	if ctLen > encMaxChunkSize+64 {
 		return 0, errors.New("encrypted chunk exceeds maximum allowed size")
 	}
-	ct := make([]byte, ctLen)
+	need := int(ctLen)
+	if cap(r.ctBuf) < need {
+		r.ctBuf = make([]byte, need)
+	}
+	ct := r.ctBuf[:need]
 	if _, err := io.ReadFull(r.src, ct); err != nil {
 		return 0, errors.New("truncated encrypted chunk")
 	}
@@ -1093,9 +1302,12 @@ func (r *chunkedDecryptReader) Read(p []byte) (int, error) {
 	aad1 = aad0
 	aad1[12] = 1
 
-	plain, err := r.gcm.Open(nil, nonce[:], ct, aad0[:])
+	if cap(r.plainBuf) < need {
+		r.plainBuf = make([]byte, 0, need)
+	}
+	plain, err := r.gcm.Open(r.plainBuf[:0], nonce[:], ct, aad0[:])
 	if err != nil {
-		plain, err = r.gcm.Open(nil, nonce[:], ct, aad1[:])
+		plain, err = r.gcm.Open(r.plainBuf[:0], nonce[:], ct, aad1[:])
 		if err != nil {
 			return 0, errors.New("invalid passphrase or corrupted chunk")
 		}
@@ -1103,7 +1315,7 @@ func (r *chunkedDecryptReader) Read(p []byte) (int, error) {
 	r.chunkIdx++
 	r.plainBuf = plain
 	n := copy(p, r.plainBuf)
-	r.plainBuf = r.plainBuf[n:]
+	r.readOff = n
 	return n, nil
 }
 
@@ -1389,7 +1601,7 @@ func (m *Manager) RunScheduleNow(ctx context.Context, id, actor, source string) 
 	}
 
 	switch taskType {
-	case TaskTypeBackupSite:
+	case TaskTypeBackupSiteConfig, TaskTypeBackupSite:
 		outStr, runErr = m.execBackupSiteTask(ctx, task, actor, source)
 		if runErr != nil {
 			exitCode = 1
@@ -1404,7 +1616,7 @@ func (m *Manager) RunScheduleNow(ctx context.Context, id, actor, source string) 
 		if runErr != nil {
 			exitCode = 1
 		}
-	case TaskTypeCleanLogs:
+	case TaskTypeCleanKeelLogs, TaskTypeCleanLogs:
 		outStr, runErr = m.execCleanLogsTask(ctx, task)
 		if runErr != nil {
 			exitCode = 1
@@ -1642,13 +1854,13 @@ func ValidateScheduleTask(t *model.ScheduleTask) error {
 		if strings.TrimSpace(t.Command) == "" || strings.ContainsAny(t.Command, "\r\n") {
 			return errors.New("single-line command is required for shell tasks")
 		}
-	case TaskTypeBackupSite:
+	case TaskTypeBackupSiteConfig, TaskTypeBackupSite:
 		site := strings.TrimSpace(t.TaskParams["site"])
 		if err := model.ValidateName(site); err != nil {
-			return fmt.Errorf("backup_site requires valid task_params.site: %w", err)
+			return fmt.Errorf("%s requires valid task_params.site: %w", tt, err)
 		}
 		if strings.TrimSpace(t.Command) == "" {
-			t.Command = "keel cron:backup_site:" + site
+			t.Command = "keel cron:" + tt + ":" + site
 		}
 	case TaskTypeBackupDB:
 		connID := strings.TrimSpace(t.TaskParams["conn_id"])
@@ -1683,15 +1895,15 @@ func ValidateScheduleTask(t *model.ScheduleTask) error {
 			}
 			t.Command = method + " " + u
 		}
-	case TaskTypeCleanLogs:
+	case TaskTypeCleanKeelLogs, TaskTypeCleanLogs:
 		if raw := strings.TrimSpace(t.TaskParams["max_age_days"]); raw != "" {
 			days, err := strconv.Atoi(raw)
 			if err != nil || days < 1 || days > 3650 {
-				return errors.New("clean_logs max_age_days must be between 1 and 3650")
+				return fmt.Errorf("%s max_age_days must be between 1 and 3650", tt)
 			}
 		}
 		if strings.TrimSpace(t.Command) == "" {
-			t.Command = "keel cron:clean_logs"
+			t.Command = "keel cron:" + tt
 		}
 	case TaskTypeRenewSSL:
 		if raw := strings.TrimSpace(t.TaskParams["within_days"]); raw != "" {
@@ -1792,15 +2004,16 @@ func (m *Manager) execBackupSiteTask(ctx context.Context, task *model.ScheduleTa
 	list = append([]model.BackupArchive{arch}, list...)
 	_ = m.saveArchiveIndexLocked(list)
 	m.mu.Unlock()
+	summary := fmt.Sprintf("Backed up site config JSON + proxy conf (webroot/DB not included): %s -> %s (%d bytes)", siteName, filename, arch.SizeBytes)
 	_ = m.store.AppendAudit(model.AuditEvent{
 		Actor:   actor,
 		Source:  source,
 		Action:  "backup.site",
 		Target:  siteName,
 		Status:  "ok",
-		Summary: fmt.Sprintf("archived site %s -> %s (%d bytes)", siteName, filename, arch.SizeBytes),
+		Summary: summary,
 	})
-	return fmt.Sprintf("archived site %s -> %s (%d bytes)", siteName, filename, arch.SizeBytes), nil
+	return summary, nil
 }
 
 func (m *Manager) execBackupDBTask(ctx context.Context, task *model.ScheduleTask) (string, error) {
@@ -1897,7 +2110,7 @@ func (m *Manager) execCleanLogsTask(ctx context.Context, task *model.ScheduleTas
 			}
 		}
 	}
-	return fmt.Sprintf("cleaned %d rotated log files (%d bytes freed, max_age_days=%d)", removed, reclaimed, maxAgeDays), nil
+	return fmt.Sprintf("Cleaned Keel rotated logs only (*.1, *.gz, *.old): %d files (%d bytes freed, max_age_days=%d)", removed, reclaimed, maxAgeDays), nil
 }
 
 func (m *Manager) execRenewSSLTask(ctx context.Context, task *model.ScheduleTask) (string, error) {
@@ -2002,4 +2215,297 @@ func firstNonNil(errs ...error) error {
 		}
 	}
 	return nil
+}
+
+// LoadS3Config returns the stored S3 off-site backup config (never includes secret key material).
+func (m *Manager) LoadS3Config() (S3Config, error) {
+	return LoadS3Config(m.store)
+}
+
+// SaveS3Config validates and persists S3 off-site backup config in backup/s3.json.
+func (m *Manager) SaveS3Config(cfg S3Config) (S3Config, error) {
+	return SaveS3Config(m.store, cfg)
+}
+
+func (m *Manager) s3Client(httpClient *http.Client) (*S3Client, S3Config, error) {
+	cfg, err := LoadS3Config(m.store)
+	if err != nil {
+		return nil, S3Config{}, fmt.Errorf("%w: %v", ErrS3NotConfigured, err)
+	}
+	if !cfg.Enabled {
+		return nil, S3Config{}, fmt.Errorf("%w: S3 off-site backup is disabled", ErrS3NotConfigured)
+	}
+	if err := ValidateS3Config(&cfg); err != nil {
+		return nil, S3Config{}, fmt.Errorf("%w: %v", ErrS3NotConfigured, err)
+	}
+	secret, err := m.store.GetSecret(cfg.SecretKeyName)
+	if err != nil || strings.TrimSpace(secret) == "" {
+		return nil, S3Config{}, fmt.Errorf("%w: secret vault entry %q is missing", ErrS3NotConfigured, cfg.SecretKeyName)
+	}
+	cl, err := NewS3Client(cfg, secret, httpClient)
+	if err != nil {
+		return nil, S3Config{}, fmt.Errorf("%w: %v", ErrS3NotConfigured, err)
+	}
+	return cl, cfg, nil
+}
+
+func (m *Manager) maybeAutoUploadS3(arch model.BackupArchive) {
+	cfg, err := LoadS3Config(m.store)
+	if err != nil || !cfg.Enabled || !cfg.AutoUploadS3 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	if _, err := m.UploadArchiveToS3(ctx, arch.ID, nil); err != nil {
+		_ = m.store.AppendAudit(model.AuditEvent{
+			Actor:   "system",
+			Source:  "backup",
+			Action:  "backup.s3_auto_upload",
+			Target:  arch.Filename,
+			Status:  "error",
+			Summary: fmt.Sprintf("auto-upload failed (local archive preserved): %s", err.Error()),
+		})
+	}
+}
+
+// TestS3Connection verifies connectivity and SigV4 credentials via HeadBucket.
+func (m *Manager) TestS3Connection(ctx context.Context, httpClient *http.Client) error {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return err
+	}
+	return cl.TestConnection(ctx)
+}
+
+// UploadArchiveToS3 streams an existing local backup archive to the configured S3 bucket.
+func (m *Manager) UploadArchiveToS3(ctx context.Context, archiveID string, httpClient *http.Client) (S3Object, error) {
+	arch, abs, err := m.findArchive(archiveID)
+	if err != nil {
+		return S3Object{}, err
+	}
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return S3Object{}, err
+	}
+	obj, err := cl.PutFileWithSHA256(ctx, arch.Filename, abs, "application/octet-stream", arch.SHA256)
+	if err != nil {
+		return S3Object{}, err
+	}
+	_ = m.store.AppendAudit(model.AuditEvent{
+		Actor:   "system",
+		Source:  "backup",
+		Action:  "backup.s3_upload",
+		Target:  obj.Key,
+		Status:  "ok",
+		Summary: fmt.Sprintf("uploaded backup archive %s (%d bytes)", arch.Filename, obj.Size),
+	})
+	return obj, nil
+}
+
+// ListS3Archives lists remote objects under the configured S3 prefix.
+func (m *Manager) ListS3Archives(ctx context.Context, httpClient *http.Client) ([]S3Object, error) {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return nil, err
+	}
+	return cl.ListObjectsV2(ctx, "")
+}
+
+// PruneS3Archives retains the newest keep remote archives (falling back to cfg.RetentionCount).
+func (m *Manager) PruneS3Archives(ctx context.Context, keep int, httpClient *http.Client) ([]string, error) {
+	cl, cfg, err := m.s3Client(httpClient)
+	if err != nil {
+		return nil, err
+	}
+	if keep <= 0 {
+		keep = cfg.RetentionCount
+	}
+	return cl.PruneRemoteArchives(ctx, keep)
+}
+
+// DownloadS3Archive streams a remote S3 object under the configured prefix into dst.
+func (m *Manager) DownloadS3Archive(ctx context.Context, key string, dst io.Writer, maxBytes int64, httpClient *http.Client) (int64, error) {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return 0, err
+	}
+	return cl.GetObject(ctx, key, dst, maxBytes)
+}
+
+// DownloadS3ArchiveToFile downloads a remote S3 object into a private temp file under
+// backups/archives/ and returns its path, size, SHA-256 hex digest, and cleanup callback.
+func (m *Manager) DownloadS3ArchiveToFile(ctx context.Context, key string, httpClient *http.Client) (string, int64, string, func(), error) {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+	if _, err := cl.validateObjectKey(key); err != nil {
+		return "", 0, "", nil, err
+	}
+	dirAbs, err := m.store.SafePath("backups/archives")
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+	if err := os.MkdirAll(dirAbs, 0o700); err != nil {
+		return "", 0, "", nil, err
+	}
+	tmp, err := os.CreateTemp(dirAbs, ".s3-dl-*.tmp")
+	if err != nil {
+		return "", 0, "", nil, err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", 0, "", nil, err
+	}
+	h := sha256.New()
+	n, err := cl.GetObject(ctx, key, io.MultiWriter(tmp, h), s3DefaultMaxDownloadBytes)
+	closeErr := tmp.Close()
+	if err != nil || closeErr != nil {
+		cleanup()
+		return "", 0, "", nil, firstNonNil(err, closeErr)
+	}
+	return tmpPath, n, hex.EncodeToString(h.Sum(nil)), cleanup, nil
+}
+
+// DeleteS3Object deletes a remote object under the configured S3 prefix.
+func (m *Manager) DeleteS3Object(ctx context.Context, key string, httpClient *http.Client) error {
+	cl, _, err := m.s3Client(httpClient)
+	if err != nil {
+		return err
+	}
+	return cl.DeleteObject(ctx, key)
+}
+
+// S3RestoreResult describes the outcome of a dry-run or live restore from S3.
+type S3RestoreResult struct {
+	Key           string               `json:"key"`
+	DryRun        bool                 `json:"dry_run"`
+	Encrypted     bool                 `json:"encrypted"`
+	SizeBytes     int64                `json:"size_bytes"`
+	SHA256        string               `json:"sha256"`
+	FileCount     int                  `json:"file_count"`
+	Files         []string             `json:"files,omitempty"`
+	Restored      int                  `json:"restored"`
+	SafetyArchive *model.BackupArchive `json:"safety_archive,omitempty"`
+}
+
+// RestoreFromS3 downloads an archive from S3 into a temporary file, verifies its
+// format and tar entries, and either previews (dryRun=true) or restores it with a
+// pre-restore safety snapshot.
+func (m *Manager) RestoreFromS3(ctx context.Context, key string, dryRun bool) (S3RestoreResult, error) {
+	return m.RestoreFromS3WithOptions(ctx, key, "", dryRun, "system", "s3-restore", nil)
+}
+
+// RestoreFromS3WithOptions is the full form of RestoreFromS3 allowing explicit
+// passphrase, audit attribution, and HTTP client injection for tests.
+func (m *Manager) RestoreFromS3WithOptions(ctx context.Context, key, passphrase string, dryRun bool, author, source string, httpClient *http.Client) (S3RestoreResult, error) {
+	tmpPath, sizeBytes, shaHex, cleanup, err := m.DownloadS3ArchiveToFile(ctx, key, httpClient)
+	if err != nil {
+		return S3RestoreResult{}, err
+	}
+	defer cleanup()
+
+	encrypted, err := detectArchiveFormat(tmpPath)
+	if err != nil {
+		return S3RestoreResult{}, err
+	}
+	effectivePass := strings.TrimSpace(passphrase)
+	if encrypted && effectivePass == "" {
+		effectivePass = m.resolveScheduledPassphrase()
+	}
+	if encrypted && effectivePass == "" {
+		return S3RestoreResult{}, errors.New("encrypted S3 archive requires backup_passphrase secret")
+	}
+
+	base := filepath.Base(key)
+	arch := model.BackupArchive{
+		ID:        "s3:" + base,
+		Filename:  base,
+		SizeBytes: sizeBytes,
+		SHA256:    shaHex,
+		Encrypted: encrypted,
+	}
+
+	if dryRun {
+		r1, close1, err := openArchiveTarGzReader(arch, tmpPath, effectivePass)
+		if err != nil {
+			return S3RestoreResult{}, err
+		}
+		files, valErr := m.validateTarGzStream(r1)
+		close1()
+		if valErr != nil {
+			return S3RestoreResult{}, valErr
+		}
+		return S3RestoreResult{
+			Key:       key,
+			DryRun:    true,
+			Encrypted: encrypted,
+			SizeBytes: sizeBytes,
+			SHA256:    shaHex,
+			FileCount: len(files),
+			Files:     files,
+		}, nil
+	}
+
+	// Single-pass verify + decrypt + gunzip + tar validate + stage to temp dir.
+	staged, files, stageCleanup, err := m.stageValidatedArchive(arch, tmpPath, effectivePass)
+	if err != nil {
+		return S3RestoreResult{}, err
+	}
+	defer stageCleanup()
+
+	res := S3RestoreResult{
+		Key:       key,
+		DryRun:    false,
+		Encrypted: encrypted,
+		SizeBytes: sizeBytes,
+		SHA256:    shaHex,
+		FileCount: len(files),
+		Files:     files,
+	}
+
+	// Safety pre-restore backup runs only after staging passes every check.
+	safety, err := m.RunBackup(effectivePass, "pre-restore", author, source)
+	if err != nil {
+		return res, fmt.Errorf("create safety pre-restore backup: %w", err)
+	}
+	res.SafetyArchive = &safety
+
+	restored, err := m.commitStagedRestore(arch, staged, author, source)
+	res.Restored = restored
+	if err != nil {
+		return res, err
+	}
+	_ = m.store.AppendAudit(model.AuditEvent{
+		Actor:   author,
+		Source:  source,
+		Action:  "backup.s3_restore",
+		Target:  key,
+		Status:  "ok",
+		Summary: fmt.Sprintf("restored %d files from S3 %s (safety backup=%s)", restored, key, safety.Filename),
+	})
+	return res, nil
+}
+
+func detectArchiveFormat(absPath string) (encrypted bool, err error) {
+	f, err := os.Open(absPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var hdr [8]byte
+	n, err := io.ReadFull(f, hdr[:])
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, errors.New("downloaded S3 archive is empty or unreadable")
+	}
+	if n >= 8 && (string(hdr[:8]) == encMagicV2 || string(hdr[:8]) == encMagicV1) {
+		return true, nil
+	}
+	if n >= 2 && hdr[0] == 0x1f && hdr[1] == 0x8b {
+		return false, nil
+	}
+	return false, errors.New("unsupported S3 archive format (expected gzip .tar.gz or KEELENC1/KEELENC2 .kenc)")
 }

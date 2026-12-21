@@ -1,4 +1,4 @@
-// View 6: Containers & Compose — Stacks (split YAML + hidden-input .env), Containers, Images, Volumes, Networks, docker run converter.
+// View 6: Containers & Compose - De-boxed header, underline tabs, live stats, editable .env, and structured inspect.
 
 import { keelAPI } from '../api.js';
 import {
@@ -6,37 +6,87 @@ import {
   asArray,
   openModal,
   openDrawer,
+  formModal,
   confirmDialog,
   toast,
   withBusy,
+  copyBtn,
+  bindCopyHandlers,
   formatBytes,
   badgeForStatus,
 } from '../core/dom.js';
+import { syncTabParam } from '../core/router.js';
 import { renderDiff, renderCommands, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
-import { cardHead, tabsBar, emptyState, splitEnvText } from '../core/widgets.js';
+import { cardHead, emptyState, splitEnvText } from '../core/widgets.js';
+
+function renderStructuredInspect(data, t) {
+  const obj = Array.isArray(data) ? data[0] : data;
+  if (!obj || typeof obj !== 'object') {
+    return `<pre class="code-block">${esc(typeof data === 'string' ? data : JSON.stringify(data, null, 2))}</pre>`;
+  }
+  const cfg = obj.Config || {};
+  const state = obj.State || {};
+  const hostCfg = obj.HostConfig || {};
+  const netSettings = obj.NetworkSettings || {};
+  const mounts = asArray(obj.Mounts).map((m) => `${m.Source || m.Name || ''} -> ${m.Destination || ''}`).filter(Boolean);
+  const netNames = Object.keys(netSettings.Networks || {});
+  const envCount = asArray(cfg.Env).length;
+  const rows = [
+    ['ID', String(obj.Id || '').slice(0, 12)],
+    [t('docker.containerColName'), String(obj.Name || '').replace(/^\//, '')],
+    [t('docker.containerColImage'), cfg.Image || obj.Image || '-'],
+    [t('docker.containerColState'), state.Status || '-'],
+    [t('docker.imageColCreated'), obj.Created || '-'],
+    [t('docker.networkColName'), netNames.join(', ') || hostCfg.NetworkMode || '-'],
+    [t('docker.volumeColMount'), mounts.join('\n') || '-'],
+    [t('docker.stackEnv'), String(envCount)],
+  ];
+  return `<div class="stack-v">
+    <div class="table-wrap"><table class="responsive-table">
+      <tbody>${rows
+        .map(([k, v]) => `<tr><td class="text-xs muted fw-500 nowrap">${esc(k)}</td><td class="mono text-xs col-full">${esc(v || '-')}</td></tr>`)
+        .join('')}</tbody>
+    </table></div>
+    <details>
+      <summary class="summary-btn">${esc(t('common.viewRaw'))}</summary>
+      <pre class="code-block mt-sm">${esc(JSON.stringify(data, null, 2))}</pre>
+    </details>
+  </div>`;
+}
 
 export async function mount(el, ctx) {
   const t = ctx.t;
   const allowed = ['stacks', 'containers', 'images', 'volumes', 'networks', 'import'];
   let tab = allowed.includes(ctx.route.params?.tab) ? ctx.route.params.tab : 'stacks';
+  const tabs = [
+    { id: 'stacks', label: t('tabStacks'), icon: 'stacks' },
+    { id: 'containers', label: t('tabContainers'), icon: 'services' },
+    { id: 'images', label: t('tabImages'), icon: 'download' },
+    { id: 'volumes', label: t('tabVolumes'), icon: 'files' },
+    { id: 'networks', label: t('tabNetworks'), icon: 'topology' },
+    { id: 'import', label: t('tabImportRun'), icon: 'code' },
+  ];
 
   const render = async () => {
-    el.innerHTML = `<div class="card">
-      ${tabsBar(
-        [
-          { id: 'stacks', label: t('tabStacks'), icon: 'stacks' },
-          { id: 'containers', label: t('tabContainers'), icon: 'services' },
-          { id: 'images', label: t('tabImages'), icon: 'download' },
-          { id: 'volumes', label: t('tabVolumes'), icon: 'files' },
-          { id: 'networks', label: t('tabNetworks'), icon: 'topology' },
-          { id: 'import', label: t('tabImportRun'), icon: 'code' },
-        ],
-        tab,
-        'docker-tabs'
-      )}
+    syncTabParam(tab);
+    el.innerHTML = `
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">${esc(t('containersTitle'))}</h1>
+          <p class="page-subtitle">${esc(t('pageSub_containers'))}</p>
+        </div>
+        <div class="page-actions" id="docker-page-actions"></div>
+      </div>
+      <div class="tabs-underline" role="tablist" id="docker-tabs">
+        ${tabs
+          .map(
+            (tb) => `<button type="button" class="tab-btn${tb.id === tab ? ' active' : ''}" role="tab" aria-selected="${tb.id === tab ? 'true' : 'false'}" data-tab="${esc(tb.id)}">${icon(tb.icon, 14)}<span>${esc(tb.label)}</span></button>`
+          )
+          .join('')}
+      </div>
       <div id="docker-body"></div>
-    </div>`;
+    `;
     el.querySelectorAll('#docker-tabs .tab-btn').forEach((b) =>
       b.addEventListener('click', () => {
         tab = b.dataset.tab;
@@ -44,12 +94,13 @@ export async function mount(el, ctx) {
       })
     );
     const body = el.querySelector('#docker-body');
-    if (tab === 'containers') await renderContainers(body, ctx, render);
-    else if (tab === 'images') await renderImages(body, ctx, render);
-    else if (tab === 'volumes') await renderVolumes(body, ctx, render);
-    else if (tab === 'networks') await renderNetworks(body, ctx, render);
-    else if (tab === 'import') renderConvertRun(body, ctx);
-    else await renderStacks(body, ctx, render);
+    const actionsEl = el.querySelector('#docker-page-actions');
+    if (tab === 'containers') await renderContainers(body, actionsEl, ctx, render);
+    else if (tab === 'images') await renderImages(body, actionsEl, ctx, render);
+    else if (tab === 'volumes') await renderVolumes(body, actionsEl, ctx, render);
+    else if (tab === 'networks') await renderNetworks(body, actionsEl, ctx, render);
+    else if (tab === 'import') renderConvertRun(body, actionsEl, ctx);
+    else await renderStacks(body, actionsEl, ctx, render);
   };
 
   await render();
@@ -69,21 +120,21 @@ function openStackEditor(existing, ctx, initialYAML = '', initialEnv = {}, onSav
   let rowSeq = envRows.length + 1;
 
   openDrawer({
-    title: existing ? `${t('edit')}: ${s.name}` : t('quickNewStack'),
+    title: existing ? `${t('docker.stackEdit')}: ${s.name}` : t('docker.stackCreate'),
     size: 'xl',
     bodyHTML: `
-      <div class="form-row">
-        <div class="field"><label for="st-name">Stack ID</label><input class="input mono" id="st-name" value="${esc(s.name)}" ${existing ? 'readonly' : ''} placeholder="myapp" /></div>
-        <div class="field"><label for="st-desc">Description</label><input class="input" id="st-desc" value="${esc(s.description || '')}" /></div>
+      <div class="form-grid">
+        <div class="field"><label for="st-name">${esc(t('docker.stackName'))}</label><input class="input mono" id="st-name" value="${esc(s.name)}" ${existing ? 'readonly' : ''} placeholder="myapp" /></div>
+        <div class="field"><label for="st-desc">${esc(t('common.summary'))}</label><input class="input" id="st-desc" value="${esc(s.description || '')}" /></div>
       </div>
       <div class="editor-split">
         <div class="field">
-          <label for="st-yaml">compose.yaml</label>
+          <label for="st-yaml">${esc(t('docker.stackCompose'))}</label>
           <textarea class="textarea ta-lg" id="st-yaml">${esc(s.compose_yaml)}</textarea>
         </div>
         <div class="stack-v gap-sm">
           <div class="row-between">
-            <label class="text-xs bold muted">.env</label>
+            <label class="text-xs bold muted">${esc(t('docker.stackEnv'))}</label>
             <div class="row gap-xs">
               <button type="button" class="btn btn-sm btn-ghost" id="env-paste">${esc(t('envBulkPaste'))}</button>
               <button type="button" class="btn btn-sm" id="env-add">${icon('plus', 12)}<span>${esc(t('envAddRow'))}</span></button>
@@ -96,22 +147,22 @@ function openStackEditor(existing, ctx, initialYAML = '', initialEnv = {}, onSav
     `,
     footerHTML: `
       <button type="button" class="btn" id="st-prev-btn">${esc(t('previewDiff'))}</button>
-      <button type="button" class="btn btn-primary" id="st-save-btn">${esc(t('save'))}</button>
+      <button type="button" class="btn btn-primary" id="st-save-btn">${esc(t('common.save'))}</button>
     `,
     onMount: (root, close) => {
       const rowsEl = root.querySelector('#env-rows');
       const paintRows = () => {
         if (envRows.length === 0) {
-          rowsEl.innerHTML = `<div class="text-xs subtle">-</div>`;
+          rowsEl.innerHTML = `<div class="text-xs subtle">${esc(t('stacksNoEnv'))}</div>`;
           return;
         }
         rowsEl.innerHTML = envRows
           .map(
             (r) => `<div class="env-row" data-eid="${r.id}">
               <input class="input mono text-xs" data-ek placeholder="KEY" value="${esc(r.k)}" />
-              <input class="input mono text-xs" data-ev type="${r.reveal ? 'text' : 'password'}" placeholder="value" value="${esc(r.v)}" autocomplete="off" />
-              <button type="button" class="btn btn-ghost btn-icon sm" data-eye aria-label="Reveal">${icon(r.reveal ? 'eyeOff' : 'eye', 14)}</button>
-              <button type="button" class="btn btn-ghost btn-icon sm" data-rm aria-label="Remove">${icon('trash', 14)}</button>
+              <input class="input mono text-xs" data-ev type="${r.reveal ? 'text' : 'password'}" placeholder="VALUE" value="${esc(r.v)}" autocomplete="off" />
+              <button type="button" class="btn btn-ghost btn-icon sm" data-eye aria-label="${esc(t('common.details'))}">${icon(r.reveal ? 'eyeOff' : 'eye', 14)}</button>
+              <button type="button" class="btn btn-ghost btn-icon sm" data-rm aria-label="${esc(t('common.delete'))}">${icon('trash', 14)}</button>
             </div>`
           )
           .join('');
@@ -151,7 +202,7 @@ function openStackEditor(existing, ctx, initialYAML = '', initialEnv = {}, onSav
           title: t('envBulkPaste'),
           size: 'sm',
           bodyHTML: `<textarea class="textarea ta-md" id="bulk-env-ta" placeholder="KEY=VALUE"></textarea>`,
-          footerHTML: `<button type="button" class="btn btn-primary" id="bulk-env-ok">${esc(t('apply'))}</button>`,
+          footerHTML: `<button type="button" class="btn btn-primary" id="bulk-env-ok">${esc(t('common.apply'))}</button>`,
           onMount: (mRoot, mClose) => {
             mRoot.querySelector('#bulk-env-ok')?.addEventListener('click', () => {
               const parsed = splitEnvText(mRoot.querySelector('#bulk-env-ta').value);
@@ -183,7 +234,7 @@ function openStackEditor(existing, ctx, initialYAML = '', initialEnv = {}, onSav
           try {
             const payload = readForm();
             await keelAPI.saveStack(payload, Boolean(existing));
-            toast(payload.name, 'ok');
+            toast(t('common.saved'), 'ok');
             close();
             if (onSaved) onSaved(); else ctx.refresh();
           } catch (err) { toast(err.message, 'error'); }
@@ -195,65 +246,56 @@ function openStackEditor(existing, ctx, initialYAML = '', initialEnv = {}, onSav
   });
 }
 
-async function renderStacks(body, ctx, reload) {
+async function renderStacks(body, actionsEl, ctx, reload) {
   const t = ctx.t;
   const stacks = asArray(await keelAPI.stacks(ctx.scope.signal));
-  body.innerHTML = `
-    ${cardHead({
-      title: t('containersTitle'),
-      subtitle: t('containersSub'),
-      actionsHTML: `
-        <button type="button" class="btn btn-sm" id="btn-go-import">${icon('code', 13)}<span>${esc(t('tabImportRun'))}</span></button>
-        <button type="button" class="btn btn-primary btn-sm" id="btn-new-stack">${icon('plus', 13)}<span>${esc(t('quickNewStack'))}</span></button>
-      `,
-    })}
-    <div class="card-body">
-      ${
-        stacks.length === 0
-          ? emptyState({ iconName: 'stacks', title: t('stacksEmpty'), ctaLabel: t('quickNewStack'), ctaAttr: 'id="empty-new-stack"' })
-          : `<div class="stack-list">${stacks
-              .map((st) => {
-                const envKeys = Object.keys(st.env || {});
-                const envChips =
-                  envKeys.length === 0
-                    ? `<span>${esc(t('stacksNoEnv'))}</span>`
-                    : `${envKeys.slice(0, 4).map((k) => `<span class="badge mono">${esc(k)}=***</span>`).join('')}${envKeys.length > 4 ? `<span class="badge">${esc(t('stacksEnvKeys', { n: envKeys.length }))}</span>` : ''}`;
-                return `<div class="stack-row">
-                  <div class="stack-row-main">
-                    <div class="stack-icon">${icon('stacks', 16)}</div>
-                    <div class="stack-meta">
-                      <div class="stack-title-row">
-                        <strong class="mono">${esc(st.name)}</strong>
-                        ${badgeForStatus(st.status)}
-                        ${st.drifted ? '<span class="badge warn">DRIFT</span>' : ''}
-                        <span class="badge mono">${esc(st.compose_engine || 'compose')}</span>
-                      </div>
-                      ${st.description ? `<div class="stack-desc">${esc(st.description)}</div>` : ''}
-                      <div class="stack-env-strip">${envChips}</div>
-                    </div>
-                  </div>
-                  <div class="stack-row-actions">
-                    <div class="seg-group" role="group" aria-label="${esc(st.name)}">
-                      <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="up">Up</button>
-                      <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="restart">Restart</button>
-                      <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="down">Down</button>
-                    </div>
-                    <button type="button" class="btn btn-sm" data-edit-st="${esc(st.name)}">${esc(t('edit'))}</button>
-                    <button type="button" class="btn btn-sm" data-env-st="${esc(st.name)}">.env</button>
-                    <button type="button" class="btn btn-sm" data-log-st="${esc(st.name)}">${esc(t('nav_logs'))}</button>
-                    ${st.drifted ? `<button type="button" class="btn btn-sm btn-primary" data-adopt-st="${esc(st.name)}">${esc(t('adoptDrift'))}</button>` : ''}
-                    <button type="button" class="btn btn-sm btn-danger" data-del-st="${esc(st.name)}">${esc(t('delete'))}</button>
-                  </div>
-                </div>`;
-              })
-              .join('')}</div>`
-      }
-    </div>
-  `;
+  if (actionsEl) {
+    actionsEl.innerHTML = `<button type="button" class="btn btn-primary btn-sm" id="btn-new-stack">${icon('plus', 13)}<span>${esc(t('docker.stackCreate'))}</span></button>`;
+  }
 
-  body.querySelector('#btn-new-stack')?.addEventListener('click', () => openStackEditor(null, ctx, '', {}, reload));
+  body.innerHTML = stacks.length === 0
+    ? `<div class="card">${emptyState({ iconName: 'stacks', title: t('stacksEmpty'), ctaLabel: t('docker.stackCreate'), ctaAttr: 'id="empty-new-stack"' })}</div>`
+    : `<div class="stack-list">${stacks
+        .map((st) => {
+          const envKeys = Object.keys(st.env || {});
+          const envChips =
+            envKeys.length === 0
+              ? `<span>${esc(t('stacksNoEnv'))}</span>`
+              : `${envKeys.slice(0, 4).map((k) => `<span class="badge mono">${esc(k)}=***</span>`).join('')}${envKeys.length > 4 ? `<span class="badge">${esc(t('stacksEnvKeys', { n: envKeys.length }))}</span>` : ''}`;
+          return `<div class="stack-row">
+            <div class="stack-row-main">
+              <div class="stack-icon">${icon('stacks', 16)}</div>
+              <div class="stack-meta">
+                <div class="stack-title-row">
+                  <strong class="mono">${esc(st.name)}</strong>
+                  ${badgeForStatus(st.status)}
+                  ${st.drifted ? `<span class="badge warn">${esc(t('status.drifted'))}</span>` : ''}
+                  <span class="badge mono">${esc(st.compose_engine || 'compose')}</span>
+                </div>
+                ${st.description ? `<div class="stack-desc">${esc(st.description)}</div>` : ''}
+                <div class="stack-env-strip">${envChips}</div>
+              </div>
+            </div>
+            <div class="stack-row-actions">
+              <div class="seg-group" role="group" aria-label="${esc(st.name)}">
+                <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="up">${esc(t('docker.stackUp'))}</button>
+                <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="restart">${esc(t('docker.stackRestart'))}</button>
+                <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="down">${esc(t('docker.stackDown'))}</button>
+              </div>
+              <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="pull">${esc(t('docker.stackPull'))}</button>
+              <button type="button" class="btn btn-sm" data-act-st="${esc(st.name)}" data-act="validate">${esc(t('docker.stackValidate'))}</button>
+              <button type="button" class="btn btn-sm" data-edit-st="${esc(st.name)}">${esc(t('common.edit'))}</button>
+              <button type="button" class="btn btn-sm" data-env-st="${esc(st.name)}">.env</button>
+              <button type="button" class="btn btn-sm" data-log-st="${esc(st.name)}">${esc(t('docker.stackLogs'))}</button>
+              ${st.drifted ? `<button type="button" class="btn btn-sm btn-primary" data-adopt-st="${esc(st.name)}">${esc(t('docker.stackAdopt'))}</button>` : ''}
+              <button type="button" class="btn btn-sm btn-danger" data-del-st="${esc(st.name)}">${esc(t('docker.stackDelete'))}</button>
+            </div>
+          </div>`;
+        })
+        .join('')}</div>`;
+
+  actionsEl?.querySelector('#btn-new-stack')?.addEventListener('click', () => openStackEditor(null, ctx, '', {}, reload));
   body.querySelector('#empty-new-stack')?.addEventListener('click', () => openStackEditor(null, ctx, '', {}, reload));
-  body.querySelector('#btn-go-import')?.addEventListener('click', () => ctx.navigate('containers', { params: { tab: 'import' } }));
   body.querySelectorAll('[data-edit-st]').forEach((b) =>
     b.addEventListener('click', () => openStackEditor(stacks.find((s) => s.name === b.dataset.editSt), ctx, '', {}, reload))
   );
@@ -263,10 +305,37 @@ async function renderStacks(body, ctx, reload) {
   body.querySelectorAll('[data-env-st]').forEach((b) =>
     b.addEventListener('click', () =>
       withBusy(b, async () => {
+        const st = stacks.find((s) => s.name === b.dataset.envSt);
+        if (!st) return;
         try {
-          const env = await keelAPI.stackEnv(b.dataset.envSt);
-          const text = Object.entries(env || {}).map(([k, v]) => `${k}=${v}`).join('\n') || '-';
-          openModal({ title: `${b.dataset.envSt} .env`, size: 'sm', bodyHTML: `<pre class="code-block">${esc(text)}</pre>` });
+          const env = await keelAPI.stackEnv(st.name);
+          const text = Object.entries(env || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+          formModal({
+            title: `${st.name} - ${t('docker.stackEnvEdit')}`,
+            size: 'md',
+            submitLabel: t('docker.stackEnvSave'),
+            cancelLabel: t('common.cancel'),
+            bodyHTML: `<div class="stack-v gap-sm">
+              <div class="row-between">
+                <span class="text-xs muted">KEY=VALUE</span>
+                ${copyBtn(() => text, t('common.copy'))}
+              </div>
+              <textarea class="textarea ta-md mono" name="env_text" id="env-edit-ta" placeholder="KEY=VALUE">${esc(text)}</textarea>
+            </div>`,
+            onSubmit: async ({ values }) => {
+              const parsed = splitEnvText(values.env_text || '');
+              await keelAPI.saveStack({
+                name: st.name,
+                description: st.description || '',
+                compose_yaml: st.compose_yaml,
+                env: parsed,
+                enabled: st.enabled !== false,
+                auto_restart: st.auto_restart !== false,
+              }, true);
+              toast(t('docker.stackEnvSaved'), 'ok');
+              reload();
+            },
+          });
         } catch (err) { toast(err.message, 'error'); }
       })
     )
@@ -286,7 +355,7 @@ async function renderStacks(body, ctx, reload) {
           const res = await keelAPI.stackAction(b.dataset.actSt, b.dataset.act);
           openDrawer({
             title: `${b.dataset.actSt} (${b.dataset.act})`,
-            bodyHTML: `<div class="stack-v">${res.command ? renderCommands([res.command]) : ''}<pre class="code-block">${esc(res.output || 'OK')}</pre></div>`,
+            bodyHTML: `<div class="stack-v">${res.command ? renderCommands([res.command]) : ''}<pre class="code-block">${esc(res.output || t('status.ok'))}</pre></div>`,
           });
         } catch (err) { toast(err.message, 'error'); }
       })
@@ -298,105 +367,166 @@ async function renderStacks(body, ctx, reload) {
       const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name }), message: t('confirmDeleteReversible'), danger: true });
       if (!ok) return;
       withBusy(b, async () => {
-        try { await keelAPI.deleteStack(name); toast(name, 'ok'); reload(); }
+        try { await keelAPI.deleteStack(name); toast(t('common.deleted'), 'ok'); reload(); }
         catch (err) { toast(err.message, 'error'); }
       });
     })
   );
 }
 
-async function renderContainers(body, ctx, reload) {
+async function renderContainers(body, actionsEl, ctx, reload) {
   const t = ctx.t;
-  const [listResp, df] = await Promise.all([
+  const [listResp, df, statsResp] = await Promise.all([
     keelAPI.dockerContainers(true, ctx.scope.signal).catch(() => []),
     keelAPI.dockerDF(ctx.scope.signal).catch(() => null),
+    keelAPI.dockerStats(ctx.scope.signal).catch(() => []),
   ]);
   const list = asArray(listResp);
-  body.innerHTML = `
-    ${cardHead({
-      title: t('tabContainers'),
-      subtitle: df ? `Images ${formatBytes(df.images_bytes || 0)} · Containers ${formatBytes(df.containers_bytes || 0)} · Volumes ${formatBytes(df.volumes_bytes || 0)}` : '',
-      actionsHTML: `<button type="button" class="btn btn-sm btn-danger" id="dk-prune">${esc(t('dockerPrune'))}</button>`,
-    })}
+  const statsMap = new Map();
+  for (const st of asArray(statsResp)) {
+    if (st?.id) statsMap.set(st.id, st);
+    if (st?.name) statsMap.set(st.name, st);
+  }
+
+  if (actionsEl) {
+    actionsEl.innerHTML = `<button type="button" class="btn btn-sm btn-danger" id="dk-prune">${esc(t('dockerPrune'))}</button>`;
+  }
+
+  const dfSubtitle = df
+    ? t('docker.dfSummary', {
+        images: df.images_size || '0 B',
+        containers: df.containers_size || '0 B',
+        volumes: df.volumes_size || '0 B',
+      })
+    : '';
+
+  body.innerHTML = `<div class="card">
+    ${dfSubtitle ? cardHead({ title: t('tabContainers'), subtitle: dfSubtitle }) : ''}
     <div class="table-wrap is-cards">
       <table class="responsive-table">
-        <thead><tr><th>Name</th><th>Image</th><th>State</th><th>Ports</th><th></th></tr></thead>
+        <thead><tr>
+          <th>${esc(t('docker.containerColName'))}</th>
+          <th>${esc(t('docker.containerColImage'))}</th>
+          <th>${esc(t('docker.containerColState'))}</th>
+          <th>${esc(t('docker.containerColCPU'))}</th>
+          <th>${esc(t('docker.containerColMem'))}</th>
+          <th>${esc(t('docker.containerColPorts'))}</th>
+          <th>${esc(t('common.actions'))}</th>
+        </tr></thead>
         <tbody>
           ${
             list.length === 0
-              ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'containers', title: t('dockerOfflineEmpty') })}</td></tr>`
+              ? `<tr><td colspan="7" class="empty-cell">${emptyState({ iconName: 'containers', title: t('dockerOfflineEmpty') })}</td></tr>`
               : list
-                  .map(
-                    (c) => `<tr>
+                  .map((c) => {
+                    const st = statsMap.get(c.id) || statsMap.get(c.name) || c;
+                    const cpuText = typeof st.cpu_percent === 'number' && st.cpu_percent > 0 ? `${st.cpu_percent.toFixed(1)}%` : '-';
+                    const memText = st.mem_used_bytes ? formatBytes(st.mem_used_bytes) : '-';
+                    const portsText = asArray(c.ports).join(', ') || '-';
+                    const isPaused = String(c.state || '').toLowerCase() === 'paused';
+                    return `<tr>
                       <td class="col-primary mono fw-500">${esc(c.name || String(c.id || '').slice(0, 12))}</td>
-                      <td class="mono text-xs truncate max-w-220" data-label="Image">${esc(c.image)}</td>
-                      <td data-label="State">${badgeForStatus(c.state || c.status)}</td>
-                      <td class="mono text-xs" data-label="Ports">${esc(c.ports || '-')}</td>
+                      <td class="mono text-xs truncate max-w-220" data-label="${esc(t('docker.containerColImage'))}">${esc(c.image)}</td>
+                      <td data-label="${esc(t('docker.containerColState'))}">${badgeForStatus(c.state || c.status)}</td>
+                      <td class="num text-xs" data-label="${esc(t('docker.containerColCPU'))}">${esc(cpuText)}</td>
+                      <td class="num text-xs" data-label="${esc(t('docker.containerColMem'))}">${esc(memText)}</td>
+                      <td class="mono text-xs" data-label="${esc(t('docker.containerColPorts'))}">${esc(portsText)}</td>
                       <td class="col-actions"><div class="table-actions">
-                        <button type="button" class="btn btn-sm" data-cact="start" data-cid="${esc(c.id)}">${esc(t('svcStart'))}</button>
-                        <button type="button" class="btn btn-sm" data-cact="restart" data-cid="${esc(c.id)}">${esc(t('svcRestart'))}</button>
-                        <button type="button" class="btn btn-sm" data-cact="stop" data-cid="${esc(c.id)}">${esc(t('svcStop'))}</button>
-                        <button type="button" class="btn btn-sm btn-ghost" data-cinsp="${esc(c.id)}">Inspect</button>
+                        <button type="button" class="btn btn-sm" data-cact="start" data-cid="${esc(c.id)}">${esc(t('docker.containerStart'))}</button>
+                        <button type="button" class="btn btn-sm" data-cact="restart" data-cid="${esc(c.id)}">${esc(t('docker.containerRestart'))}</button>
+                        <button type="button" class="btn btn-sm" data-cact="${isPaused ? 'unpause' : 'pause'}" data-cid="${esc(c.id)}">${esc(isPaused ? t('docker.containerUnpause') : t('docker.containerPause'))}</button>
+                        <button type="button" class="btn btn-sm" data-cact="stop" data-cid="${esc(c.id)}">${esc(t('docker.containerStop'))}</button>
+                        <button type="button" class="btn btn-sm" data-clog="${esc(c.id)}">${esc(t('docker.containerLogs'))}</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-cinsp="${esc(c.id)}">${esc(t('docker.containerInspect'))}</button>
+                        <button type="button" class="btn btn-sm btn-danger" data-crm="${esc(c.id)}" data-cname="${esc(c.name || String(c.id || '').slice(0, 12))}">${esc(t('docker.containerRemove'))}</button>
                       </div></td>
-                    </tr>`
-                  )
+                    </tr>`;
+                  })
                   .join('')
           }
         </tbody>
       </table>
     </div>
-  `;
+  </div>`;
 
-  body.querySelector('#dk-prune')?.addEventListener('click', async (e) => {
-    const ok = await confirmDialog({ title: t('dockerPrune'), message: t('confirmDeleteIrreversible'), danger: true });
+  actionsEl?.querySelector('#dk-prune')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const ok = await confirmDialog({ title: t('dockerPrune'), message: t('docker.pruneConfirm'), danger: true });
     if (!ok) return;
-    withBusy(e.currentTarget, async () => {
-      try { await keelAPI.dockerPrune('all'); toast('OK', 'ok'); reload(); }
+    withBusy(btn, async () => {
+      try { await keelAPI.dockerPrune('all'); toast(t('docker.prunedOk'), 'ok'); reload(); }
       catch (err) { toast(err.message, 'error'); }
     });
   });
+  body.querySelectorAll('[data-clog]').forEach((b) =>
+    b.addEventListener('click', () => ctx.navigate('logs', { params: { source: `container:${b.dataset.clog}` } }))
+  );
   body.querySelectorAll('[data-cact]').forEach((b) =>
     b.addEventListener('click', () =>
       withBusy(b, async () => {
-        try { await keelAPI.dockerContainerAction(b.dataset.cid, b.dataset.cact); toast('OK', 'ok'); reload(); }
+        try { await keelAPI.dockerContainerAction(b.dataset.cid, b.dataset.cact); toast(t('status.ok'), 'ok'); reload(); }
         catch (err) { toast(err.message, 'error'); }
       })
     )
+  );
+  body.querySelectorAll('[data-crm]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      const ok = await confirmDialog({
+        title: t('docker.containerRemove'),
+        message: t('docker.containerRemoveConfirm', { name: b.dataset.cname }),
+        danger: true,
+      });
+      if (!ok) return;
+      withBusy(b, async () => {
+        try { await keelAPI.dockerContainerAction(b.dataset.crm, 'remove'); toast(t('common.deleted'), 'ok'); reload(); }
+        catch (err) { toast(err.message, 'error'); }
+      });
+    })
   );
   body.querySelectorAll('[data-cinsp]').forEach((b) =>
     b.addEventListener('click', () =>
       withBusy(b, async () => {
         try {
           const data = await keelAPI.dockerContainerInspect(b.dataset.cinsp);
-          openDrawer({ title: b.dataset.cinsp.slice(0, 12), size: 'lg', bodyHTML: `<pre class="code-block">${esc(JSON.stringify(data, null, 2))}</pre>` });
+          openDrawer({ title: `${t('docker.containerInspect')}: ${b.dataset.cinsp.slice(0, 12)}`, size: 'lg', bodyHTML: renderStructuredInspect(data, t) });
         } catch (err) { toast(err.message, 'error'); }
       })
     )
   );
 }
 
-async function renderImages(body, ctx, reload) {
+async function renderImages(body, actionsEl, ctx, reload) {
   const t = ctx.t;
   const list = asArray(await keelAPI.dockerImages(ctx.scope.signal).catch(() => []));
-  body.innerHTML = `
-    ${cardHead({
-      title: t('tabImages'),
-      actionsHTML: `<input class="input toolbar-search mono" id="img-ref" placeholder="nginx:alpine" /><button type="button" class="btn btn-primary btn-sm" id="img-pull">${icon('download', 13)}<span>Pull</span></button>`,
-    })}
+  if (actionsEl) {
+    actionsEl.innerHTML = `<div class="toolbar-inline">
+      <input class="input toolbar-search mono" id="img-ref" placeholder="${esc(t('docker.imagePullRef'))}" aria-label="${esc(t('docker.imagePullRef'))}" />
+      <button type="button" class="btn btn-primary btn-sm" id="img-pull">${icon('download', 13)}<span>${esc(t('docker.imagePull'))}</span></button>
+    </div>`;
+  }
+
+  body.innerHTML = `<div class="card">
     <div class="table-wrap is-cards">
       <table class="responsive-table">
-        <thead><tr><th>Repository:Tag</th><th>ID</th><th>Size</th><th></th></tr></thead>
+        <thead><tr>
+          <th>${esc(t('docker.imageColTag'))}</th>
+          <th>${esc(t('docker.imageColID'))}</th>
+          <th>${esc(t('docker.imageColSize'))}</th>
+          <th>${esc(t('docker.imageColCreated'))}</th>
+          <th>${esc(t('common.actions'))}</th>
+        </tr></thead>
         <tbody>
           ${
             list.length === 0
-              ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'download', title: t('dockerOfflineEmpty') })}</td></tr>`
+              ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'download', title: t('dockerOfflineEmpty') })}</td></tr>`
               : list
                   .map(
                     (img) => `<tr>
                       <td class="col-primary mono fw-500">${esc(img.repository || img.repo_tags?.[0] || '-')}${img.tag ? ':' + esc(img.tag) : ''}</td>
-                      <td class="mono text-xs" data-label="ID">${esc(String(img.id || '').slice(0, 12))}</td>
-                      <td class="num text-xs" data-label="Size">${formatBytes(img.size_bytes || img.size || 0)}</td>
-                      <td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-irm="${esc(img.id)}">${esc(t('delete'))}</button></td>
+                      <td class="mono text-xs" data-label="${esc(t('docker.imageColID'))}">${esc(String(img.id || '').slice(0, 12))}</td>
+                      <td class="num text-xs" data-label="${esc(t('docker.imageColSize'))}">${esc(img.size || '-')}</td>
+                      <td class="text-xs muted" data-label="${esc(t('docker.imageColCreated'))}">${esc(img.created_at || '-')}</td>
+                      <td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-irm="${esc(img.id)}">${esc(t('docker.imageRemove'))}</button></td>
                     </tr>`
                   )
                   .join('')
@@ -404,9 +534,9 @@ async function renderImages(body, ctx, reload) {
         </tbody>
       </table>
     </div>
-  `;
-  body.querySelector('#img-pull')?.addEventListener('click', (e) => {
-    const ref = body.querySelector('#img-ref').value.trim();
+  </div>`;
+  actionsEl?.querySelector('#img-pull')?.addEventListener('click', (e) => {
+    const ref = actionsEl.querySelector('#img-ref').value.trim();
     if (!ref) return;
     withBusy(e.currentTarget, async () => {
       try { await keelAPI.dockerPullImage(ref); toast(ref, 'ok'); reload(); }
@@ -418,43 +548,51 @@ async function renderImages(body, ctx, reload) {
       const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name: b.dataset.irm.slice(0, 12) }), message: t('confirmDeleteIrreversible'), danger: true });
       if (!ok) return;
       withBusy(b, async () => {
-        try { await keelAPI.dockerRemoveImage(b.dataset.irm, false); toast('OK', 'ok'); reload(); }
+        try { await keelAPI.dockerRemoveImage(b.dataset.irm, false); toast(t('common.deleted'), 'ok'); reload(); }
         catch (err) { toast(err.message, 'error'); }
       });
     })
   );
 }
 
-async function renderVolumes(body, ctx, reload) {
+async function renderVolumes(body, actionsEl, ctx, reload) {
   const t = ctx.t;
   const list = asArray(await keelAPI.dockerVolumes(ctx.scope.signal).catch(() => []));
-  body.innerHTML = `
-    ${cardHead({
-      title: t('tabVolumes'),
-      actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="vol-create">${icon('plus', 13)}<span>${esc(t('dockerCreateVolume'))}</span></button>`,
-    })}
+  if (actionsEl) {
+    actionsEl.innerHTML = `<button type="button" class="btn btn-primary btn-sm" id="vol-create">${icon('plus', 13)}<span>${esc(t('docker.volumeCreate'))}</span></button>`;
+  }
+
+  body.innerHTML = `<div class="card">
     <div class="table-wrap is-cards"><table class="responsive-table">
-      <thead><tr><th>Name</th><th>Driver</th><th>Mountpoint</th><th></th></tr></thead>
+      <thead><tr>
+        <th>${esc(t('docker.volumeColName'))}</th>
+        <th>${esc(t('docker.volumeColDriver'))}</th>
+        <th>${esc(t('docker.volumeColMount'))}</th>
+        <th>${esc(t('common.actions'))}</th>
+      </tr></thead>
       <tbody>${
         list.length === 0
           ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'files', title: t('dockerOfflineEmpty') })}</td></tr>`
-          : list.map((v) => `<tr><td class="col-primary mono fw-500">${esc(v.name)}</td><td class="mono text-xs" data-label="Driver">${esc(v.driver || 'local')}</td><td class="mono text-xs truncate max-w-220" data-label="Mount">${esc(v.mountpoint || '-')}</td><td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-vrm="${esc(v.name)}">${esc(t('delete'))}</button></td></tr>`).join('')
+          : list.map((v) => `<tr><td class="col-primary mono fw-500">${esc(v.name)}</td><td class="mono text-xs" data-label="${esc(t('docker.volumeColDriver'))}">${esc(v.driver || 'local')}</td><td class="mono text-xs truncate max-w-220" data-label="${esc(t('docker.volumeColMount'))}">${esc(v.mountpoint || '-')}</td><td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-vrm="${esc(v.name)}">${esc(t('docker.volumeRemove'))}</button></td></tr>`).join('')
       }</tbody>
     </table></div>
-  `;
-  body.querySelector('#vol-create')?.addEventListener('click', () => {
-    openModal({
-      title: t('dockerCreateVolume'),
+  </div>`;
+  actionsEl?.querySelector('#vol-create')?.addEventListener('click', () => {
+    formModal({
+      title: t('docker.volumeCreate'),
       size: 'sm',
-      bodyHTML: `<div class="field"><label>${esc(t('colName'))}</label><input class="input mono" id="nv-name" placeholder="app_data" /></div>`,
-      footerHTML: `<button type="button" class="btn btn-primary" id="nv-go">${esc(t('create'))}</button>`,
-      onMount: (root, close) => {
-        root.querySelector('#nv-go')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            try { await keelAPI.dockerCreateVolume({ name: root.querySelector('#nv-name').value.trim(), driver: 'local' }); toast('OK', 'ok'); close(); reload(); }
-            catch (err) { toast(err.message, 'error'); }
-          })
-        );
+      submitLabel: t('common.create'),
+      cancelLabel: t('common.cancel'),
+      bodyHTML: `<div class="field"><label for="nv-name">${esc(t('docker.volumeColName'))}</label><input class="input mono" id="nv-name" name="name" placeholder="app_data" /></div>`,
+      onSubmit: async ({ values, form, setFieldError }) => {
+        const name = String(values.name || '').trim();
+        if (!name) {
+          setFieldError(form.querySelector('#nv-name'), t('common.required'));
+          return false;
+        }
+        await keelAPI.dockerCreateVolume({ name, driver: 'local' });
+        toast(t('common.saved'), 'ok');
+        reload();
       },
     });
   });
@@ -463,70 +601,90 @@ async function renderVolumes(body, ctx, reload) {
       const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name: b.dataset.vrm }), message: t('confirmDeleteIrreversible'), danger: true });
       if (!ok) return;
       withBusy(b, async () => {
-        try { await keelAPI.dockerRemoveVolume(b.dataset.vrm); toast('OK', 'ok'); reload(); }
+        try { await keelAPI.dockerRemoveVolume(b.dataset.vrm); toast(t('common.deleted'), 'ok'); reload(); }
         catch (err) { toast(err.message, 'error'); }
       });
     })
   );
 }
 
-async function renderNetworks(body, ctx, reload) {
+async function renderNetworks(body, actionsEl, ctx, reload) {
   const t = ctx.t;
   const list = asArray(await keelAPI.dockerNetworks(ctx.scope.signal).catch(() => []));
-  body.innerHTML = `
-    ${cardHead({
-      title: t('tabNetworks'),
-      actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="net-create">${icon('plus', 13)}<span>${esc(t('dockerCreateNetwork'))}</span></button>`,
-    })}
+  if (actionsEl) {
+    actionsEl.innerHTML = `<button type="button" class="btn btn-primary btn-sm" id="net-create">${icon('plus', 13)}<span>${esc(t('docker.networkCreate'))}</span></button>`;
+  }
+
+  body.innerHTML = `<div class="card">
     <div class="table-wrap is-cards"><table class="responsive-table">
-      <thead><tr><th>Name</th><th>ID</th><th>Driver</th><th>Scope</th></tr></thead>
+      <thead><tr>
+        <th>${esc(t('docker.networkColName'))}</th>
+        <th>${esc(t('docker.imageColID'))}</th>
+        <th>${esc(t('docker.networkColDriver'))}</th>
+        <th>${esc(t('common.status'))}</th>
+      </tr></thead>
       <tbody>${
         list.length === 0
           ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'topology', title: t('dockerOfflineEmpty') })}</td></tr>`
-          : list.map((n) => `<tr><td class="col-primary mono fw-500">${esc(n.name)}</td><td class="mono text-xs" data-label="ID">${esc(String(n.id || '').slice(0, 12))}</td><td class="mono text-xs" data-label="Driver">${esc(n.driver || '-')}</td><td class="mono text-xs" data-label="Scope">${esc(n.scope || '-')}</td></tr>`).join('')
+          : list.map((n) => `<tr><td class="col-primary mono fw-500">${esc(n.name)}</td><td class="mono text-xs" data-label="${esc(t('docker.imageColID'))}">${esc(String(n.id || '').slice(0, 12))}</td><td class="mono text-xs" data-label="${esc(t('docker.networkColDriver'))}">${esc(n.driver || '-')}</td><td class="mono text-xs" data-label="${esc(t('common.status'))}">${esc(n.scope || '-')}</td></tr>`).join('')
       }</tbody>
     </table></div>
-  `;
-  body.querySelector('#net-create')?.addEventListener('click', () => {
-    openModal({
-      title: t('dockerCreateNetwork'),
+  </div>`;
+  actionsEl?.querySelector('#net-create')?.addEventListener('click', () => {
+    formModal({
+      title: t('docker.networkCreate'),
       size: 'sm',
-      bodyHTML: `<div class="field"><label>${esc(t('colName'))}</label><input class="input mono" id="nn-name" placeholder="app_net" /></div><div class="field"><label>Driver</label><select class="select" id="nn-drv"><option value="bridge">bridge</option><option value="overlay">overlay</option><option value="macvlan">macvlan</option><option value="ipvlan">ipvlan</option></select></div>`,
-      footerHTML: `<button type="button" class="btn btn-primary" id="nn-go">${esc(t('create'))}</button>`,
-      onMount: (root, close) => {
-        root.querySelector('#nn-go')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            try { await keelAPI.dockerCreateNetwork({ name: root.querySelector('#nn-name').value.trim(), driver: root.querySelector('#nn-drv').value }); toast('OK', 'ok'); close(); reload(); }
-            catch (err) { toast(err.message, 'error'); }
-          })
-        );
+      submitLabel: t('common.create'),
+      cancelLabel: t('common.cancel'),
+      bodyHTML: `<div class="field"><label for="nn-name">${esc(t('docker.networkColName'))}</label><input class="input mono" id="nn-name" name="name" placeholder="app_net" /></div><div class="field"><label for="nn-drv">${esc(t('docker.networkColDriver'))}</label><select class="select" id="nn-drv" name="driver"><option value="bridge">bridge</option><option value="overlay">overlay</option><option value="macvlan">macvlan</option><option value="ipvlan">ipvlan</option></select></div>`,
+      onSubmit: async ({ values, form, setFieldError }) => {
+        const name = String(values.name || '').trim();
+        if (!name) {
+          setFieldError(form.querySelector('#nn-name'), t('common.required'));
+          return false;
+        }
+        await keelAPI.dockerCreateNetwork({ name, driver: values.driver || 'bridge' });
+        toast(t('common.saved'), 'ok');
+        reload();
       },
     });
   });
 }
 
-function renderConvertRun(body, ctx) {
+function renderConvertRun(body, actionsEl, ctx) {
   const t = ctx.t;
-  body.innerHTML = `
+  if (actionsEl) actionsEl.innerHTML = '';
+  body.innerHTML = `<div class="card">
     ${cardHead({ title: t('convertRunTitle') })}
     <div class="card-body stack-v">
       <textarea class="textarea ta-sm" id="run-cmd" placeholder="docker run -d --name redis -p 127.0.0.1:6379:6379 --restart unless-stopped redis:7-alpine"></textarea>
       <div class="row"><button type="button" class="btn btn-primary" id="run-convert-btn">${esc(t('convertRunBtn'))}</button></div>
       <div id="run-convert-out"></div>
     </div>
-  `;
-  body.querySelector('#run-convert-btn')?.addEventListener('click', (e) =>
+  </div>`;
+  body.querySelector('#run-convert-btn')?.addEventListener('click', (e) => {
+    const raw = body.querySelector('#run-cmd').value.trim();
+    if (!raw) {
+      toast(t('docker.convertEmpty'), 'warn');
+      return;
+    }
     withBusy(e.currentTarget, async () => {
       try {
-        const res = await keelAPI.dockerConvert(body.querySelector('#run-cmd').value);
+        const res = await keelAPI.dockerConvert(raw);
         const out = body.querySelector('#run-convert-out');
+        const yaml = res.compose_yaml || '';
         out.innerHTML = `<div class="stack-v">
           ${asArray(res.warnings).map((w) => `<div class="badge warn">${esc(w)}</div>`).join('')}
-          <pre class="code-block">${esc(res.compose_yaml || '')}</pre>
-          <div class="row"><button type="button" class="btn btn-primary btn-sm" id="open-draft">${esc(t('quickNewStack'))}</button></div>
+          <div class="row-between">
+            <span class="badge ok">${esc(t('docker.convertSuccess'))}</span>
+            ${copyBtn(() => yaml, t('common.copy'))}
+          </div>
+          <pre class="code-block">${esc(yaml)}</pre>
+          <div class="row"><button type="button" class="btn btn-primary btn-sm" id="open-draft">${esc(t('docker.stackCreate'))}</button></div>
         </div>`;
-        out.querySelector('#open-draft')?.addEventListener('click', () => openStackEditor(null, ctx, res.compose_yaml || '', res.env || {}));
+        bindCopyHandlers(out);
+        out.querySelector('#open-draft')?.addEventListener('click', () => openStackEditor(null, ctx, yaml, res.env || {}));
       } catch (err) { toast(err.message, 'error'); }
-    })
-  );
+    });
+  });
 }

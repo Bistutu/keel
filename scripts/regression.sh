@@ -91,7 +91,7 @@ sh scripts/install.sh --dry-run --service systemd --profile safe >/dev/null
 echo "OK: install.sh syntax and dry-run verified"
 
 echo "[8/8] Cross-platform static build & CLI smoke check"
-VER="${KEEL_BUILD_VERSION:-1.0.1}"
+VER="${KEEL_BUILD_VERSION:-1.1.2}"
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
 LDFLAGS="-s -w -X main.version=${VER} -X main.commit=${COMMIT}"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o "$TMP_BUILD_DIR/keel-linux-amd64" ./cmd/keel

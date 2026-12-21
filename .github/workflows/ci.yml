@@ -39,7 +39,7 @@ jobs:
 
       - name: Format & shell check
         run: |
-          UNFMT="$(gofmt -l internal/netguard internal/catalog internal/tlsinfo internal/alerts)"
+          UNFMT="$(gofmt -l .)"
           if [ -n "$UNFMT" ]; then
             echo "Unformatted Go files:"
             echo "$UNFMT"
@@ -83,4 +83,4 @@ jobs:
           restore-keys: go-build-macos-
 
       - name: Run targeted macOS unit tests
-        run: go test -race -count=1 ./internal/sysinfo/... ./internal/catalog/... ./internal/tlsinfo/... ./internal/alerts/...
+        run: go test -race -count=1 ./internal/sysinfo/... ./internal/catalog/... ./internal/tlsinfo/... ./internal/alerts/... ./internal/acme/... ./internal/dbmgr/... ./internal/syssec/... ./internal/proxy/... ./internal/mcp/... ./internal/plans/... ./internal/backup/... ./internal/store/... ./internal/probes/...

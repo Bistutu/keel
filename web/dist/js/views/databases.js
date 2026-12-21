@@ -1,5 +1,5 @@
 // View 16: Databases — Pure-stdlib CLI drivers (MySQL/MariaDB/PostgreSQL/Redis/SQLite),
-// vaulted connections, schema browser, dumps, scoped user creation, and read-only query workbench.
+// vaulted connections, schema browser, dumps, scoped user creation, and SQL query workbench.
 
 import { keelAPI } from '../api.js';
 import {
@@ -15,7 +15,7 @@ import {
   bindCopyHandlers,
 } from '../core/dom.js';
 import { icon } from '../icons.js';
-import { cardHead, tabsBar, emptyState } from '../core/widgets.js';
+import { tabsBar, emptyState, downloadTextFile } from '../core/widgets.js';
 
 const DEFAULT_PORTS = {
   mysql: 3306,
@@ -26,6 +26,60 @@ const DEFAULT_PORTS = {
 };
 
 const DRIVER_LABELS = ['mysql', 'mariadb', 'psql', 'redis-cli', 'sqlite3', 'mysqldump', 'pg_dump'];
+const DB_CLI_INSTALL_CMD = 'apt install default-mysql-client postgresql-client redis-tools sqlite3';
+const HISTORY_MAX = 20;
+const HISTORY_KEY_PREFIX = 'keel.db.queryHistory.';
+
+function loadQueryHistory(connID) {
+  if (!connID) return [];
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY_PREFIX + connID);
+    const parsed = JSON.parse(raw || '[]');
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string' && x.trim()).slice(0, HISTORY_MAX) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveQueryHistory(connID, sql) {
+  const q = String(sql || '').trim();
+  if (!connID || !q) return [];
+  const next = [q, ...loadQueryHistory(connID).filter((x) => x !== q)].slice(0, HISTORY_MAX);
+  try {
+    localStorage.setItem(HISTORY_KEY_PREFIX + connID, JSON.stringify(next));
+  } catch { /* ignore quota errors */ }
+  return next;
+}
+
+function clearQueryHistory(connID) {
+  if (!connID) return;
+  try {
+    localStorage.removeItem(HISTORY_KEY_PREFIX + connID);
+  } catch { /* ignore */ }
+}
+
+function toCSV(cols, rows) {
+  const cell = (v) => {
+    const s = String(v ?? '');
+    if (/[",\r\n]/.test(s)) return `"${s.replaceAll('"', '""')}"`;
+    return s;
+  };
+  const lines = [cols.map(cell).join(',')];
+  for (const row of rows) {
+    lines.push(asArray(row).map(cell).join(','));
+  }
+  return lines.join('\r\n') + '\r\n';
+}
+
+function toJSONRows(cols, rows) {
+  const objs = rows.map((row) => {
+    const arr = asArray(row);
+    const o = {};
+    cols.forEach((c, i) => { o[c] = arr[i]; });
+    return o;
+  });
+  return JSON.stringify(objs, null, 2) + '\n';
+}
 
 export async function mount(el, ctx) {
   const t = ctx.t;
@@ -69,33 +123,33 @@ export async function mount(el, ctx) {
     };
     const isSQLite = c.engine === 'sqlite';
     openModal({
-      title: existing ? `${t('edit')}: ${c.name}` : t('dbAddConn'),
+      title: existing ? t('db.editConn') : t('dbAddConn'),
       size: 'md',
       bodyHTML: `
         <div class="form-row">
-          <div class="field"><label for="db-name">${esc(t('colName'))}</label><input class="input" id="db-name" value="${esc(c.name)}" placeholder="primary-mysql" required /></div>
-          <div class="field"><label for="db-engine">${esc(t('colEngine'))}</label><select class="select" id="db-engine">
+          <div class="field"><label for="db-name">${esc(t('db.connName'))}</label><input class="input" id="db-name" value="${esc(c.name)}" placeholder="primary-mysql" required /></div>
+          <div class="field"><label for="db-engine">${esc(t('db.connDriver'))}</label><select class="select" id="db-engine">
             ${Object.keys(DEFAULT_PORTS).map((eng) => `<option value="${eng}"${c.engine === eng ? ' selected' : ''}>${eng}</option>`).join('')}
           </select></div>
         </div>
         <div id="db-net-fields"${isSQLite ? ' hidden' : ''}>
           <div class="form-row">
-            <div class="field"><label for="db-host">Host</label><input class="input mono" id="db-host" value="${esc(c.host || '127.0.0.1')}" /></div>
-            <div class="field"><label for="db-port">Port</label><input class="input num" type="number" id="db-port" value="${esc(c.port || DEFAULT_PORTS[c.engine] || 3306)}" /></div>
+            <div class="field"><label for="db-host">${esc(t('db.connHost'))}</label><input class="input mono" id="db-host" value="${esc(c.host || '127.0.0.1')}" /></div>
+            <div class="field"><label for="db-port">${esc(t('db.connPort'))}</label><input class="input num" type="number" id="db-port" value="${esc(c.port || DEFAULT_PORTS[c.engine] || 3306)}" /></div>
           </div>
           <div class="form-row">
-            <div class="field"><label for="db-user">${esc(t('username'))}</label><input class="input mono" id="db-user" value="${esc(c.username || '')}" /></div>
-            <div class="field"><label for="db-pass">${esc(t('password'))}</label><input class="input mono" type="password" id="db-pass" placeholder="${esc(existing ? t('dbPasswordHint') : '')}" autocomplete="new-password" /></div>
+            <div class="field"><label for="db-user">${esc(t('db.connUser'))}</label><input class="input mono" id="db-user" value="${esc(c.username || '')}" /></div>
+            <div class="field"><label for="db-pass">${esc(t('db.connPassword'))}</label><input class="input mono" type="password" id="db-pass" placeholder="${esc(existing ? t('dbPasswordHint') : '')}" autocomplete="new-password" /></div>
           </div>
           <div class="form-row">
-            <div class="field"><label for="db-default">Default DB</label><input class="input mono" id="db-default" value="${esc(c.database || '')}" placeholder="app" /></div>
-            <div class="field"><label class="checkbox mt-md"><input type="checkbox" id="db-tls"${c.tls ? ' checked' : ''} /> TLS</label></div>
+            <div class="field"><label for="db-default">${esc(t('db.connDB'))}</label><input class="input mono" id="db-default" value="${esc(c.database || '')}" placeholder="app" /></div>
+            <div class="field"><label class="checkbox mt-md"><input type="checkbox" id="db-tls"${c.tls ? ' checked' : ''} /> ${esc(t('db.connTLS'))}</label></div>
           </div>
         </div>
         <div id="db-file-fields"${isSQLite ? '' : ' hidden'}>
-          <div class="field"><label for="db-fpath">SQLite File Path</label><input class="input mono" id="db-fpath" value="${esc(c.file_path || '')}" placeholder="/var/lib/app/data.sqlite" /></div>
+          <div class="field"><label for="db-fpath">SQLite</label><input class="input mono" id="db-fpath" value="${esc(c.file_path || '')}" placeholder="/var/lib/app/data.sqlite" /></div>
         </div>
-        <div class="field"><label for="db-notes">Notes</label><input class="input" id="db-notes" value="${esc(c.notes || '')}" /></div>
+        <div class="field"><label for="db-notes">${esc(t('common.summary'))}</label><input class="input" id="db-notes" value="${esc(c.notes || '')}" /></div>
       `,
       footerHTML: `<button type="button" class="btn btn-primary" id="db-save-btn">${esc(t('save'))}</button>`,
       onMount: (root, close) => {
@@ -129,7 +183,7 @@ export async function mount(el, ctx) {
             if (existing?.id) body.id = existing.id;
             try {
               await keelAPI.saveDBConnection(body, Boolean(existing));
-              toast(body.name, 'ok');
+              toast(t('db.connSaved'), 'ok');
               close();
               await loadList();
               paint();
@@ -159,48 +213,100 @@ export async function mount(el, ctx) {
     }
   };
 
+  const renderQueryResultHTML = (res) => {
+    if (!res) return `<div class="text-xs subtle">${esc(t('dbQueryEmpty'))}</div>`;
+    const cols = asArray(res.columns);
+    const rows = asArray(res.rows);
+    if (res.raw && cols.length === 0) {
+      return `<pre class="code-block">${esc(res.raw)}</pre>`;
+    }
+    return `<div class="table-wrap"><table class="responsive-table">
+      <thead><tr>${cols.map((c) => `<th class="mono">${esc(c)}</th>`).join('')}</tr></thead>
+      <tbody>${
+        rows.length === 0
+          ? `<tr><td colspan="${Math.max(1, cols.length)}" class="empty-cell">${emptyState({ iconName: 'database', title: t('dbQueryEmpty') })}</td></tr>`
+          : rows.map((row) => `<tr>${asArray(row).map((v) => `<td class="mono text-xs">${esc(v)}</td>`).join('')}</tr>`).join('')
+      }</tbody>
+    </table></div>`;
+  };
+
+  const renderQueryMetaHTML = (res) => {
+    if (!res) return '';
+    const cols = asArray(res.columns);
+    const rows = asArray(res.rows);
+    const count = res.row_count ?? rows.length;
+    const exportBtns = cols.length > 0 && rows.length > 0
+      ? `<button type="button" class="btn btn-sm" id="dq-exp-csv">${icon('download', 12)}<span>${esc(t('db.queryExportCSV'))}</span></button>
+         <button type="button" class="btn btn-sm" id="dq-exp-json">${icon('download', 12)}<span>${esc(t('db.queryExportJSON'))}</span></button>`
+      : '';
+    return `<div class="row gap-xs">
+      <span class="badge num">${esc(t('db.queryRowsCount', { n: count }))} · ${esc(t('db.queryDuration', { ms: res.duration_ms || 0 }))}${res.dry_run ? ' · dry-run' : ''}</span>
+      ${exportBtns}
+    </div>`;
+  };
+
+  const renderHistoryOptionsHTML = (connID) => {
+    const hist = loadQueryHistory(connID);
+    if (hist.length === 0) {
+      return `<option value="">${esc(t('db.queryHistoryEmpty'))}</option>`;
+    }
+    return `<option value="">${esc(t('db.queryHistory'))} (${hist.length})</option>` +
+      hist.map((q, i) => `<option value="${i}">${esc(q.replace(/\s+/g, ' ').slice(0, 72))}</option>`).join('');
+  };
+
+  const bindExportButtons = (conn) => {
+    el.querySelector('#dq-exp-csv')?.addEventListener('click', () => {
+      const cols = asArray(lastQueryResult?.columns);
+      const rows = asArray(lastQueryResult?.rows);
+      if (!cols.length) return;
+      downloadTextFile(`keel-${conn.name}-query.csv`, toCSV(cols, rows), 'text/csv;charset=utf-8');
+      toast(t('db.queryExportCSV'), 'ok');
+    });
+    el.querySelector('#dq-exp-json')?.addEventListener('click', () => {
+      const cols = asArray(lastQueryResult?.columns);
+      const rows = asArray(lastQueryResult?.rows);
+      if (!cols.length) return;
+      downloadTextFile(`keel-${conn.name}-query.json`, toJSONRows(cols, rows), 'application/json;charset=utf-8');
+      toast(t('db.queryExportJSON'), 'ok');
+    });
+  };
+
   const paintExplorer = (conn) => {
     if (!conn) return '';
     const inner = (() => {
       if (activeTab === 'users') {
         return `<div class="card-body stack-v">
           <div class="form-row-3">
-            <div class="field"><label for="du-name">${esc(t('username'))}</label><input class="input mono" id="du-name" placeholder="app_user" /></div>
-            <div class="field"><label for="du-pass">${esc(t('password'))}</label><input class="input mono" type="password" id="du-pass" autocomplete="new-password" /></div>
-            <div class="field"><label for="du-db">DB</label><input class="input mono" id="du-db" value="${esc(selectedDB || conn.database || '')}" placeholder="app" /></div>
+            <div class="field"><label for="du-name">${esc(t('db.userName'))}</label><input class="input mono" id="du-name" placeholder="app_user" /></div>
+            <div class="field"><label for="du-pass">${esc(t('db.userPassword'))}</label><input class="input mono" type="password" id="du-pass" autocomplete="new-password" /></div>
+            <div class="field"><label for="du-db">${esc(t('db.connDB'))}</label><input class="input mono" id="du-db" value="${esc(selectedDB || conn.database || '')}" placeholder="app" /></div>
           </div>
           <div><button type="button" class="btn btn-primary btn-sm" id="du-create">${esc(t('dbCreateUser'))}</button></div>
         </div>`;
       }
       if (activeTab === 'query') {
-        const res = lastQueryResult;
-        const cols = asArray(res?.columns);
-        const rows = asArray(res?.rows);
         return `<div class="card-body stack-v">
           <div class="row-between">
-            <label class="checkbox"><input type="checkbox" id="dq-ro"${allowWrite ? '' : ' checked'} /> ${esc(t('dbReadOnlyMode'))}</label>
-            <input class="input mono toolbar-search" id="dq-db" value="${esc(selectedDB || conn.database || '')}" placeholder="database" />
+            <div class="row gap-sm">
+              <label class="checkbox"><input type="checkbox" id="dq-ro"${allowWrite ? '' : ' checked'} /> ${esc(t('dbReadOnlyMode'))}</label>
+              <span class="badge ${allowWrite ? 'warn' : 'ok'}" id="dq-mode-badge">${esc(allowWrite ? t('db.writeEnabledBadge') : t('db.readOnlyBadge'))}</span>
+            </div>
+            <input class="input mono toolbar-search" id="dq-db" value="${esc(selectedDB || conn.database || '')}" placeholder="${esc(t('db.connDB'))}" aria-label="${esc(t('db.connDB'))}" />
+          </div>
+          <div class="row gap-xs">
+            <select class="select toolbar-select mono" id="dq-history" aria-label="${esc(t('db.queryHistory'))}">${renderHistoryOptionsHTML(conn.id)}</select>
+            <button type="button" class="btn btn-sm btn-ghost" id="dq-hist-clear">${esc(t('common.clear'))}</button>
           </div>
           <div class="auth-warning" id="dq-warn"${allowWrite ? '' : ' hidden'}>${icon('alertTriangle', 14)}<span>${esc(t('dbWriteWarn'))}</span></div>
-          <textarea class="textarea ta-sm" id="dq-sql" placeholder="${conn.engine === 'redis' ? 'INFO keyspace' : 'SELECT 1;'}">${esc(queryText)}</textarea>
+          <textarea class="textarea ta-sm mono" id="dq-sql" placeholder="${esc(conn.engine === 'redis' ? 'INFO keyspace' : t('db.queryPlaceholder'))}">${esc(queryText)}</textarea>
           <div class="row-between">
-            <button type="button" class="btn btn-primary btn-sm" id="dq-run">${icon('play', 13)}<span>${esc(t('dbRunQuery'))}</span></button>
-            ${res ? `<span class="badge num">${esc(res.row_count || rows.length)} rows · ${esc(res.duration_ms || 0)}ms${res.dry_run ? ' · dry-run' : ''}</span>` : ''}
+            <div class="row gap-sm">
+              <button type="button" class="btn btn-primary btn-sm" id="dq-run">${icon('play', 13)}<span>${esc(t('dbRunQuery'))}</span></button>
+              <span class="text-xs subtle">${esc(t('db.queryHint'))}</span>
+            </div>
+            <div id="dq-stats">${renderQueryMetaHTML(lastQueryResult)}</div>
           </div>
-          ${
-            !res
-              ? `<div class="text-xs subtle">${esc(t('dbQueryEmpty'))}</div>`
-              : res.raw && cols.length === 0
-                ? `<pre class="code-block">${esc(res.raw)}</pre>`
-                : `<div class="table-wrap"><table class="responsive-table">
-                    <thead><tr>${cols.map((c) => `<th class="mono">${esc(c)}</th>`).join('')}</tr></thead>
-                    <tbody>${
-                      rows.length === 0
-                        ? `<tr><td colspan="${Math.max(1, cols.length)}" class="empty-cell">${emptyState({ iconName: 'database', title: t('dbQueryEmpty') })}</td></tr>`
-                        : rows.map((row) => `<tr>${asArray(row).map((v) => `<td class="mono text-xs">${esc(v)}</td>`).join('')}</tr>`).join('')
-                    }</tbody>
-                  </table></div>`
-          }
+          <div id="dq-result-wrap">${renderQueryResultHTML(lastQueryResult)}</div>
         </div>`;
       }
       // Databases & Tables tab
@@ -210,7 +316,7 @@ export async function mount(el, ctx) {
           <button type="button" class="btn btn-primary btn-sm" id="db-create-btn">${icon('plus', 12)}<span>${esc(t('dbCreateDB'))}</span></button>
         </div>
         <div class="table-wrap is-cards"><table class="responsive-table">
-          <thead><tr><th>${esc(t('colName'))}</th><th>Size</th><th>Tables</th><th>${esc(t('colActions'))}</th></tr></thead>
+          <thead><tr><th>${esc(t('colName'))}</th><th>${esc(t('db.colSize'))}</th><th>${esc(t('db.colTable'))}</th><th>${esc(t('colActions'))}</th></tr></thead>
           <tbody>${
             dbs.length === 0
               ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'database', title: t('dbNoDBs') })}</td></tr>`
@@ -218,8 +324,8 @@ export async function mount(el, ctx) {
                   .map(
                     (d) => `<tr>
                       <td class="col-primary mono fw-500">${esc(d.name)}</td>
-                      <td class="num text-xs" data-label="Size">${d.size_bytes ? formatBytes(d.size_bytes) : '-'}</td>
-                      <td class="num text-xs" data-label="Tables">${esc(d.tables ?? '-')}</td>
+                      <td class="num text-xs" data-label="${esc(t('db.colSize'))}">${d.size_bytes ? formatBytes(d.size_bytes) : '-'}</td>
+                      <td class="num text-xs" data-label="${esc(t('db.colTable'))}">${esc(d.tables ?? '-')}</td>
                       <td class="col-actions"><div class="table-actions">
                         <button type="button" class="btn btn-sm" data-db-tbl="${esc(d.name)}">${esc(t('dbTables'))}</button>
                         <button type="button" class="btn btn-sm" data-db-dump="${esc(d.name)}">${esc(t('dbDump'))}</button>
@@ -231,16 +337,16 @@ export async function mount(el, ctx) {
           }</tbody>
         </table></div>
         <div class="stack-v gap-sm mt-sm">
-          <strong class="text-sm">${esc(t('dbTables'))}${selectedDB ? `: ${esc(selectedDB)}` : ''}</strong>
+          <strong class="text-sm">${esc(t('db.tablesTitle'))}${selectedDB ? `: ${esc(selectedDB)}` : ''}</strong>
           ${
             !selectedDB
               ? `<div class="text-xs subtle">${esc(t('dbNoTables'))}</div>`
               : `<div class="table-wrap is-cards"><table class="responsive-table">
-                  <thead><tr><th>${esc(t('colName'))}</th><th>Type</th><th>Rows</th><th>Size</th></tr></thead>
+                  <thead><tr><th>${esc(t('db.colTable'))}</th><th>${esc(t('common.type'))}</th><th>${esc(t('db.colRows'))}</th><th>${esc(t('db.colSize'))}</th></tr></thead>
                   <tbody>${
                     tables.length === 0
                       ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'files', title: t('noResults') })}</td></tr>`
-                      : tables.map((tb) => `<tr><td class="col-primary mono text-xs">${esc(tb.name)}</td><td class="text-xs" data-label="Type">${esc(tb.engine || tb.type || '-')}</td><td class="num text-xs" data-label="Rows">${esc(tb.rows ?? '-')}</td><td class="num text-xs" data-label="Size">${tb.size_bytes ? formatBytes(tb.size_bytes) : '-'}</td></tr>`).join('')
+                      : tables.map((tb) => `<tr><td class="col-primary mono text-xs">${esc(tb.name)}</td><td class="text-xs" data-label="${esc(t('common.type'))}">${esc(tb.engine || tb.type || '-')}</td><td class="num text-xs" data-label="${esc(t('db.colRows'))}">${esc(tb.rows ?? '-')}</td><td class="num text-xs" data-label="${esc(t('db.colSize'))}">${tb.size_bytes ? formatBytes(tb.size_bytes) : '-'}</td></tr>`).join('')
                   }</tbody>
                 </table></div>`
           }
@@ -249,11 +355,13 @@ export async function mount(el, ctx) {
     })();
 
     return `<div class="card">
-      ${cardHead({
-        title: `${conn.name} (${conn.engine})`,
-        subtitle: conn.engine === 'sqlite' ? conn.file_path || '' : `${conn.host || '127.0.0.1'}:${conn.port || DEFAULT_PORTS[conn.engine] || ''}`,
-        actionsHTML: `<button type="button" class="btn btn-sm btn-ghost" id="db-close-exp">${esc(t('close'))}</button>`,
-      })}
+      <div class="card-head">
+        <div>
+          <h2 class="card-title mono">${esc(conn.name)} <span class="badge info mono">${esc(conn.engine)}</span></h2>
+          <div class="card-sub mono">${esc(conn.engine === 'sqlite' ? conn.file_path || '' : `${conn.host || '127.0.0.1'}:${conn.port || DEFAULT_PORTS[conn.engine] || ''}`)}</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-ghost" id="db-close-exp">${esc(t('close'))}</button>
+      </div>
       ${tabsBar(
         [
           { id: 'dbs', label: t('dbTabDBs'), icon: 'database' },
@@ -269,20 +377,30 @@ export async function mount(el, ctx) {
 
   const paint = () => {
     const activeConn = conns.find((c) => c.id === activeConnID) || null;
+    const readyDrivers = DRIVER_LABELS.filter((name) => Boolean(drivers[name]));
+    const missingDrivers = DRIVER_LABELS.filter((name) => !drivers[name]);
     const driverChips = DRIVER_LABELS.map((name) => {
       const ok = Boolean(drivers[name]);
-      return `<span class="badge${ok ? ' ok' : ''} mono">${esc(name)}: ${ok ? 'ON' : 'OFF'}</span>`;
+      return `<span class="badge${ok ? ' ok' : ''} mono" title="${esc(ok ? t('status.ready') : t('status.inactive'))}">${esc(name)}</span>`;
     }).join(' ');
+    const installHint = missingDrivers.length > 0
+      ? `<details class="text-xs subtle"><summary class="summary-btn">${esc(t('common.details'))} (${readyDrivers.length}/${DRIVER_LABELS.length})</summary><pre class="code-block mt-sm">${esc(DB_CLI_INSTALL_CMD)}</pre></details>`
+      : '';
 
     el.innerHTML = `<div class="stack-v">
+      <div class="page-header">
+        <div>
+          <h2 class="page-title">${esc(t('dbTitle'))}</h2>
+          <p class="page-sub">${esc(t('pageSub_databases'))}</p>
+        </div>
+        ${conns.length > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="db-add">${icon('plus', 13)}<span>${esc(t('dbAddConn'))}</span></button>` : ''}
+      </div>
       <div class="card">
-        ${cardHead({
-          title: t('dbTitle'),
-          subtitle: t('dbSub'),
-          actionsHTML: `<button type="button" class="btn btn-primary btn-sm" id="db-add">${icon('plus', 13)}<span>${esc(t('dbAddConn'))}</span></button>`,
-        })}
         <div class="card-body stack-v">
-          <div class="row">${driverChips}</div>
+          <div class="row-between">
+            <div class="row gap-xs">${driverChips}</div>
+            ${installHint}
+          </div>
           ${
             conns.length === 0
               ? emptyState({ iconName: 'database', title: t('dbEmpty'), ctaLabel: t('dbAddConn'), ctaAttr: 'id="db-empty-add"' })
@@ -296,7 +414,7 @@ export async function mount(el, ctx) {
                             <strong class="mono">${esc(c.name)}</strong>
                             <span class="badge info mono">${esc(c.engine)}</span>
                             ${c.managed_stack ? `<span class="badge mono">${esc(c.managed_stack)}</span>` : ''}
-                            ${c.has_password ? `<span class="badge ok">${icon('lock', 11)}</span>` : ''}
+                            ${c.has_password ? `<span class="badge ok" title="${esc(t('db.connPassword'))}">${icon('lock', 11)}</span>` : ''}
                           </div>
                           <div class="stack-desc mono">${esc(c.engine === 'sqlite' ? c.file_path || '-' : `${c.host || '127.0.0.1'}:${c.port || ''}${c.database ? '/' + c.database : ''}`)}${c.notes ? ` · ${esc(c.notes)}` : ''}</div>
                         </div>
@@ -326,7 +444,9 @@ export async function mount(el, ctx) {
         withBusy(b, async () => {
           try {
             const res = await keelAPI.pingDBConnection(b.dataset.dbPing);
-            const msg = `${res.ok ? 'OK' : 'FAIL'} · ${res.latency_ms}ms${res.version ? ` · ${res.version}` : ''}${res.dry_run ? ' (dry-run)' : ''}`;
+            const msg = res.ok
+              ? t('db.pingOk', { ms: res.latency_ms ?? 0 }) + (res.version ? ` · ${res.version}` : '')
+              : t('db.pingFail', { msg: res.message || t('status.failed') });
             toast(msg, res.ok ? 'ok' : 'warn');
           } catch (err) { toast(err.message, 'error'); }
         })
@@ -345,12 +465,13 @@ export async function mount(el, ctx) {
     );
     el.querySelectorAll('[data-db-del]').forEach((b) =>
       b.addEventListener('click', async () => {
-        const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name: b.dataset.dbName }), message: t('confirmDeleteIrreversible'), danger: true });
+        const ok = await confirmDialog({ title: t('db.deleteConn'), message: t('db.deleteConnConfirm', { name: b.dataset.dbName }), danger: true });
         if (!ok) return;
         withBusy(b, async () => {
           try {
             await keelAPI.deleteDBConnection(b.dataset.dbDel);
             if (activeConnID === b.dataset.dbDel) activeConnID = '';
+            toast(t('db.connDeleted'), 'ok');
             await loadList();
             paint();
           } catch (err) { toast(err.message, 'error'); }
@@ -365,11 +486,11 @@ export async function mount(el, ctx) {
     );
     el.querySelector('#db-create-btn')?.addEventListener('click', () => {
       openModal({
-        title: t('dbCreateDB'),
+        title: t('db.createDBTitle'),
         size: 'sm',
         bodyHTML: `
-          <div class="field"><label>${esc(t('colName'))}</label><input class="input mono" id="nd-name" placeholder="myapp" /></div>
-          <div class="field"><label>Charset</label><input class="input mono" id="nd-cs" value="utf8mb4" /></div>
+          <div class="field"><label for="nd-name">${esc(t('colName'))}</label><input class="input mono" id="nd-name" placeholder="myapp" /></div>
+          <div class="field"><label for="nd-cs">utf8mb4</label><input class="input mono" id="nd-cs" value="utf8mb4" /></div>
         `,
         footerHTML: `<button type="button" class="btn btn-primary" id="nd-go">${esc(t('create'))}</button>`,
         onMount: (root, close) => {
@@ -377,7 +498,7 @@ export async function mount(el, ctx) {
             withBusy(e.currentTarget, async () => {
               try {
                 await keelAPI.createDB(activeConn.id, { name: root.querySelector('#nd-name').value.trim(), charset: root.querySelector('#nd-cs').value.trim() });
-                toast(t('create'), 'ok');
+                toast(t('db.dbCreated'), 'ok');
                 close();
                 await loadDBs(activeConn.id);
                 paint();
@@ -404,7 +525,7 @@ export async function mount(el, ctx) {
               size: 'sm',
               bodyHTML: `<div class="stack-v">
                 ${badgeForStatus(res.dry_run ? 'pending' : 'ok')}
-                <div class="text-xs mono">${esc(res.filename || res.path || res.message || '')}</div>
+                <div class="text-xs mono">${esc(t('db.dumpCreated', { path: res.filename || res.path || res.message || '' }))}</div>
                 ${res.size_bytes ? `<div class="text-xs num">${formatBytes(res.size_bytes)}</div>` : ''}
                 ${res.sha256 ? `<div class="cmd-drawer"><div class="cmd-line"><code>${esc(res.sha256.slice(0, 24))}...</code><button type="button" class="btn btn-sm" data-copy-ref="${ref}">${esc(t('copy'))}</button></div></div>` : ''}
               </div>`,
@@ -419,7 +540,7 @@ export async function mount(el, ctx) {
         const dbName = b.dataset.dbDrop;
         const ok = await confirmDialog({
           title: t('confirmDeleteTitle', { name: dbName }),
-          message: t('confirmDeleteIrreversible'),
+          message: t('db.dropDBConfirm', { name: dbName }),
           danger: true,
           requireText: dbName,
         });
@@ -427,7 +548,7 @@ export async function mount(el, ctx) {
         withBusy(b, async () => {
           try {
             await keelAPI.dropDB(activeConn.id, dbName);
-            toast(dbName, 'ok');
+            toast(t('db.dbDropped'), 'ok');
             await loadDBs(activeConn.id);
             paint();
           } catch (err) { toast(err.message, 'error'); }
@@ -442,7 +563,7 @@ export async function mount(el, ctx) {
             password: el.querySelector('#du-pass').value,
             db: el.querySelector('#du-db').value.trim(),
           });
-          toast(t('dbCreateUser'), 'ok');
+          toast(t('db.userCreated'), 'ok');
         } catch (err) { toast(err.message, 'error'); }
       })
     );
@@ -450,18 +571,55 @@ export async function mount(el, ctx) {
       allowWrite = !e.target.checked;
       const warnEl = el.querySelector('#dq-warn');
       if (warnEl) warnEl.hidden = !allowWrite;
+      const badgeEl = el.querySelector('#dq-mode-badge');
+      if (badgeEl) {
+        badgeEl.className = `badge ${allowWrite ? 'warn' : 'ok'}`;
+        badgeEl.textContent = allowWrite ? t('db.writeEnabledBadge') : t('db.readOnlyBadge');
+      }
     });
-    el.querySelector('#dq-sql')?.addEventListener('input', (e) => { queryText = e.target.value; });
-    el.querySelector('#dq-run')?.addEventListener('click', (e) =>
-      withBusy(e.currentTarget, async () => {
-        queryText = el.querySelector('#dq-sql').value;
-        const db = el.querySelector('#dq-db').value.trim();
-        try {
-          lastQueryResult = await keelAPI.queryDB(activeConn.id, { db, query: queryText, allow_write: allowWrite, max_rows: 200 });
-          paint();
-        } catch (err) { toast(err.message, 'error'); }
-      })
-    );
+    const sqlEl = el.querySelector('#dq-sql');
+    const histSel = el.querySelector('#dq-history');
+    const runBtn = el.querySelector('#dq-run');
+    const runQueryInPlace = async () => {
+      queryText = sqlEl?.value || '';
+      const db = el.querySelector('#dq-db')?.value.trim() || '';
+      if (!queryText.trim()) return;
+      try {
+        lastQueryResult = await keelAPI.queryDB(activeConn.id, { db, query: queryText, allow_write: allowWrite, max_rows: 200 });
+        saveQueryHistory(activeConn.id, queryText);
+        const resWrap = el.querySelector('#dq-result-wrap');
+        const statsWrap = el.querySelector('#dq-stats');
+        if (resWrap) resWrap.innerHTML = renderQueryResultHTML(lastQueryResult);
+        if (statsWrap) statsWrap.innerHTML = renderQueryMetaHTML(lastQueryResult);
+        if (histSel) histSel.innerHTML = renderHistoryOptionsHTML(activeConn.id);
+        bindExportButtons(activeConn);
+      } catch (err) { toast(err.message, 'error'); }
+    };
+    sqlEl?.addEventListener('input', (e) => { queryText = e.target.value; });
+    sqlEl?.addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        if (runBtn) withBusy(runBtn, runQueryInPlace);
+      }
+    });
+    histSel?.addEventListener('change', () => {
+      const idx = histSel.value;
+      if (idx === '') return;
+      const hist = loadQueryHistory(activeConn.id);
+      const chosen = hist[Number(idx)];
+      if (chosen && sqlEl) {
+        queryText = chosen;
+        sqlEl.value = chosen;
+        sqlEl.focus();
+      }
+      histSel.value = '';
+    });
+    el.querySelector('#dq-hist-clear')?.addEventListener('click', () => {
+      clearQueryHistory(activeConn.id);
+      if (histSel) histSel.innerHTML = renderHistoryOptionsHTML(activeConn.id);
+    });
+    runBtn?.addEventListener('click', (e) => withBusy(e.currentTarget, runQueryInPlace));
+    bindExportButtons(activeConn);
   };
 
   await loadList();

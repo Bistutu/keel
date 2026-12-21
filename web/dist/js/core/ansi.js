@@ -97,8 +97,18 @@ function stateClasses(state) {
   return cls;
 }
 
+const EMPTY_CLASSES = Object.freeze([]);
+const CTRL_TEST_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+
+function isPlainText(str) {
+  return str.indexOf('\x1b') === -1 && !CTRL_TEST_RE.test(str);
+}
+
 export function stripAnsi(input) {
-  return String(input ?? '')
+  const raw = String(input ?? '');
+  if (raw.length === 0) return '';
+  if (isPlainText(raw)) return raw;
+  return raw
     .replace(ANSI_OSC_RE, '')
     .replace(ANSI_CSI_RE, '')
     .replace(CTRL_RE, '');
@@ -108,7 +118,10 @@ export function stripAnsi(input) {
  * Parses ANSI SGR text into plain `{ text, classes }` tokens (zero HTML injection risk).
  */
 export function parseAnsi(input) {
-  const cleaned = String(input ?? '').replace(ANSI_OSC_RE, '').replace(CTRL_RE, '');
+  const raw = String(input ?? '');
+  if (raw.length === 0) return [];
+  if (isPlainText(raw)) return [{ text: raw, classes: EMPTY_CLASSES }];
+  const cleaned = raw.replace(ANSI_OSC_RE, '').replace(CTRL_RE, '');
   const state = { fg: '', bg: '', bold: false, dim: false, italic: false, underline: false, inverse: false };
   const tokens = [];
   let lastIdx = 0;
@@ -132,7 +145,10 @@ export function parseAnsi(input) {
 }
 
 export function renderAnsiHTML(input) {
-  return parseAnsi(input)
+  const raw = String(input ?? '');
+  if (raw.length === 0) return '';
+  if (isPlainText(raw)) return escHTML(raw);
+  return parseAnsi(raw)
     .map((tok) => {
       const safe = escHTML(tok.text);
       return tok.classes.length > 0 ? `<span class="${tok.classes.join(' ')}">${safe}</span>` : safe;

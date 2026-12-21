@@ -3,6 +3,10 @@ package proxy
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -155,7 +159,7 @@ func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
 		"@keel_deny remote_ip 203.0.113.9",
 		"@keel_not_allow not remote_ip 10.0.0.0/8",
 		"output file /var/log/keel/api.log",
-		"rate_limit 50 rps",
+		"# rate_limit 50 rps (edge enforcement requires optional caddy-ratelimit plugin)",
 		"basic_auth enabled for user \"ops\"",
 	} {
 		if !strings.Contains(caddy, want) {
@@ -164,7 +168,9 @@ func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
 	}
 
 	ng := RenderNginxSite(site)
+	zone := nginxRateLimitZone(site.Name)
 	for _, want := range []string{
+		"limit_req_zone $binary_remote_addr zone=" + zone + ":10m rate=50r/s;",
 		"upstream keel_api_gw {",
 		"server 127.0.0.1:8081;",
 		"server 127.0.0.1:8082;",
@@ -175,7 +181,7 @@ func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
 		"deny all;",
 		"location = /old { return 301 /new; }",
 		"access_log /var/log/keel/api.log;",
-		"rate_limit 50r/s",
+		"limit_req zone=" + zone + " burst=100 nodelay;",
 	} {
 		if !strings.Contains(ng, want) {
 			t.Errorf("Nginx config missing %q:\n%s", want, ng)
@@ -201,5 +207,272 @@ func TestPR7SiteParityRenderingAndAccessLog(t *testing.T) {
 	}
 	if len(stats.RecentErrors) != 2 || stats.RecentErrors[0].Status != 502 {
 		t.Fatalf("unexpected RecentErrors: %+v", stats.RecentErrors)
+	}
+}
+
+func TestAccessLogPathSafety(t *testing.T) {
+	// Valid paths (standard log path, temp path, user-specified .log path)
+	for _, okPath := range []string{
+		"/var/log/keel/api.log",
+		"/var/log/nginx/access.log",
+		"/tmp/test-access.log",
+		"/srv/myapp/logs/access.log",
+	} {
+		if err := ValidateAccessLogPath(okPath); err != nil {
+			t.Errorf("ValidateAccessLogPath(%q) unexpected error: %v", okPath, err)
+		}
+	}
+
+	// Blocked private/system directories and unsafe syntax
+	for _, badPath := range []string{
+		"relative/access.log",
+		"/var/log/../etc/passwd",
+		"/var/log/bad;name.log",
+		"/",
+		"/etc/passwd",
+		"/etc/nginx/nginx.conf",
+		"/ETC/passwd",
+		"/private/etc/passwd",
+		"/proc/self/environ",
+		"/sys/kernel/notes",
+		"/dev/zero",
+		"/boot/config",
+		"/root/.ssh/authorized_keys",
+		"/root/secret.log",
+		"/home/alice/.ssh/id_rsa",
+		"/home/alice/.gnupg/pubring.kbx",
+		"/home/alice/.aws/credentials",
+		"/home/alice/.kube/config",
+	} {
+		if err := ValidateAccessLogPath(badPath); err == nil {
+			t.Errorf("ValidateAccessLogPath(%q) expected rejection", badPath)
+		}
+		if _, err := AnalyzeAccessLogFile(badPath, 1024, 5); err == nil {
+			t.Errorf("AnalyzeAccessLogFile(%q) expected rejection", badPath)
+		}
+	}
+
+	// ValidateSite enforces private-dir rejection early.
+	site := model.Site{
+		Name:          "secret-site",
+		Domains:       []string{"secret.example.com"},
+		Upstream:      "http://127.0.0.1:8080",
+		AccessLogPath: "/etc/shadow",
+		Enabled:       true,
+	}
+	if errs := ValidateSite(site); len(errs) == 0 || !strings.Contains(strings.Join(errs, "; "), "access_log_path") {
+		t.Fatalf("expected ValidateSite access_log_path error, got %+v", errs)
+	}
+
+	// Disk checks: valid regular file, symlink rejection, directory symlink to /etc, directory rejection, missing file.
+	tmp := t.TempDir()
+	realLog := filepath.Join(tmp, "site.log")
+	line := "1.2.3.4 - - [19/Dec/2026:10:00:00 +0000] \"GET /ok HTTP/1.1\" 200 42 \"-\" \"curl\"\n"
+	if err := os.WriteFile(realLog, []byte(line), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := AnalyzeAccessLogFile(realLog, 4096, 5)
+	if err != nil || stats.TotalRequests != 1 || stats.Status2xx != 1 {
+		t.Fatalf("expected valid regular log file to parse, got stats=%+v err=%v", stats, err)
+	}
+
+	symLog := filepath.Join(tmp, "link.log")
+	if err := os.Symlink(realLog, symLog); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AnalyzeAccessLogFile(symLog, 4096, 5); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink rejection, got %v", err)
+	}
+
+	symDir := filepath.Join(tmp, "etc-link")
+	if err := os.Symlink("/etc", symDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AnalyzeAccessLogFile(filepath.Join(symDir, "passwd"), 4096, 5); err == nil {
+		t.Fatal("expected symlinked directory targeting /etc to be rejected")
+	}
+
+	if _, err := AnalyzeAccessLogFile(tmp, 4096, 5); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Fatalf("expected directory rejection, got %v", err)
+	}
+
+	if _, err := AnalyzeAccessLogFile(filepath.Join(tmp, "missing.log"), 4096, 5); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist for missing file, got %v", err)
+	}
+}
+
+func TestNginxRateLimitZoneAndPresets(t *testing.T) {
+	zoneRe := regexp.MustCompile(`^keel_[a-z0-9_]+$`)
+
+	zDash := nginxRateLimitZone("a-b.com")
+	zUnder := nginxRateLimitZone("a_b.com")
+	if zDash == zUnder {
+		t.Fatalf("expected distinct zone names for a-b.com and a_b.com, both got %q", zDash)
+	}
+	if !zoneRe.MatchString(zDash) || !zoneRe.MatchString(zUnder) {
+		t.Fatalf("zone names must match %s, got %q and %q", zoneRe, zDash, zUnder)
+	}
+
+	// Hostile input cannot inject Nginx syntax or exceed bounded zone length.
+	zEvil := nginxRateLimitZone("evil; }\nlimit_req_zone foo " + strings.Repeat("x", 80))
+	if !zoneRe.MatchString(zEvil) || len(zEvil) > 48 {
+		t.Fatalf("unexpected sanitized zone %q (len=%d)", zEvil, len(zEvil))
+	}
+
+	// Long names sharing a prefix stay distinct.
+	prefix := strings.Repeat("a", 60)
+	if nginxRateLimitZone(prefix+"1") == nginxRateLimitZone(prefix+"2") {
+		t.Fatal("expected distinct zone names for long names sharing a prefix")
+	}
+
+	// Burst math: max(5, rps*2)
+	for _, tc := range []struct{ rps, want int }{
+		{1, 5},
+		{2, 5},
+		{3, 6},
+		{50, 100},
+	} {
+		if got := nginxRateLimitBurst(tc.rps); got != tc.want {
+			t.Fatalf("nginxRateLimitBurst(%d) = %d, want %d", tc.rps, got, tc.want)
+		}
+	}
+
+	// Placement: limit_req_zone outside server {}, limit_req inside location / for upstream and static sites.
+	for _, tc := range []struct {
+		name string
+		site model.Site
+	}{
+		{
+			name: "upstream",
+			site: model.Site{
+				Name:         "app-one",
+				Domains:      []string{"one.example.com"},
+				Upstream:     "http://127.0.0.1:8080",
+				RateLimitRPS: 2,
+				Enabled:      true,
+				TLSMode:      "off",
+			},
+		},
+		{
+			name: "static",
+			site: model.Site{
+				Name:         "docs-site",
+				Domains:      []string{"docs.example.com"},
+				StaticRoot:   "/srv/www/docs",
+				RateLimitRPS: 2,
+				Enabled:      true,
+				TLSMode:      "off",
+			},
+		},
+	} {
+		ng := RenderNginxSite(tc.site)
+		zone := nginxRateLimitZone(tc.site.Name)
+		zoneDecl := "limit_req_zone $binary_remote_addr zone=" + zone + ":10m rate=2r/s;"
+		reqUse := "limit_req zone=" + zone + " burst=5 nodelay;"
+		zoneIdx := strings.Index(ng, zoneDecl)
+		serverIdx := strings.Index(ng, "server {")
+		locIdx := strings.Index(ng, "location / {")
+		reqIdx := strings.Index(ng, reqUse)
+		if zoneIdx < 0 || serverIdx < 0 || zoneIdx >= serverIdx {
+			t.Fatalf("%s: expected limit_req_zone before server {}, got:\n%s", tc.name, ng)
+		}
+		if locIdx < 0 || reqIdx <= locIdx {
+			t.Fatalf("%s: expected limit_req inside location /, got:\n%s", tc.name, ng)
+		}
+		if _, err := exec.LookPath("nginx"); err == nil {
+			tmpFile := filepath.Join(t.TempDir(), tc.site.Name+".conf")
+			if err := os.WriteFile(tmpFile, []byte(ng), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := (nginxDriver{}).Validate(context.Background(), tmpFile); err != nil {
+				t.Fatalf("%s: nginx -t failed: %v\n%s", tc.name, err, ng)
+			}
+		}
+	}
+
+	// Ensure UI preset headers & snippets pass ValidateSite cleanly.
+	presetHeaders := map[string]string{
+		"Strict-Transport-Security":    "max-age=31536000",
+		"X-Content-Type-Options":       "nosniff",
+		"X-Frame-Options":              "DENY",
+		"Referrer-Policy":              "strict-origin-when-cross-origin",
+		"Permissions-Policy":           "camera=(), microphone=(), geolocation=()",
+		"Access-Control-Allow-Origin":  "https://example.com",
+		"Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+		"Access-Control-Allow-Headers": "Content-Type, Authorization",
+		"Access-Control-Max-Age":       "86400",
+	}
+	for _, snip := range []string{
+		"# Block sensitive files\nlocation ~* (\\.(env|git|htaccess|htpasswd|ds_store|bak|sql|swp)$|/\\.git/) {\n    deny all;\n    return 404;\n}",
+		"# Block sensitive files\n@keel_sensitive path_regexp (?i)(\\.(env|git|htaccess|htpasswd|ds_store|bak|sql|swp)$|/\\.git/)\nrespond @keel_sensitive 404",
+	} {
+		s := model.Site{
+			Name:          "preset-check",
+			Domains:       []string{"preset.example.com"},
+			Upstream:      "http://127.0.0.1:8080",
+			Headers:       presetHeaders,
+			CustomSnippet: snip,
+			Enabled:       true,
+			TLSMode:       "off",
+		}
+		if errs := ValidateSite(s); len(errs) != 0 {
+			t.Fatalf("expected presets to pass ValidateSite, got %+v", errs)
+		}
+	}
+}
+
+func TestEngineCacheAndSaveSiteSkipsUnchangedNginx(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+
+	binDir := t.TempDir()
+	t.Setenv("PATH", binDir)
+	m.InvalidateEngineCache()
+	if got := m.DetectEngine(); got != "caddy" {
+		t.Fatalf("expected fallback caddy, got %q", got)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "nginx"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Cached negative lookup holds until InvalidateEngineCache.
+	if got := m.DetectEngine(); got != "caddy" {
+		t.Fatalf("expected cached caddy before invalidate, got %q", got)
+	}
+	m.InvalidateEngineCache()
+	if got := m.DetectEngine(); got != "nginx" {
+		t.Fatalf("expected nginx after invalidate, got %q", got)
+	}
+
+	m.SetDriver(&fakeDriver{name: "dryrun", avail: false})
+	site := model.Site{
+		Name:     "docs",
+		Domains:  []string{"docs.example.com"},
+		Upstream: "http://127.0.0.1:8080",
+		Enabled:  true,
+		TLSMode:  "off",
+		Notes:    "v1",
+	}
+	if _, _, _, err := m.SaveSite(site, "admin", "api"); err != nil {
+		t.Fatal(err)
+	}
+	ngRevs1, err := st.ListRevisions("proxy:nginx:docs", 20)
+	if err != nil || len(ngRevs1) != 1 {
+		t.Fatalf("expected 1 nginx revision after first save, got %d err=%v", len(ngRevs1), err)
+	}
+	site.Notes = "v2"
+	if _, _, _, err := m.SaveSite(site, "admin", "api"); err != nil {
+		t.Fatal(err)
+	}
+	siteRevs, err := st.ListRevisions("site:docs", 20)
+	if err != nil || len(siteRevs) != 2 {
+		t.Fatalf("expected 2 site revisions after second save, got %d err=%v", len(siteRevs), err)
+	}
+	ngRevs2, err := st.ListRevisions("proxy:nginx:docs", 20)
+	if err != nil || len(ngRevs2) != 1 {
+		t.Fatalf("expected unchanged nginx conf to be skipped (still 1 rev), got %d err=%v", len(ngRevs2), err)
 	}
 }

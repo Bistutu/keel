@@ -1,4 +1,4 @@
-# Keel Architecture (`v1.1.2`)
+# Keel Architecture (`v1.3.0`)
 
 Keel is a single-binary server control plane built around five invariants:
 
@@ -187,52 +187,44 @@ Interactive web terminal sessions (`GET /api/v1/terminal/ws`) require **both** t
 
 These measurements describe how Keel packages its web interface inside a single static binary:
 
-| Metric | Verified Value (`v1.1.2`) |
+| Metric | Verified Value (`v1.3.0`) |
 | :--- | :--- |
 | Go version & CGO | Go 1.23+, `CGO_ENABLED=0` |
 | Third-party Go dependencies | `0` (`go.mod` lists only `module github.com/Bistutu/keel`) |
-| Runtime npm dependencies | `0` (plain ES2022 modules, no bundler required at runtime) |
-| Total Go packages (`go list ./...`) | `22` (`cmd/keel`, `web`, + `20` `internal/*` packages) |
-| HTTP routes registered | `194` (`193` API/protocol/challenge routes + `GET /` SPA; `42` `sessionOnly`) |
-| Embedded Web UI (`web/dist/`) | `32` files, `476.8 KiB` raw / **`127.5 KiB` gzip-6** (`126.8 KiB` gzip-9) total |
-| Initial boot shell (12 files) | `183.1 KiB` raw / **`52.4 KiB` gzip-6** (`52.0 KiB` gzip-9) |
-| Lazy-loaded views | `17` views across `4` sidebar groups + `19` hash aliases |
+| Runtime npm dependencies | `0` (plain ES2022 modules + static build-time vendored `@xterm/xterm@6.0.0` & `@xterm/addon-fit@0.11.0`) |
+| Total Go packages (`go list ./...`) | `23` (`cmd/keel`, `web`, + `21` `internal/*` packages including `internal/probes`) |
 | Release targets | `linux/{amd64,arm64,armv7}`, `darwin/{amd64,arm64}` + `SHA256SUMS.txt` |
 | Container targets | `runtime-alpine` (default, Alpine 3.21, UID `10001:10001`) and `runtime-minimal` (`scratch`) |
 
-- **UI routing (`web/dist/js/core/router.js`)**:
-  - `groupMonitor`: `overview`, `processes`, `topology`, `logs`
-  - `groupDeploy`: `sites`, `containers`, `apps`, `databases`, `services`
-  - `groupSystem`: `files`, `terminal`, `firewall`, `security`, `automation`
-  - `groupControl`: `plans`, `alerts`, `settings`
-  - Hash aliases (19): `stacks`, `docker`, `certs`, `ssl`, `acme`, `db`, `database`, `proxy`, `ops`, `console`, `cron`, `schedules`, `backups`, `revisions`, `drift`, `mcp`, `audit`, `tokens`, `sessions`.
-- **Strict CSP & compression**: Responses send `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'` (zero external CDNs, zero inline scripts/styles). Conditional gzip skips `HEAD`, non-gzip clients, WebSocket upgrades, `/healthz`, `/.well-known/acme-challenge/*`, `/api/v1/logs/stream`, `/api/v1/terminal/ws`, and `*/download`, `*/upload`, `*/export`.
+- **UI routing (`web/dist/js/core/router.js`)**: `4` sidebar groups / `15` items (`overview`, `logs`, `sites`, `containers`, `apps`, `databases`, `services`, `files`, `terminal`, `firewall`, `security`, `automation`, `plans`, `alerts`, `settings`), with `processes`, `topology`, and `probes` integrated as `Overview` tabs and legacy hash aliases kept intact.
+- **Strict CSP, pre-compression & live SSE**: `script-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`, `base-uri 'self'` remain strictly locked (`style-src 'self' 'unsafe-inline'` is permitted solely for vendored `xterm.js` dynamic styles). `web/embed.go` pre-compresses compressible assets once at `init()` with `gzip.BestCompression` (`AssetEntry`), `xterm.js` loads lazily on `#/terminal`, `?v=` assets emit `Cache-Control: immutable`, and `GET /api/v1/events` + shared `logFanoutHub` replace per-tab polling with multiplexed SSE.
 
 ---
 
-## Package & Module Responsibility Map (`22` Go Packages)
+## Package & Module Responsibility Map (`23` Go Packages)
 
 | Package / Key Files | Responsibility |
 | :--- | :--- |
-| `cmd/keel` (`main.go`) | Single-binary CLI: `serve`, `mcp`, `status`, `doctor`, `healthcheck`, `reset-password`, `service`, `upgrade`, `plan`, `revisions`, `rollback`, `drift`, `backup`, `token`, `seed`, `version` |
-| `web` (`embed` `web/dist/*`) | Embedded strict-CSP ES2022 web UI (32 files, 17 lazy views, EN/ZH localization, offline SVG charts & TOTP QR) |
+| `cmd/keel` (`main.go`, `mcp_wire.go`) | Single-binary CLI: `serve`, `mcp` (full optional provider parity without starting backup scheduler), `status`, `doctor`, `healthcheck`, `reset-password`, `service`, `upgrade`, `plan`, `revisions`, `rollback`, `drift`, `backup`, `audit verify [--full]`, `token`, `seed`, `version` |
+| `web` (`embed.go`, `web/dist/*`) | Embedded strict-CSP ES2022 web UI (17 views, 100% EN/ZH parity, lazy `xterm.js`, `init()` pre-compressed `gzip-9` `AssetEntry`, offline SVG charts & TOTP QR) |
 | `internal/model` (`types.go`) | Domain structs, authorization scopes, RBAC roles, strict name/domain/CIDR validators |
-| `internal/diff` (`diff.go`) | SHA-256 content hashing and pure-Go Myers unified diff |
-| `internal/store` (`store.go`) | Config-as-Source store, `IsProtectedRel` / `IsSecretRel` / `IsEditableRel` policies, `SafePath` symlink jail, `secrets/` vault, revision blobs & manifest, drift detection, rotated audit log, coalesced async local Git sync |
-| `internal/auth` (`auth.go`) | PBKDF2-HMAC-SHA256 (`210,000` iter), RFC 6238 TOTP with replay prevention, sessions (`24h` / `2h` idle), multi-user RBAC (`admin\|operator\|viewer`), SHA-256 hashed `keel_` tokens, bounded `LoginGuard(2048)` |
-| `internal/netguard` (`netguard.go`) | Outbound SSRF protection via `SafeDialContext` (single DNS resolution, rejects if any record is blocked, dials validated IP directly, `Proxy: nil`, redirects disabled) |
-| `internal/sysinfo` (`sysinfo.go`) | Host metrics sampling, tiered ring-buffer history (`1m`–`24h`), listening ports, process list & signals, locale-neutral `AttentionItem` queue |
-| `internal/proxy` (`proxy.go`, `accesslog.go`) | Caddy/Nginx rendering (multi-upstream LB, redirects, IP allow/deny, `basic_auth`, gzip, rate-limiting, custom snippets), conflict checks, real drivers w/ reload rollback, `netguard` upstream probes, mixed Nginx combined + Caddy JSON access analytics |
-| `internal/runtime` (`runtime.go`, `docker_convert.go`, `updates.go`) | Docker Compose stacks, Docker Explorer (`containers`, `images`, `volumes`, `networks`, `df`, `prune`), pure-Go `docker run` → Compose converter, native `systemd` unit rendering & actions, log tail/stream, OS update checks (`apt`/`dnf`/`apk`), allow-list diagnostic console |
+| `internal/diff` (`diff.go`) | SHA-256 hashing, coalesced-span Myers diff, small-D probe & Patience anchor fallback |
+| `internal/store` (`store.go`, `audit_chain.go`, `cache_index.go`) | Sharded-lock Config-as-Source store, stat-fingerprint cache (`<10ms` coarse-mtime rehash guard), manifest delta WAL, 2k ring `revIndex`, `revisions/index.jsonl`, `SafePath`, `secrets/` vault, SHA-256 audit hash chain + sparse byte-offset index + incremental verification checkpoint, non-blocking `RotateAudit`, debounced async Git sync |
+| `internal/auth` (`auth.go`) | PBKDF2-HMAC-SHA256 (`210,000` iter), RFC 6238 TOTP, sessions (`24h` / `2h` idle), multi-user RBAC, SHA-256 hashed `keel_` tokens, `RLock` hot path w/ outer `persistMu` lock-free `fsync`, bounded `LoginGuard(2048)` |
+| `internal/netguard` (`netguard.go`) | Outbound SSRF protection via `SafeDialContext` with pooled Keep-Alive transports (`Proxy: nil`, metadata always blocked, redirects disabled) |
+| `internal/sysinfo` (`sysinfo.go`) | Host metrics sampling, tiered ring-buffer history (`1m`–`24h`), listening ports, Linux `/proc` process `User`/`MemPercent`/delta `CPUPercent` & signals |
+| `internal/proxy` (`proxy.go`, `accesslog.go`) | Caddy/Nginx rendering (real Nginx `limit_req_zone`/`limit_req`, Caddy `caddy-ratelimit` note), conflict checks, cached engine probe, `SaveSite` no-op nginx skip, byte-slice zero-regex/zero-reflection Nginx & Caddy JSON access-log parsers |
+| `internal/runtime` (`runtime.go`, `docker_sock.go`, `docker_create.go`, `docker_convert.go`, `updates.go`) | Direct `/var/run/docker.sock` HTTP/1.1 client w/ CLI fallback, Compose stacks, Docker Explorer, pure-Go `docker run` → Compose converter, batched `systemctl show`, cached OS update checks, allow-list diagnostic console |
 | `internal/firewall` (`firewall.go`) | `nftables` / `ufw` / `iptables` / `dryrun` drivers, `table inet keel_docker_guard`, IPv6 `ip6 saddr`, `ProtectedPorts` `[22, 8090]`, optimistic `409 rule_stale`, persisted `firewall/deadman.json` auto-rollback |
 | `internal/catalog` (`catalog.go`) | Offline embedded bilingual catalog of `24` curated Docker Compose templates across `10` categories |
 | `internal/dbmgr` (`dbmgr.go`) | MySQL, MariaDB, PostgreSQL, Redis, and SQLite management, vaulted credentials, read-only default query workbench, DB-scoped users, `0600` gzip + SHA-256 dumps |
-| `internal/acme` (`acme.go`) | Pure-stdlib RFC 8555 ES256 JWS Let's Encrypt v2 client (`DefaultStagingMode: true`), HTTP-01 challenge handler, DNS-01 (manual & Cloudflare vault token), renewal logs |
-| `internal/syssec` (`syssec.go`) | `/etc/ssh/sshd_config` diff/backup/`sshd -t -f <tmp>`, `authorized_keys` CRUD, Fail2ban status & unban, active host sessions, `/etc/hosts` editor, hostname/DNS/timezone/swap/kernel toolbox |
+| `internal/acme` (`acme.go`, `dns_alidns.go`, `dns_dnspod.go`) | Pure-stdlib RFC 8555 ES256 JWS Let's Encrypt v2 client (HTTP-01 + DNS-01 Cloudflare/AliDNS POP/DNSPod TC3, background auto-renew via `acme/auto_renew.json`, renewal logs) |
+| `internal/syssec` (`syssec.go`) | `/etc/ssh/sshd_config` diff/backup/`sshd -t`, `authorized_keys`, Fail2ban status (5s TTL cache) & ban/unban, active host sessions, `/etc/hosts` editor, toolbox |
 | `internal/tlsinfo` (`tlsinfo.go`) | Live `crypto/tls` handshake inspection, PEM validation/import, ECDSA P-256 self-signed generator, bounded local certificate discovery |
-| `internal/alerts` (`alerts.go`) | `8`-type rule engine (`cpu_high`, `mem_high`, `disk_high`, `inode_high`, `service_down`, `cert_expiring`, `drift_detected`, `backup_failed`), sustain window, cooldown, quiet hours, HMAC webhook & Slack/Discord/Telegram notifiers |
-| `internal/backup` (`backup.go`) | Streaming `KEELENC2` encryption (reads `KEELENC1`), two-pass tar-slip-safe restore w/ pre-restore snapshot, drift-free cron scheduler supporting `6` task types (`shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, `renew_ssl`) |
-| `internal/plans` (`plans.go`, `risk.go`) | Change Plan lifecycle (24h default TTL), `steps[]` batching (1–10 steps), risk evaluation, `firewall/deadman.json` path blocking, secret vaulting, LIFO compensating rollback |
+| `internal/alerts` (`alerts.go`) | `9`-type rule engine (`cpu_high`, `mem_high`, `disk_high`, `inode_high`, `service_down`, `cert_expiring`, `drift_detected`, `backup_failed`, `probe_down`), `EvaluateTypes` isolation, transition-only state persist, `RLock` tail-seek events, HMAC-SHA256 signing & `9` notifiers (`webhook`/`slack`/`discord`/`telegram`/`dingtalk`/`feishu`/`wecom`/`bark`/`ntfy`) |
+| `internal/probes` (`probes.go`) | Active HTTP/HTTPS & TCP uptime probe engine (`netguard` SSRF guard, TLS expiry tracking, coalesced 30s compact flush, transition hooks) |
+| `internal/backup` (`backup.go`, `s3.go`) | Streaming `KEELENC2` (compat `KEELENC1`, `gzip.BestSpeed`, reused 64 KiB chunk buffers), single-pass staged restore w/ `AtomicWriteBatchBytes`, pure-stdlib AWS SigV4 S3 off-site client (`auto_upload_s3`, download/delete/restore DR, SigV4 key cache), cron scheduler (`backup_site_config`, `clean_keel_logs`, legacy aliases) |
+| `internal/plans` (`plans.go`, `extended.go`, `risk.go`) | Change Plan lifecycle (`site`/`stack`/`service`/`catalog`/`firewall`/`file`/`alert_rule`/`schedule`/`hosts`), cached deep-cloned `List`, `steps[]` batching, LIFO compensating rollback, secret vaulting |
 | `internal/topology` (`topology.go`) | `Domain → Proxy → Upstream → Stack/Container/Service` graph enriched with TLS expiry, container state, and probe status |
-| `internal/mcp` (`mcp.go`, `tools.go`, `resources.go`, `prompts.go`) | JSON-RPC 2.0 MCP server (`stdio` + `POST /mcp`), protocol negotiation (`2024-11-05`/`2025-03-26`/`2025-06-18`), `20` grouped tools, `6` static resources, `4` URI templates, `6` prompts, `32 KiB` response cap |
-| `internal/server` (`server.go`, `features.go`, `files.go`, `mcp_providers.go`, `pty_linux.go`, `pty_unix.go`, `pty_other.go`, `ws.go`, `v110_db_acme.go`, `v110_syssec.go`) | `net/http` API (`194` routes), CSRF/session/RBAC middleware, `conditionalGzip`, RFC 6455 WebSocket server, zero-CGO Linux PTY w/ pipe fallback, jailed File Manager (`.keel-trash`, batch ops, archive/extract, `netguard` fetch), MCP adapter providers, embedded SPA |
+| `internal/mcp` (`mcp.go`, `tools.go`, `resources.go`, `prompts.go`) | JSON-RPC 2.0 MCP server (`stdio` + `POST /mcp`), recursive schema validation, `20` grouped tools, `13` static resources, `6` URI templates, `6` prompts, `32 KiB` response cap |
+| `internal/server` (`server.go`, `features.go`, `search_index.go`, `events_hub.go`, `files.go`, `mcp_providers.go`, `alerts_loop.go`, `acme_loop.go`, `probes_api.go`, `s3_backup_api.go`, `plans_appliers.go`, `pty_linux.go`, `pty_unix.go`, `pty_other.go`, `ws.go`, `v110_*.go`) | `net/http` API (`GET /favicon.ico`, default `1.3.0`, `atomic.Pointer[Settings]`), inverted prefix+trigram search index, shared `logFanoutHub` & multiplexed `/api/v1/events` SSE hub, weak `ETag`/`304`, pre-compressed static serving, zero-CGO Linux PTY w/ `TIOCSWINSZ` resize, jailed File Manager |

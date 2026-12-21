@@ -16,10 +16,13 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Bistutu/keel/internal/diff"
 )
+
+const fail2banCacheTTL = 5 * time.Second
 
 var (
 	ErrInvalidSSHConfig = errors.New("invalid sshd configuration")
@@ -125,6 +128,10 @@ type Manager struct {
 	resolvPath    string
 	runner        RunnerFunc
 	lookPath      func(string) (string, error)
+	f2bMu         sync.Mutex
+	f2bProbeMu    sync.Mutex
+	f2bCached     Fail2banReport
+	f2bCachedAt   time.Time
 }
 
 func New(opts Options) *Manager {
@@ -510,7 +517,59 @@ func RemoveAuthorizedKey(path, id string) error {
 
 // ---- Fail2ban & Active Sessions ----
 
+// InvalidateFail2banCache clears the cached Fail2banStatus report.
+func (m *Manager) InvalidateFail2banCache() {
+	m.f2bMu.Lock()
+	m.f2bCached = Fail2banReport{}
+	m.f2bCachedAt = time.Time{}
+	m.f2bMu.Unlock()
+}
+
+func cloneFail2banReport(r Fail2banReport) Fail2banReport {
+	if len(r.Jails) > 0 {
+		jails := make([]Fail2banJail, len(r.Jails))
+		for i, j := range r.Jails {
+			if len(j.BannedIPs) > 0 {
+				ips := make([]string, len(j.BannedIPs))
+				copy(ips, j.BannedIPs)
+				j.BannedIPs = ips
+			}
+			jails[i] = j
+		}
+		r.Jails = jails
+	}
+	return r
+}
+
 func (m *Manager) Fail2banStatus(ctx context.Context) (Fail2banReport, error) {
+	m.f2bMu.Lock()
+	if !m.f2bCachedAt.IsZero() && time.Since(m.f2bCachedAt) < fail2banCacheTTL {
+		rep := cloneFail2banReport(m.f2bCached)
+		m.f2bMu.Unlock()
+		return rep, nil
+	}
+	m.f2bMu.Unlock()
+
+	m.f2bProbeMu.Lock()
+	defer m.f2bProbeMu.Unlock()
+
+	m.f2bMu.Lock()
+	if !m.f2bCachedAt.IsZero() && time.Since(m.f2bCachedAt) < fail2banCacheTTL {
+		rep := cloneFail2banReport(m.f2bCached)
+		m.f2bMu.Unlock()
+		return rep, nil
+	}
+	m.f2bMu.Unlock()
+
+	rep := m.fetchFail2banStatus(ctx)
+	m.f2bMu.Lock()
+	m.f2bCached = cloneFail2banReport(rep)
+	m.f2bCachedAt = time.Now()
+	m.f2bMu.Unlock()
+	return rep, nil
+}
+
+func (m *Manager) fetchFail2banStatus(ctx context.Context) Fail2banReport {
 	if _, err := m.lookPath("fail2ban-client"); err != nil {
 		return Fail2banReport{
 			Available: false,
@@ -518,7 +577,7 @@ func (m *Manager) Fail2banStatus(ctx context.Context) (Fail2banReport, error) {
 			Active:    false,
 			Jails:     []Fail2banJail{},
 			Message:   "dryrun: fail2ban-client binary not installed on host",
-		}, nil
+		}
 	}
 	out, err := m.runCLI(ctx, "fail2ban-client", "status")
 	if err != nil {
@@ -527,7 +586,7 @@ func (m *Manager) Fail2banStatus(ctx context.Context) (Fail2banReport, error) {
 			Active:    false,
 			Jails:     []Fail2banJail{},
 			Message:   cleanErr(err, out),
-		}, nil
+		}
 	}
 	jailNames := parseFail2banJailList(string(out))
 	jails := make([]Fail2banJail, 0, len(jailNames))
@@ -541,7 +600,7 @@ func (m *Manager) Fail2banStatus(ctx context.Context) (Fail2banReport, error) {
 		}
 		jails = append(jails, parseFail2banJailStatus(jn, string(jOut)))
 	}
-	return Fail2banReport{Available: true, Active: true, Jails: jails}, nil
+	return Fail2banReport{Available: true, Active: true, Jails: jails}
 }
 
 func (m *Manager) Fail2banUnban(ctx context.Context, jail, ip string) error {
@@ -559,6 +618,26 @@ func (m *Manager) Fail2banUnban(ctx context.Context, jail, ip string) error {
 	if err != nil {
 		return errors.New(cleanErr(err, out))
 	}
+	m.InvalidateFail2banCache()
+	return nil
+}
+
+func (m *Manager) Fail2banBan(ctx context.Context, jail, ip string) error {
+	if !jailRe.MatchString(jail) {
+		return fmt.Errorf("%w: %q", ErrInvalidJail, jail)
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return fmt.Errorf("%w: %q", ErrInvalidIP, ip)
+	}
+	if _, err := m.lookPath("fail2ban-client"); err != nil {
+		return ErrToolUnavailable
+	}
+	out, err := m.runCLI(ctx, "fail2ban-client", "set", jail, "banip", addr.String())
+	if err != nil {
+		return errors.New(cleanErr(err, out))
+	}
+	m.InvalidateFail2banCache()
 	return nil
 }
 
