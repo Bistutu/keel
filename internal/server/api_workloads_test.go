@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
@@ -75,7 +76,7 @@ func TestAPISitesLifecycleProbeStatsRevisionsAndDrift(t *testing.T) {
 	if vc < 1 {
 		t.Fatalf("expected fakeProxyDriver Validate to run on POST /sites, got validate=%d", vc)
 	}
-	if applyRes, aErr := srv.proxy.ApplyConfig(t.Context(), "admin", "web"); aErr != nil || !applyRes.Reloaded {
+	if applyRes, aErr := srv.proxy.ApplyConfig(context.Background(), "admin", "web"); aErr != nil || !applyRes.Reloaded {
 		t.Fatalf("ApplyConfig via fakeProxyDriver failed: %+v err=%v", applyRes, aErr)
 	}
 

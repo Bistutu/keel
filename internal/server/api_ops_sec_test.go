@@ -2,6 +2,7 @@ package server
 
 import (
 	"compress/gzip"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
@@ -516,7 +517,7 @@ func TestAPIAuditAlertsAndWebhookDelivery(t *testing.T) {
 	}
 
 	// Trigger evaluation so alert history + state are populated
-	_, _ = srv.alerts.Evaluate(t.Context(), alerts.Snapshot{CPU: 95})
+	_, _ = srv.alerts.Evaluate(context.Background(), alerts.Snapshot{CPU: 95})
 	rec, resp = doJSON(t, h, http.MethodGet, "/api/v1/alerts/history?limit=10", nil, sess, "", "")
 	if rec.Code != http.StatusOK || !strings.Contains(string(resp.Data), rule.ID) {
 		t.Fatalf("GET /alerts/history missing fired event: %d %s", rec.Code, rec.Body.String())

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -244,7 +245,7 @@ func TestMCPHTTPAllProvidersResourcesToolsAndScopeMatrix(t *testing.T) {
 	_, _ = doJSON(t, h, http.MethodPost, "/api/v1/alerts/rules", map[string]any{
 		"name": "MCP CPU", "type": alerts.TypeCPUHigh, "threshold": 50, "for_seconds": 0, "cooldown_minutes": 5, "severity": "warning", "enabled": true,
 	}, sess, csrf, "")
-	_, _ = srv.alerts.Evaluate(t.Context(), alerts.Snapshot{CPU: 91})
+	_, _ = srv.alerts.Evaluate(context.Background(), alerts.Snapshot{CPU: 91})
 
 	_, schedResp := doJSON(t, h, http.MethodPost, "/api/v1/schedules", map[string]any{
 		"name": "MCP Backup", "task_type": "backup_site_config", "task_params": map[string]string{"site": "mcp-site"}, "cron_expr": "0 4 * * *", "enabled": true,
