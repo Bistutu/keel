@@ -71,7 +71,7 @@ vulncheck:
 	@if command -v govulncheck >/dev/null 2>&1; then \
 	  govulncheck ./...; \
 	else \
-	  echo "govulncheck not installed. Install with: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4" >&2; \
+	  echo "govulncheck not installed. Install with: go install golang.org/x/vuln/cmd/govulncheck@latest" >&2; \
 	  exit 1; \
 	fi
 

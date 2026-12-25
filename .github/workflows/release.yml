@@ -52,7 +52,7 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache: false
 
       - name: Cache Go build & audit tools
@@ -61,8 +61,8 @@ jobs:
           path: |
             ~/.cache/go-build
             ~/go/bin
-          key: go-release-verify-go1.24-${{ hashFiles('go.mod') }}
-          restore-keys: go-release-verify-go1.24-
+          key: go-release-verify-go1.26-${{ hashFiles('go.mod') }}
+          restore-keys: go-release-verify-go1.26-
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -194,7 +194,7 @@ jobs:
           diff -rq docs/assets site/assets
           export PATH="$HOME/go/bin:$PATH"
           if ! command -v govulncheck >/dev/null 2>&1; then
-            (cd /tmp && GOBIN="$HOME/go/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4)
+            (cd /tmp && GOBIN="$HOME/go/bin" go install golang.org/x/vuln/cmd/govulncheck@latest)
           fi
           govulncheck ./...
 
@@ -215,17 +215,17 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache: false
 
       - name: Cache Go build artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
-          key: go-release-build-go1.24-${{ hashFiles('go.mod') }}-${{ github.sha }}
+          key: go-release-build-go1.26-${{ hashFiles('go.mod') }}-${{ github.sha }}
           restore-keys: |
-            go-release-build-go1.24-${{ hashFiles('go.mod') }}-
-            go-release-build-go1.24-
+            go-release-build-go1.26-${{ hashFiles('go.mod') }}-
+            go-release-build-go1.26-
 
       - name: Build multi-platform binaries & deterministic tarballs
         env:
