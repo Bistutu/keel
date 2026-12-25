@@ -25,6 +25,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26"
+          check-latest: true
           cache: false # zero third-party deps (no go.sum); cached explicitly below
 
       - name: Cache Go build & audit tools
@@ -143,6 +144,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26"
+          check-latest: true
           cache: false
 
       - name: Cache Go build artifacts
@@ -194,6 +196,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26"
+          check-latest: true
           cache: false
 
       - name: Cache Go build artifacts
@@ -244,6 +247,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26"
+          check-latest: true
           cache: false
 
       - name: Cache Go build artifacts
@@ -268,6 +272,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26"
+          check-latest: true
           cache: false
 
       - name: Cache Go build artifacts
