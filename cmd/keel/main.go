@@ -563,6 +563,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=%s
+EnvironmentFile=-/etc/keel.env
 ExecStart=%s serve --data %s --addr %s
 WorkingDirectory=%s
 Restart=on-failure
@@ -571,7 +572,7 @@ TimeoutStopSec=15
 UMask=0027
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=%s /etc/systemd/system /etc/caddy /etc/nginx
+ReadWritePaths=%s /etc/systemd/system -/etc/caddy -/etc/nginx
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_KILL
 LockPersonality=true
 LimitNOFILE=65536
@@ -593,6 +594,7 @@ Wants=network-online.target
 Type=simple
 User=%s
 Group=%s
+EnvironmentFile=-/etc/keel.env
 ExecStart=%s serve --data %s --addr %s
 WorkingDirectory=%s
 Restart=on-failure
@@ -622,6 +624,55 @@ WantedBy=multi-user.target
 `, defaultRepo, user, user, binPath, dataDir, addr, dataDir, dataDir), nil
 }
 
+func normalizeReleaseTag(ver string) string {
+	v := strings.TrimSpace(ver)
+	if v == "" || v == "latest" {
+		return "latest"
+	}
+	if !strings.HasPrefix(v, "v") {
+		return "v" + v
+	}
+	return v
+}
+
+func resolveLatestReleaseTag(client *http.Client, repo string) (string, error) {
+	noRedirect := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: client.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	latestURL := fmt.Sprintf("https://github.com/%s/releases/latest", repo)
+	req, err := http.NewRequest(http.MethodHead, latestURL, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	_, _ = io.CopyN(io.Discard, resp.Body, 4096)
+	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
+		return "", fmt.Errorf("unexpected HTTP %d resolving %s", resp.StatusCode, latestURL)
+	}
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	const marker = "/releases/tag/"
+	idx := strings.LastIndex(loc, marker)
+	if idx < 0 {
+		return "", fmt.Errorf("unexpected redirect location %q", loc)
+	}
+	tag := strings.TrimSpace(loc[idx+len(marker):])
+	if q := strings.IndexAny(tag, "?#"); q >= 0 {
+		tag = tag[:q]
+	}
+	if tag == "" || strings.ContainsAny(tag, "/\\ \t\r\n") {
+		return "", fmt.Errorf("invalid resolved tag %q", tag)
+	}
+	return tag, nil
+}
+
 func runUpgrade(args []string) {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	targetVer := fs.String("version", "latest", fmt.Sprintf("release tag to install (e.g. latest or v%s)", version))
@@ -630,24 +681,24 @@ func runUpgrade(args []string) {
 	dryRun := fs.Bool("dry-run", false, "print download & verification plan without modifying disk")
 	parseFlags(fs, args)
 
+	normalizedVer := normalizeReleaseTag(*targetVer)
 	binName := fmt.Sprintf("keel-%s-%s", goruntime.GOOS, goruntime.GOARCH)
 	if goruntime.GOOS == "linux" && goruntime.GOARCH == "arm" {
 		binName = "keel-linux-armv7"
 	}
-	var baseURL string
-	if *targetVer == "latest" {
-		baseURL = fmt.Sprintf("https://github.com/%s/releases/latest/download", *repo)
-	} else {
-		baseURL = fmt.Sprintf("https://github.com/%s/releases/download/%s", *repo, *targetVer)
-	}
-	binURL := baseURL + "/" + binName
-	sumsURL := baseURL + "/SHA256SUMS.txt"
 	dest := filepath.Join(*installDir, "keel")
 
 	if *dryRun {
+		var baseURL string
+		if normalizedVer == "latest" {
+			baseURL = fmt.Sprintf("https://github.com/%s/releases/latest/download", *repo)
+			fmt.Printf("[dry-run] Resolve latest tag via: https://github.com/%s/releases/latest\n", *repo)
+		} else {
+			baseURL = fmt.Sprintf("https://github.com/%s/releases/download/%s", *repo, normalizedVer)
+		}
 		fmt.Printf("[dry-run] Current version: %s (%s)\n", version, commit)
-		fmt.Printf("[dry-run] Download binary: %s\n", binURL)
-		fmt.Printf("[dry-run] Download sums:   %s\n", sumsURL)
+		fmt.Printf("[dry-run] Download binary: %s/%s\n", baseURL, binName)
+		fmt.Printf("[dry-run] Download sums:   %s/SHA256SUMS.txt\n", baseURL)
 		fmt.Printf("[dry-run] Verify SHA-256 of %s before atomic swap\n", binName)
 		fmt.Printf("[dry-run] Backup %s -> %s.prev\n", dest, dest)
 		fmt.Printf("[dry-run] Install new binary -> %s (0755)\n", dest)
@@ -661,6 +712,19 @@ func runUpgrade(args []string) {
 			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 		},
 	}
+
+	resolvedTag := normalizedVer
+	if resolvedTag == "latest" {
+		tag, err := resolveLatestReleaseTag(client, *repo)
+		if err != nil {
+			fatalf("resolve latest release tag: %v", err)
+		}
+		resolvedTag = tag
+	}
+	baseURL := fmt.Sprintf("https://github.com/%s/releases/download/%s", *repo, resolvedTag)
+	binURL := baseURL + "/" + binName
+	sumsURL := baseURL + "/SHA256SUMS.txt"
+
 	sumsBody, err := httpGetBytes(client, sumsURL, 1<<20)
 	if err != nil {
 		fatalf("download SHA256SUMS.txt: %v", err)
@@ -707,7 +771,7 @@ func runUpgrade(args []string) {
 		_ = os.Rename(prev, dest)
 		fatalf("atomic install failed: %v", err)
 	}
-	fmt.Printf("Upgraded %s (SHA-256 verified: %s)\nRollback: mv %s %s\n", dest, actual, prev, dest)
+	fmt.Printf("Upgraded %s to %s (SHA-256 verified: %s)\nRollback: mv %s %s\n", dest, resolvedTag, actual, prev, dest)
 }
 
 func httpGetBytes(client *http.Client, url string, maxBytes int64) ([]byte, error) {

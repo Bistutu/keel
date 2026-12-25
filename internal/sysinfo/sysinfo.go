@@ -2,10 +2,12 @@ package sysinfo
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -22,10 +24,47 @@ import (
 )
 
 const (
-	tier1Cap = 120 // ~5 min @ 2.5-3s
-	tier2Cap = 60  // 1h @ 1m
-	tier3Cap = 144 // 24h @ 10m
+	tier1Cap            = 120 // ~5 min @ 2.5-3s
+	tier2Cap            = 60  // 1h @ 1m
+	tier3Cap            = 144 // 24h @ 10m
+	portInodeRescanWait = 10 * time.Second
 )
+
+var (
+	procBufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 16*1024)
+			return &b
+		},
+	}
+
+	darwinStaticOnce sync.Once
+	darwinKernel     string
+	darwinMemTotal   uint64
+	darwinBootTime   int64
+)
+
+func getDarwinStatic() (kernel string, memTotal uint64, bootTime int64) {
+	darwinStaticOnce.Do(func() {
+		darwinKernel = runShort("uname", "-r")
+		if out := runShort("sysctl", "-n", "hw.memsize"); out != "" {
+			if total, err := strconv.ParseUint(out, 10, 64); err == nil {
+				darwinMemTotal = total
+			}
+		}
+		if out := runShort("sysctl", "-n", "kern.boottime"); out != "" {
+			if idx := strings.Index(out, "sec = "); idx >= 0 {
+				rest := out[idx+6:]
+				if comma := strings.IndexByte(rest, ','); comma > 0 {
+					if sec, err := strconv.ParseInt(strings.TrimSpace(rest[:comma]), 10, 64); err == nil && sec > 0 {
+						darwinBootTime = sec
+					}
+				}
+			}
+		}
+	})
+	return darwinKernel, darwinMemTotal, darwinBootTime
+}
 
 // DeltaTracker computes per-second rates or diffs across monotonic counter snapshots.
 type DeltaTracker[K comparable] struct {
@@ -89,12 +128,14 @@ type Sampler struct {
 	stopOnce sync.Once
 	wg       sync.WaitGroup
 
+	procRoot   string
 	static     staticHost
 	prevCPU    map[string]cpuTick
 	netDelta   *DeltaTracker[string]
 	diskDelta  *DeltaTracker[string]
 	portsAt    time.Time
 	portsCache []model.ListeningPort
+	portInodes *portInodeCache
 	swapAt     time.Time
 	swapTotal  uint64
 	swapUsed   uint64
@@ -102,14 +143,43 @@ type Sampler struct {
 
 func NewSampler() *Sampler {
 	return &Sampler{
-		tierLive:  make([]model.MetricPoint, 0, tier1Cap),
-		tier1m:    make([]model.MetricPoint, 0, tier2Cap),
-		tier10m:   make([]model.MetricPoint, 0, tier3Cap),
-		stopCh:    make(chan struct{}),
-		prevCPU:   make(map[string]cpuTick),
-		netDelta:  NewDeltaTracker[string](),
-		diskDelta: NewDeltaTracker[string](),
+		tierLive:   make([]model.MetricPoint, 0, tier1Cap),
+		tier1m:     make([]model.MetricPoint, 0, tier2Cap),
+		tier10m:    make([]model.MetricPoint, 0, tier3Cap),
+		stopCh:     make(chan struct{}),
+		procRoot:   "/proc",
+		prevCPU:    make(map[string]cpuTick),
+		netDelta:   NewDeltaTracker[string](),
+		diskDelta:  NewDeltaTracker[string](),
+		portInodes: newPortInodeCache(),
 	}
+}
+
+// SetProcRoot configures an alternate procfs root (default "/proc") for
+// deterministic fixture-based unit/simulation testing.
+func (s *Sampler) SetProcRoot(root string) {
+	cleaned := strings.TrimSpace(root)
+	if cleaned == "" {
+		cleaned = "/proc"
+	}
+	s.mu.Lock()
+	s.procRoot = cleaned
+	s.portsAt = time.Time{}
+	s.portsCache = nil
+	s.mu.Unlock()
+	if s.portInodes != nil {
+		s.portInodes.reset()
+	}
+}
+
+func (s *Sampler) effectiveProcRoot() string {
+	s.mu.RLock()
+	r := s.procRoot
+	s.mu.RUnlock()
+	if r == "" {
+		return "/proc"
+	}
+	return r
 }
 
 func (s *Sampler) Start(interval time.Duration) {
@@ -205,24 +275,10 @@ func (s *Sampler) initStatic() {
 			s.static.hostname = h
 		}
 		if runtime.GOOS == "darwin" {
-			s.static.kernel = runShort("uname", "-r")
-			if out := runShort("sysctl", "-n", "hw.memsize"); out != "" {
-				if total, err := strconv.ParseUint(out, 10, 64); err == nil {
-					s.static.memTotalBytes = total
-				}
-			}
-			if out := runShort("sysctl", "-n", "kern.boottime"); out != "" {
-				if idx := strings.Index(out, "sec = "); idx >= 0 {
-					rest := out[idx+6:]
-					if comma := strings.IndexByte(rest, ','); comma > 0 {
-						if sec, err := strconv.ParseInt(strings.TrimSpace(rest[:comma]), 10, 64); err == nil && sec > 0 {
-							s.static.bootTimeUnix = sec
-						}
-					}
-				}
-			}
+			s.static.kernel, s.static.memTotalBytes, s.static.bootTimeUnix = getDarwinStatic()
 		} else {
-			if raw, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+			procRoot := s.effectiveProcRoot()
+			if raw, err := os.ReadFile(filepath.Join(procRoot, "sys/kernel/osrelease")); err == nil {
 				s.static.kernel = strings.TrimSpace(string(raw))
 			}
 			// Respect LXC/Docker cgroup CPU quota if smaller than host cores.
@@ -260,7 +316,7 @@ func (s *Sampler) sampleOnce() {
 	cachedPorts := s.portsCache
 	s.mu.RUnlock()
 	if needPorts {
-		cachedPorts = CheckListeningPorts()
+		cachedPorts = s.collectListeningPorts()
 		s.mu.Lock()
 		s.portsCache = cachedPorts
 		s.portsAt = now
@@ -416,8 +472,53 @@ func (s *Sampler) collectDarwin(m *model.HostMetrics, now time.Time) {
 	}
 }
 
+func readProcFileBuf(path string, buf *[]byte) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b := (*buf)[:0]
+	if cap(b) < 4096 {
+		b = make([]byte, 0, 8192)
+	}
+	const maxProcRead = 1 << 20
+	for {
+		if len(b) == cap(b) {
+			if cap(b) >= maxProcRead {
+				break
+			}
+			nb := make([]byte, len(b), cap(b)*2)
+			copy(nb, b)
+			b = nb
+		}
+		n, rErr := f.Read(b[len(b):cap(b)])
+		if n > 0 {
+			b = b[:len(b)+n]
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			*buf = b[:0]
+			return nil, rErr
+		}
+	}
+	*buf = b
+	return b, nil
+}
+
 func (s *Sampler) collectLinux(m *model.HostMetrics, now time.Time) {
-	if raw, err := os.ReadFile("/proc/uptime"); err == nil {
+	procRoot := s.effectiveProcRoot()
+	bufPtr := procBufPool.Get().(*[]byte)
+	defer func() {
+		if cap(*bufPtr) <= 256*1024 {
+			*bufPtr = (*bufPtr)[:0]
+			procBufPool.Put(bufPtr)
+		}
+	}()
+
+	if raw, err := readProcFileBuf(filepath.Join(procRoot, "uptime"), bufPtr); err == nil {
 		fields := strings.Fields(string(raw))
 		if len(fields) > 0 {
 			if up, err := strconv.ParseFloat(fields[0], 64); err == nil {
@@ -425,7 +526,7 @@ func (s *Sampler) collectLinux(m *model.HostMetrics, now time.Time) {
 			}
 		}
 	}
-	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
+	if raw, err := readProcFileBuf(filepath.Join(procRoot, "loadavg"), bufPtr); err == nil {
 		fields := strings.Fields(string(raw))
 		if len(fields) >= 3 {
 			m.Load1, _ = strconv.ParseFloat(fields[0], 64)
@@ -433,7 +534,7 @@ func (s *Sampler) collectLinux(m *model.HostMetrics, now time.Time) {
 			m.Load15, _ = strconv.ParseFloat(fields[2], 64)
 		}
 	}
-	if raw, err := os.ReadFile("/proc/stat"); err == nil {
+	if raw, err := readProcFileBuf(filepath.Join(procRoot, "stat"), bufPtr); err == nil {
 		ticks := parseProcStat(string(raw))
 		s.mu.Lock()
 		if agg, ok := ticks["cpu"]; ok {
@@ -445,7 +546,7 @@ func (s *Sampler) collectLinux(m *model.HostMetrics, now time.Time) {
 		}
 		var perCore []float64
 		for idx := 0; idx < max(m.CPUCores, 256); idx++ {
-			k := fmt.Sprintf("cpu%d", idx)
+			k := "cpu" + strconv.Itoa(idx)
 			cur, ok := ticks[k]
 			if !ok {
 				break
@@ -462,7 +563,7 @@ func (s *Sampler) collectLinux(m *model.HostMetrics, now time.Time) {
 		m.PerCoreCPU = perCore
 		m.CPUIsEstimate = false
 	}
-	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
+	if raw, err := readProcFileBuf(filepath.Join(procRoot, "meminfo"), bufPtr); err == nil {
 		mi := parseProcMeminfo(string(raw))
 		m.MemTotalBytes = mi.total
 		m.MemUsedBytes = mi.used
@@ -470,7 +571,7 @@ func (s *Sampler) collectLinux(m *model.HostMetrics, now time.Time) {
 		m.SwapTotalBytes = mi.swapTotal
 		m.SwapUsedBytes = mi.swapUsed
 	}
-	if raw, err := os.ReadFile("/proc/net/dev"); err == nil {
+	if raw, err := readProcFileBuf(filepath.Join(procRoot, "net/dev"), bufPtr); err == nil {
 		counters := parseProcNetDev(string(raw))
 		var totalRx, totalTx uint64
 		for i := range m.Interfaces {
@@ -486,27 +587,10 @@ func (s *Sampler) collectLinux(m *model.HostMetrics, now time.Time) {
 		m.NetRxBPS = totalRx
 		m.NetTxBPS = totalTx
 	}
-	if raw, err := os.ReadFile("/proc/diskstats"); err == nil {
+	if raw, err := readProcFileBuf(filepath.Join(procRoot, "diskstats"), bufPtr); err == nil {
 		rBytes, wBytes := parseProcDiskstats(string(raw))
 		m.DiskReadBPS = s.diskDelta.Rate("read", rBytes, now)
 		m.DiskWriteBPS = s.diskDelta.Rate("write", wBytes, now)
-	}
-}
-
-func collectDiskStatfs(m *model.HostMetrics, path string) {
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(path, &st); err != nil {
-		return
-	}
-	bsize := uint64(st.Bsize)
-	total := st.Blocks * bsize
-	free := st.Bavail * bsize
-	m.DiskTotalBytes = total
-	if total >= free {
-		m.DiskUsedBytes = total - free
-	}
-	if st.Files > 0 && st.Files >= st.Ffree {
-		m.DiskInodePercent = round2(float64(st.Files-st.Ffree) / float64(st.Files) * 100)
 	}
 }
 
@@ -537,30 +621,246 @@ func collectInterfaces() []model.NetInterface {
 	return out
 }
 
-// CheckListeningPorts uses pure-Go /proc/net/tcp{,6} on Linux (no lsof needed on Alpine!)
-// and lsof on macOS.
-func CheckListeningPorts() []model.ListeningPort {
+type inodeProc struct {
+	pid  int
+	comm string
+}
+
+type portInodeCache struct {
+	mu           sync.Mutex
+	byInode      map[uint64]inodeProc
+	lastFullScan time.Time
+	lastProcRoot string
+}
+
+func newPortInodeCache() *portInodeCache {
+	return &portInodeCache{
+		byInode: make(map[uint64]inodeProc, 64),
+	}
+}
+
+func (c *portInodeCache) reset() {
+	c.mu.Lock()
+	clear(c.byInode)
+	c.lastFullScan = time.Time{}
+	c.lastProcRoot = ""
+	c.mu.Unlock()
+}
+
+var defaultPortCache = newPortInodeCache()
+
+type procPortEntry struct {
+	port  model.ListeningPort
+	inode uint64
+}
+
+type portDedupKey struct {
+	proto string
+	addr  string
+	port  int
+}
+
+func (s *Sampler) collectListeningPorts() []model.ListeningPort {
 	if runtime.GOOS == "linux" {
-		var ports []model.ListeningPort
-		seen := make(map[string]bool)
-		for _, pair := range [][2]string{{"tcp", "/proc/net/tcp"}, {"tcp6", "/proc/net/tcp6"}} {
-			raw, err := os.ReadFile(pair[1])
+		if s.portInodes == nil {
+			s.portInodes = newPortInodeCache()
+		}
+		if ports := collectPortsLinux(s.effectiveProcRoot(), s.portInodes); len(ports) > 0 {
+			return ports
+		}
+		if s.effectiveProcRoot() != "/proc" {
+			return []model.ListeningPort{}
+		}
+	}
+	return CheckListeningPorts()
+}
+
+// collectPortsLinux parses <procRoot>/net/tcp{,6} listening sockets first and
+// resolves socket inodes to (PID, Process) via a cached inode table. In steady
+// state (all listening inodes known), ZERO /proc/<pid>/fd walks occur; full
+// rescans are additionally rate-limited to >=10s so unowned root sockets never
+// cause repeated FD storms when running non-root.
+func collectPortsLinux(procRoot string, cache *portInodeCache) []model.ListeningPort {
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	if cache == nil {
+		cache = defaultPortCache
+	}
+	bufPtr := procBufPool.Get().(*[]byte)
+	defer func() {
+		if cap(*bufPtr) <= 256*1024 {
+			*bufPtr = (*bufPtr)[:0]
+			procBufPool.Put(bufPtr)
+		}
+	}()
+
+	entries := make([]procPortEntry, 0, 32)
+	seen := make(map[portDedupKey]struct{}, 32)
+	for _, pair := range [2][2]string{{"tcp", "net/tcp"}, {"tcp6", "net/tcp6"}} {
+		raw, err := readProcFileBuf(filepath.Join(procRoot, pair[1]), bufPtr)
+		if err != nil {
+			continue
+		}
+		for _, e := range parseProcNetTCPWithInode(raw, pair[0]) {
+			k := portDedupKey{proto: e.port.Proto, addr: e.port.Address, port: e.port.Port}
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				entries = append(entries, e)
+			}
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+
+	now := time.Now()
+	var missing map[uint64]struct{}
+	cache.mu.Lock()
+	if cache.lastProcRoot != procRoot {
+		clear(cache.byInode)
+		cache.lastFullScan = time.Time{}
+		cache.lastProcRoot = procRoot
+	}
+	for i := range entries {
+		ino := entries[i].inode
+		if ino == 0 {
+			continue
+		}
+		if info, ok := cache.byInode[ino]; ok {
+			entries[i].port.PID = info.pid
+			entries[i].port.Process = info.comm
+			continue
+		}
+		if missing == nil {
+			missing = make(map[uint64]struct{}, 8)
+		}
+		missing[ino] = struct{}{}
+	}
+	// Rate-limit full /proc/<pid>/fd refreshes when unchanged; always scan when
+	// genuinely new listening inodes appear or >= portInodeRescanWait elapsed.
+	needScan := len(missing) > 0 && (cache.lastFullScan.IsZero() || now.Sub(cache.lastFullScan) >= portInodeRescanWait || len(cache.byInode) == 0)
+	if len(missing) > 0 && !needScan {
+		// New listening socket appeared within the 10s window — scan specifically for it.
+		needScan = true
+	}
+	cache.mu.Unlock()
+
+	if needScan {
+		resolved := scanProcSocketInodes(procRoot, missing, bufPtr)
+		cache.mu.Lock()
+		if cache.lastProcRoot == procRoot {
+			// Prune stale inodes when table grows past active listeners (10h soak bound).
+			if len(cache.byInode) > 256 {
+				active := make(map[uint64]struct{}, len(entries))
+				for _, e := range entries {
+					if e.inode > 0 {
+						active[e.inode] = struct{}{}
+					}
+				}
+				for k := range cache.byInode {
+					if _, keep := active[k]; !keep {
+						delete(cache.byInode, k)
+					}
+				}
+			}
+			for ino := range missing {
+				if info, ok := resolved[ino]; ok {
+					cache.byInode[ino] = info
+				} else {
+					// Negative-cache unreadable/root-owned inodes so non-root hosts
+					// don't re-walk /proc/<pid>/fd on every tick.
+					cache.byInode[ino] = inodeProc{}
+				}
+			}
+			cache.lastFullScan = now
+		}
+		cache.mu.Unlock()
+		for i := range entries {
+			if info, ok := resolved[entries[i].inode]; ok {
+				entries[i].port.PID = info.pid
+				entries[i].port.Process = info.comm
+			}
+		}
+	}
+
+	ports := make([]model.ListeningPort, len(entries))
+	for i := range entries {
+		ports[i] = entries[i].port
+	}
+	sort.Slice(ports, func(i, j int) bool { return ports[i].Port < ports[j].Port })
+	if len(ports) > 64 {
+		ports = ports[:64]
+	}
+	return ports
+}
+
+func scanProcSocketInodes(procRoot string, need map[uint64]struct{}, scratch *[]byte) map[uint64]inodeProc {
+	found := make(map[uint64]inodeProc, len(need))
+	if len(need) == 0 {
+		return found
+	}
+	procEntries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return found
+	}
+	for _, pe := range procEntries {
+		if len(found) == len(need) {
+			break
+		}
+		if !pe.IsDir() {
+			continue
+		}
+		name := pe.Name()
+		if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		pid, err := strconv.Atoi(name)
+		if err != nil {
+			continue
+		}
+		fdDir := filepath.Join(procRoot, name, "fd")
+		fds, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		var comm string
+		commLoaded := false
+		for _, fd := range fds {
+			target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+			if err != nil || !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
+				continue
+			}
+			ino, err := strconv.ParseUint(target[8:len(target)-1], 10, 64)
 			if err != nil {
 				continue
 			}
-			for _, p := range parseProcNetTCP(string(raw), pair[0]) {
-				k := fmt.Sprintf("%s:%s:%d", p.Proto, p.Address, p.Port)
-				if !seen[k] {
-					seen[k] = true
-					ports = append(ports, p)
+			if _, want := need[ino]; !want {
+				continue
+			}
+			if _, already := found[ino]; already {
+				continue
+			}
+			if !commLoaded {
+				commLoaded = true
+				if raw, rErr := readProcFileBuf(filepath.Join(procRoot, name, "comm"), scratch); rErr == nil {
+					comm = strings.TrimSpace(string(raw))
 				}
 			}
-		}
-		if len(ports) > 0 {
-			sort.Slice(ports, func(i, j int) bool { return ports[i].Port < ports[j].Port })
-			if len(ports) > 64 {
-				ports = ports[:64]
+			found[ino] = inodeProc{pid: pid, comm: comm}
+			if len(found) == len(need) {
+				break
 			}
+		}
+	}
+	return found
+}
+
+// CheckListeningPorts uses pure-Go /proc/net/tcp{,6} on Linux (no lsof needed on Alpine!)
+// with a cached socket-inode-to-process table, and lsof on macOS.
+func CheckListeningPorts() []model.ListeningPort {
+	if runtime.GOOS == "linux" {
+		if ports := collectPortsLinux("/proc", defaultPortCache); len(ports) > 0 {
 			return ports
 		}
 	}
@@ -747,7 +1047,7 @@ func BuildAttention(
 			Title:       fmt.Sprintf("%d configuration drift items detected", len(drift)),
 			Detail:      "Disk files differ from last recorded SHA-256 checksums. Adopt or rollback.",
 			ActionLabel: "Inspect drift",
-			ActionRoute: "plans",
+			ActionRoute: "plans?tab=drift",
 		})
 	}
 	if IsNonLoopbackBind(bindAddr) {
@@ -820,7 +1120,7 @@ func BuildAttention(
 				Title:       fmt.Sprintf("Stack %s is %s", st.Name, st.Status),
 				Detail:      "Check container logs or roll back Compose config.",
 				ActionLabel: "Open stacks",
-				ActionRoute: "stacks",
+				ActionRoute: "containers",
 			})
 		}
 	}
@@ -997,49 +1297,160 @@ func isWholeDisk(name string) bool {
 }
 
 func parseProcNetTCP(raw, proto string) []model.ListeningPort {
-	var out []model.ListeningPort
-	lines := strings.Split(raw, "\n")
-	for i := 1; i < len(lines); i++ {
-		f := strings.Fields(lines[i])
-		if len(f) < 4 || f[3] != "0A" { // 0x0A = TCP_LISTEN
+	entries := parseProcNetTCPWithInode([]byte(raw), proto)
+	out := make([]model.ListeningPort, len(entries))
+	for i := range entries {
+		out[i] = entries[i].port
+	}
+	return out
+}
+
+func parseProcNetTCPWithInode(raw []byte, proto string) []procPortEntry {
+	// Skip header line.
+	nl := bytes.IndexByte(raw, '\n')
+	if nl < 0 || nl+1 >= len(raw) {
+		return nil
+	}
+	rest := raw[nl+1:]
+	out := make([]procPortEntry, 0, 16)
+	for len(rest) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(rest, '\n'); idx >= 0 {
+			line = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			line = rest
+			rest = nil
+		}
+		var (
+			localField []byte
+			stateField []byte
+			inodeField []byte
+			col        int
+		)
+		i := 0
+		n := len(line)
+		for i < n && col <= 9 {
+			for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
+				i++
+			}
+			if i >= n {
+				break
+			}
+			start := i
+			for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
+				i++
+			}
+			switch col {
+			case 1:
+				localField = line[start:i]
+			case 3:
+				stateField = line[start:i]
+				if len(stateField) != 2 || stateField[0] != '0' || stateField[1] != 'A' {
+					col = 10 // non-LISTEN socket, skip rest of line immediately
+					continue
+				}
+			case 9:
+				inodeField = line[start:i]
+			}
+			col++
+		}
+		if len(stateField) != 2 || stateField[0] != '0' || stateField[1] != 'A' {
 			continue
 		}
-		addrHex, portHex, ok := strings.Cut(f[1], ":")
-		if !ok {
+		colon := bytes.IndexByte(localField, ':')
+		if colon <= 0 || colon+1 >= len(localField) {
 			continue
 		}
-		port, err := strconv.ParseInt(portHex, 16, 32)
-		if err != nil || port <= 0 {
+		port, ok := parseHexUint32(localField[colon+1:])
+		if !ok || port == 0 {
 			continue
 		}
-		out = append(out, model.ListeningPort{
-			Proto:   proto,
-			Address: decodeProcHexIP(addrHex),
-			Port:    int(port),
+		var ino uint64
+		if len(inodeField) > 0 {
+			ino, _ = parseDecUint64(inodeField)
+		}
+		out = append(out, procPortEntry{
+			port: model.ListeningPort{
+				Proto:   proto,
+				Address: decodeProcHexIPBytes(localField[:colon]),
+				Port:    int(port),
+			},
+			inode: ino,
 		})
 	}
 	return out
 }
 
-func decodeProcHexIP(h string) string {
-	b, err := hex.DecodeString(h)
-	if err != nil {
-		return h
+func parseHexUint32(b []byte) (uint32, bool) {
+	if len(b) == 0 || len(b) > 8 {
+		return 0, false
 	}
-	if len(b) == 4 {
-		return fmt.Sprintf("%d.%d.%d.%d", b[3], b[2], b[1], b[0])
-	}
-	if len(b) == 16 {
-		ip := make(net.IP, 16)
-		for i := 0; i < 16; i += 4 {
-			ip[i] = b[i+3]
-			ip[i+1] = b[i+2]
-			ip[i+2] = b[i+1]
-			ip[i+3] = b[i]
+	var v uint32
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= uint32(c - '0')
+		case c >= 'A' && c <= 'F':
+			v |= uint32(c - 'A' + 10)
+		case c >= 'a' && c <= 'f':
+			v |= uint32(c - 'a' + 10)
+		default:
+			return 0, false
 		}
-		return ip.String()
 	}
-	return h
+	return v, true
+}
+
+func parseDecUint64(b []byte) (uint64, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	var v uint64
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + uint64(c-'0')
+	}
+	return v, true
+}
+
+func decodeProcHexIP(h string) string {
+	return decodeProcHexIPBytes([]byte(h))
+}
+
+func decodeProcHexIPBytes(h []byte) string {
+	var raw [16]byte
+	if len(h) == 8 {
+		if _, err := hex.Decode(raw[:4], h); err != nil {
+			return string(h)
+		}
+		var out [15]byte
+		buf := strconv.AppendUint(out[:0], uint64(raw[3]), 10)
+		buf = append(buf, '.')
+		buf = strconv.AppendUint(buf, uint64(raw[2]), 10)
+		buf = append(buf, '.')
+		buf = strconv.AppendUint(buf, uint64(raw[1]), 10)
+		buf = append(buf, '.')
+		buf = strconv.AppendUint(buf, uint64(raw[0]), 10)
+		return string(buf)
+	}
+	if len(h) == 32 {
+		if _, err := hex.Decode(raw[:16], h); err != nil {
+			return string(h)
+		}
+		var ip [16]byte
+		for i := 0; i < 16; i += 4 {
+			ip[i] = raw[i+3]
+			ip[i+1] = raw[i+2]
+			ip[i+2] = raw[i+1]
+			ip[i+3] = raw[i]
+		}
+		return net.IP(ip[:]).String()
+	}
+	return string(h)
 }
 
 func detectCgroupCPUCores() int {
@@ -1094,7 +1505,7 @@ func getHostMemTotalLinux() uint64 {
 	return hostMemTotal
 }
 
-func lookupUserLinux(uid int) string {
+func passwdSnapshot() map[int]string {
 	passwdCache.mu.Lock()
 	defer passwdCache.mu.Unlock()
 	if info, err := os.Stat("/etc/passwd"); err == nil {
@@ -1106,7 +1517,12 @@ func lookupUserLinux(uid int) string {
 			}
 		}
 	}
-	if name, ok := passwdCache.users[uid]; ok {
+	return passwdCache.users
+}
+
+func lookupUserLinux(uid int) string {
+	users := passwdSnapshot()
+	if name, ok := users[uid]; ok {
 		return name
 	}
 	return strconv.Itoa(uid)
@@ -1135,19 +1551,42 @@ func parseEtcPasswd(raw string) map[int]string {
 }
 
 func parseProcPIDStat(raw string) (ticks uint64, startTime uint64, ok bool) {
-	idx := strings.LastIndexByte(raw, ')')
+	return parseProcPIDStatBytes([]byte(raw))
+}
+
+func parseProcPIDStatBytes(raw []byte) (ticks uint64, startTime uint64, ok bool) {
+	idx := bytes.LastIndexByte(raw, ')')
 	if idx < 0 || idx+2 >= len(raw) {
 		return 0, 0, false
 	}
-	f := strings.Fields(raw[idx+2:])
-	// After ") ", f[0]=state (field 3), f[11]=utime (field 14), f[12]=stime (field 15), f[19]=starttime (field 22).
-	if len(f) <= 19 {
-		return 0, 0, false
+	rest := raw[idx+2:]
+	var ut, st, start uint64
+	var gotUT, gotST, gotStart bool
+	col := 0
+	i := 0
+	n := len(rest)
+	for i < n && col <= 19 {
+		for i < n && (rest[i] == ' ' || rest[i] == '\t' || rest[i] == '\r' || rest[i] == '\n') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		s := i
+		for i < n && rest[i] != ' ' && rest[i] != '\t' && rest[i] != '\r' && rest[i] != '\n' {
+			i++
+		}
+		switch col {
+		case 11:
+			ut, gotUT = parseDecUint64(rest[s:i])
+		case 12:
+			st, gotST = parseDecUint64(rest[s:i])
+		case 19:
+			start, gotStart = parseDecUint64(rest[s:i])
+		}
+		col++
 	}
-	ut, err1 := strconv.ParseUint(f[11], 10, 64)
-	st, err2 := strconv.ParseUint(f[12], 10, 64)
-	start, err3 := strconv.ParseUint(f[19], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
+	if !gotUT || !gotST || !gotStart {
 		return 0, 0, false
 	}
 	return ut + st, start, true
@@ -1166,11 +1605,36 @@ func computeProcCPUPercent(now time.Time, prevAt time.Time, prev procCPUSample, 
 }
 
 func listProcessesLinux() []model.ProcessInfo {
-	entries, err := os.ReadDir("/proc")
+	return listProcessesLinuxFrom("/proc")
+}
+
+func firstTokenBytes(b []byte) []byte {
+	b = bytes.TrimSpace(b)
+	for i, c := range b {
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			return b[:i]
+		}
+	}
+	return b
+}
+
+func listProcessesLinuxFrom(procRoot string) []model.ProcessInfo {
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	entries, err := os.ReadDir(procRoot)
 	if err != nil {
 		return nil
 	}
 	memTotal := getHostMemTotalLinux()
+	if procRoot != "/proc" {
+		if raw, mErr := os.ReadFile(filepath.Join(procRoot, "meminfo")); mErr == nil {
+			if mt := parseProcMeminfo(string(raw)).total; mt > 0 {
+				memTotal = mt
+			}
+		}
+	}
+	users := passwdSnapshot()
 	now := time.Now()
 	curSamples := make(map[int]procCPUSample, len(entries))
 
@@ -1179,74 +1643,115 @@ func listProcessesLinux() []model.ProcessInfo {
 	prevSamples := procCPU.samples
 	procCPU.mu.Unlock()
 
-	var out []model.ProcessInfo
+	bufPtr := procBufPool.Get().(*[]byte)
+	defer func() {
+		if cap(*bufPtr) <= 256*1024 {
+			*bufPtr = (*bufPtr)[:0]
+			procBufPool.Put(bufPtr)
+		}
+	}()
+
+	out := make([]model.ProcessInfo, 0, min(len(entries), 128))
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
-		pid, err := strconv.Atoi(e.Name())
+		pidName := e.Name()
+		if len(pidName) == 0 || pidName[0] < '0' || pidName[0] > '9' {
+			continue
+		}
+		pid, err := strconv.Atoi(pidName)
 		if err != nil {
 			continue
 		}
-		statusRaw, sErr := os.ReadFile("/proc/" + e.Name() + "/status")
+		pidDir := procRoot + "/" + pidName
+		statusRaw, sErr := readProcFileBuf(pidDir+"/status", bufPtr)
 		if sErr != nil {
 			continue
 		}
 		var p model.ProcessInfo
 		p.PID = pid
 		uid := -1
-		rest := string(statusRaw)
+		rest := statusRaw
 		for len(rest) > 0 {
-			line, next, found := strings.Cut(rest, "\n")
-			rest = next
-			if !found {
-				rest = ""
+			var line []byte
+			if nl := bytes.IndexByte(rest, '\n'); nl >= 0 {
+				line = rest[:nl]
+				rest = rest[nl+1:]
+			} else {
+				line = rest
+				rest = nil
 			}
-			k, v, ok := strings.Cut(line, ":")
-			if !ok {
+			colon := bytes.IndexByte(line, ':')
+			if colon <= 0 {
 				continue
 			}
-			v = strings.TrimSpace(v)
-			switch k {
-			case "Name":
-				p.Name = v
-			case "State":
-				if f := strings.Fields(v); len(f) > 0 {
-					p.State = f[0]
-				}
-			case "PPid":
-				p.PPID, _ = strconv.Atoi(v)
-			case "Uid":
-				if f := strings.Fields(v); len(f) > 0 {
-					if u, uErr := strconv.Atoi(f[0]); uErr == nil {
-						uid = u
+			k := line[:colon]
+			v := bytes.TrimSpace(line[colon+1:])
+			switch len(k) {
+			case 3:
+				if string(k) == "Uid" {
+					if tok := firstTokenBytes(v); len(tok) > 0 {
+						if u, ok := parseDecUint64(tok); ok {
+							uid = int(u)
+						}
 					}
 				}
-			case "Threads":
-				p.Threads, _ = strconv.Atoi(v)
-			case "VmRSS":
-				if f := strings.Fields(v); len(f) > 0 {
-					kb, _ := strconv.ParseUint(f[0], 10, 64)
-					p.RSSBytes = kb * 1024
+			case 4:
+				switch string(k) {
+				case "Name":
+					p.Name = string(v)
+				case "PPid":
+					if pp, ok := parseDecUint64(v); ok {
+						p.PPID = int(pp)
+					}
+				}
+			case 5:
+				switch string(k) {
+				case "State":
+					if tok := firstTokenBytes(v); len(tok) > 0 {
+						p.State = string(tok)
+					}
+				case "VmRSS":
+					if tok := firstTokenBytes(v); len(tok) > 0 {
+						if kb, ok := parseDecUint64(tok); ok {
+							p.RSSBytes = kb * 1024
+						}
+					}
+				}
+			case 7:
+				if string(k) == "Threads" {
+					if th, ok := parseDecUint64(v); ok {
+						p.Threads = int(th)
+					}
 				}
 			}
 		}
 		if uid >= 0 {
-			p.User = lookupUserLinux(uid)
+			if name, ok := users[uid]; ok {
+				p.User = name
+			} else {
+				p.User = strconv.Itoa(uid)
+			}
 		}
 		if memTotal > 0 && p.RSSBytes > 0 {
 			p.MemPercent = round2(float64(p.RSSBytes) / float64(memTotal) * 100)
 		}
-		if statRaw, stErr := os.ReadFile("/proc/" + e.Name() + "/stat"); stErr == nil {
-			if ticks, startTime, ok := parseProcPIDStat(string(statRaw)); ok {
+		if statRaw, stErr := readProcFileBuf(pidDir+"/stat", bufPtr); stErr == nil {
+			if ticks, startTime, ok := parseProcPIDStatBytes(statRaw); ok {
 				cur := procCPUSample{ticks: ticks, startTime: startTime}
 				curSamples[pid] = cur
 				prev, had := prevSamples[pid]
 				p.CPUPercent = computeProcCPUPercent(now, prevAt, prev, had, cur)
 			}
 		}
-		if cmdRaw, cErr := os.ReadFile("/proc/" + e.Name() + "/cmdline"); cErr == nil && len(cmdRaw) > 0 {
-			p.Command = strings.TrimSpace(strings.ReplaceAll(string(cmdRaw), "\x00", " "))
+		if cmdRaw, cErr := readProcFileBuf(pidDir+"/cmdline", bufPtr); cErr == nil && len(cmdRaw) > 0 {
+			for i := range cmdRaw {
+				if cmdRaw[i] == 0 {
+					cmdRaw[i] = ' '
+				}
+			}
+			p.Command = string(bytes.TrimSpace(cmdRaw))
 		} else {
 			p.Command = p.Name
 		}
@@ -1254,12 +1759,14 @@ func listProcessesLinux() []model.ProcessInfo {
 	}
 
 	// Only advance baseline if sufficient wall time elapsed so rapid back-to-back calls still yield deltas.
-	procCPU.mu.Lock()
-	if procCPU.at.IsZero() || now.Sub(procCPU.at).Seconds() > 0.05 {
-		procCPU.at = now
-		procCPU.samples = curSamples
+	if procRoot == "/proc" {
+		procCPU.mu.Lock()
+		if procCPU.at.IsZero() || now.Sub(procCPU.at).Seconds() > 0.05 {
+			procCPU.at = now
+			procCPU.samples = curSamples
+		}
+		procCPU.mu.Unlock()
 	}
-	procCPU.mu.Unlock()
 	return out
 }
 

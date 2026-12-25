@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -96,6 +97,18 @@ type Server struct {
 	doctorCacheMu    sync.RWMutex
 	doctorCacheAt    time.Time
 	doctorCacheVal   []doctorCheck
+	searchIndex      searchIndex
+	respCacheMu      sync.RWMutex
+	respCache        map[string]*cachedHTTPResponse
+	respCacheGen     atomic.Uint64
+	certMetaMu       sync.RWMutex
+	certMetaGen      uint64
+	certMetaAt       time.Time
+	certMeta         []model.CertInfo
+	maintCancel      context.CancelFunc
+	maintWG          sync.WaitGroup
+	maintStopOnce    sync.Once
+	s3HTTPClient     atomic.Pointer[http.Client]
 }
 
 type ctxKey string
@@ -104,7 +117,81 @@ const (
 	ctxClientIPKey  ctxKey = "keel_client_ip"
 	ctxHTTPSKey     ctxKey = "keel_is_https"
 	ctxRequestIDKey ctxKey = "keel_req_id"
+
+	respCacheTTL        = 2 * time.Second
+	maxRespCacheEntries = 16
+	planPruneInterval   = 6 * time.Hour
+	planPruneMaxAge     = 30 * 24 * time.Hour
+	planPruneMaxClosed  = 500
 )
+
+type apiEnvelope struct {
+	OK   bool `json:"ok"`
+	Data any  `json:"data"`
+}
+
+type apiErrEnvelope struct {
+	OK    bool           `json:"ok"`
+	Error model.APIError `json:"error"`
+}
+
+type responseCacheKey struct {
+	kind             string
+	rng              string
+	storeGen         uint64
+	samplerAtNs      int64
+	dockerGen        uint64
+	alertGen         uint64
+	deadmanActive    bool
+	deadmanRev       string
+	deadmanRemaining int
+	respGen          uint64
+}
+
+type cachedHTTPResponse struct {
+	key       responseCacheKey
+	builtAt   time.Time
+	etag      string
+	etagSlice []string
+	clSlice   []string
+	body      []byte
+}
+
+var (
+	reqIDPrefix  = initReqIDPrefix()
+	reqIDCounter atomic.Uint64
+
+	hdrNoSniff    = []string{"nosniff"}
+	hdrDeny       = []string{"DENY"}
+	hdrNoReferrer = []string{"no-referrer"}
+	hdrPermPolicy = []string{"camera=(), microphone=(), geolocation=(), payment=()"}
+	hdrCSP        = []string{"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"}
+	hdrHSTS       = []string{"max-age=31536000; includeSubDomains"}
+	hdrJSONCT     = []string{"application/json; charset=utf-8"}
+	hdrNoStore    = []string{"no-store"}
+	hdrNoCache    = []string{"private, no-cache"}
+	hdrCacheImm   = []string{"public, max-age=31536000, immutable"}
+	hdrCacheAsset = []string{"public, max-age=300"}
+	hdrGzipEnc    = []string{"gzip"}
+)
+
+func initReqIDPrefix() [13]byte {
+	var seed [4]byte
+	_, _ = rand.Read(seed[:])
+	var out [13]byte // "req_" + 8 hex + "_"
+	copy(out[:4], "req_")
+	hex.Encode(out[4:12], seed[:])
+	out[12] = '_'
+	return out
+}
+
+func nextRequestID() string {
+	seq := reqIDCounter.Add(1)
+	var buf [33]byte
+	copy(buf[:13], reqIDPrefix[:])
+	out := strconv.AppendUint(buf[:13], seq, 36)
+	return string(out)
+}
 
 func New(cfg Config) (*Server, error) {
 	if cfg.DataDir == "" {
@@ -174,7 +261,7 @@ func New(cfg Config) (*Server, error) {
 	bm.SetTaskHooks(backup.TaskHooks{
 		HTTPClient: netguard.NewSafeClient(30*time.Second, false),
 		DBDumper: func(ctx context.Context, connID, dbName string) (string, error) {
-			res, err := dm.DumpDatabase(ctx, connID, dbName, filepath.Join(st.DataDir(), "backups", "databases"))
+			res, err := dm.DumpDatabase(ctx, connID, dbName, "backups/databases")
 			if err != nil {
 				return "", err
 			}
@@ -252,6 +339,7 @@ func New(cfg Config) (*Server, error) {
 		terminals:  newTerminalRegistry(),
 		mux:        http.NewServeMux(),
 		limiter:    auth.NewLoginGuard(2048),
+		respCache:  make(map[string]*cachedHTTPResponse, 8),
 	}
 	pr.SetCertResolver(s.resolveCertPaths)
 	s.refreshSettingsCache()
@@ -261,15 +349,58 @@ func New(cfg Config) (*Server, error) {
 	s.registerRoutes()
 	s.startAlertsLoop()
 	s.startACMELoop()
+	s.startMaintenanceLoop()
 	srv = s
 	s.probes.Start(context.Background())
 	return s, nil
 }
 
+func (s *Server) startMaintenanceLoop() {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.maintCancel = cancel
+	s.maintWG.Add(1)
+	go func() {
+		defer s.maintWG.Done()
+		tk := time.NewTicker(planPruneInterval)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				if s.plans != nil {
+					_, _ = s.plans.Prune(planPruneMaxAge, planPruneMaxClosed)
+				}
+				if s.auth != nil {
+					_ = s.auth.PurgeExpired()
+				}
+			}
+		}
+	}()
+}
+
+func (s *Server) stopMaintenanceLoop() {
+	s.maintStopOnce.Do(func() {
+		if s.maintCancel != nil {
+			s.maintCancel()
+		}
+	})
+	s.maintWG.Wait()
+}
+
 func (s *Server) Store() *store.Store { return s.store }
 func (s *Server) SetupToken() string  { return s.setupToken }
 
+// InvalidateResponseCache forces overview/dashboard snapshot responses to rebuild on next request.
+func (s *Server) InvalidateResponseCache() {
+	if s == nil {
+		return
+	}
+	s.respCacheGen.Add(1)
+}
+
 func (s *Server) Close() error {
+	s.stopMaintenanceLoop()
 	if s.logHub != nil {
 		s.logHub.Close()
 	}
@@ -292,6 +423,9 @@ func (s *Server) Close() error {
 	}
 	if s.firewall != nil {
 		s.firewall.Close()
+	}
+	if s.runtime != nil {
+		_ = s.runtime.Close()
 	}
 	if s.auth != nil {
 		_ = s.auth.Close()
@@ -337,12 +471,8 @@ func (s *Server) resolveCertPaths(certID string) (certPath, keyPath string, ok b
 
 func requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var buf [8]byte
-		_, _ = rand.Read(buf[:])
-		rid := "req_" + hex.EncodeToString(buf[:])
-		w.Header().Set("X-Request-Id", rid)
-		ctx := context.WithValue(r.Context(), ctxRequestIDKey, rid)
-		next.ServeHTTP(w, r.WithContext(ctx))
+		w.Header()["X-Request-Id"] = []string{nextRequestID()}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -387,28 +517,34 @@ func (s *Server) cachedSettings() model.Settings {
 
 func (s *Server) trustedProxyMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		settings := s.cachedSettings()
+		if len(settings.TrustedProxies) == 0 {
+			if r.TLS != nil {
+				w.Header()["Strict-Transport-Security"] = hdrHSTS
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
 		remoteHost := splitHost(r.RemoteAddr)
 		ip := remoteHost
 		isHTTPS := r.TLS != nil
-		if settings := s.cachedSettings(); len(settings.TrustedProxies) > 0 {
-			if ipInCIDRs(remoteHost, settings.TrustedProxies) {
-				if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-					first := strings.TrimSpace(strings.Split(xff, ",")[0])
-					if _, pErr := netip.ParseAddr(first); pErr == nil {
-						ip = first
-					}
-				} else if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-					if _, pErr := netip.ParseAddr(xri); pErr == nil {
-						ip = xri
-					}
+		if ipInCIDRs(remoteHost, settings.TrustedProxies) {
+			if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+				first := strings.TrimSpace(strings.Split(xff, ",")[0])
+				if _, pErr := netip.ParseAddr(first); pErr == nil {
+					ip = first
 				}
-				if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-					isHTTPS = true
+			} else if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+				if _, pErr := netip.ParseAddr(xri); pErr == nil {
+					ip = xri
 				}
+			}
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+				isHTTPS = true
 			}
 		}
 		if isHTTPS {
-			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+			w.Header()["Strict-Transport-Security"] = hdrHSTS
 		}
 		ctx := context.WithValue(r.Context(), ctxClientIPKey, ip)
 		ctx = context.WithValue(ctx, ctxHTTPSKey, isHTTPS)
@@ -422,6 +558,12 @@ var gzipPool = sync.Pool{
 	New: func() any {
 		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
 		return w
+	},
+}
+
+var gzipWriterWrapPool = sync.Pool{
+	New: func() any {
+		return &gzipResponseWriter{}
 	},
 }
 
@@ -495,9 +637,10 @@ func (g *gzipResponseWriter) commitGzip() {
 		g.wroteHeader = true
 		g.status = http.StatusOK
 	}
-	g.Header().Set("Content-Encoding", "gzip")
-	g.Header().Add("Vary", "Accept-Encoding")
-	g.Header().Del("Content-Length")
+	h := g.Header()
+	h["Content-Encoding"] = hdrGzipEnc
+	h.Add("Vary", "Accept-Encoding")
+	h.Del("Content-Length")
 	g.ResponseWriter.WriteHeader(g.status)
 	g.gz = gzipPool.Get().(*gzip.Writer)
 	g.gz.Reset(g.ResponseWriter)
@@ -583,6 +726,12 @@ func (g *gzipResponseWriter) close() {
 		gzipPool.Put(g.gz)
 		g.gz = nil
 	}
+	if cap(g.buf) > 4096 {
+		g.buf = nil
+	} else if g.buf != nil {
+		g.buf = g.buf[:0]
+	}
+	g.ResponseWriter = nil
 }
 
 func conditionalGzip(next http.Handler) http.Handler {
@@ -602,20 +751,31 @@ func conditionalGzip(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		gw := &gzipResponseWriter{ResponseWriter: w, status: http.StatusOK}
-		defer gw.close()
+		gw := gzipWriterWrapPool.Get().(*gzipResponseWriter)
+		gw.ResponseWriter = w
+		gw.gz = nil
+		gw.status = http.StatusOK
+		gw.wroteHeader = false
+		gw.committed = false
+		gw.bypass = false
+		gw.buf = gw.buf[:0]
+		defer func() {
+			gw.close()
+			gzipWriterWrapPool.Put(gw)
+		}()
 		next.ServeHTTP(gw, r)
 	})
 }
 
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		h := w.Header()
+		h["X-Content-Type-Options"] = hdrNoSniff
+		h["X-Frame-Options"] = hdrDeny
+		h["Referrer-Policy"] = hdrNoReferrer
+		h["Permissions-Policy"] = hdrPermPolicy
 		// style-src includes 'unsafe-inline' solely for vendored xterm.js dynamic styles; script-src stays strictly 'self'.
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'")
+		h["Content-Security-Policy"] = hdrCSP
 		next.ServeHTTP(w, r)
 	})
 }
@@ -1236,8 +1396,116 @@ func (s *Server) buildOverviewData(rng string) overviewBundle {
 	}
 }
 
+func (s *Server) makeRespCacheKey(kind, rng string) responseCacheKey {
+	var samplerAtNs int64
+	if s.sampler != nil {
+		samplerAtNs = s.sampler.Latest().CollectedAt.UnixNano()
+	}
+	var storeGen uint64
+	if s.store != nil {
+		storeGen = s.store.MutationGen()
+	}
+	var dockerGen uint64
+	if s.runtime != nil {
+		dockerGen = s.runtime.DockerGen()
+	}
+	var alertGen uint64
+	if s.alerts != nil {
+		alertGen = s.alerts.EventsGen()
+	}
+	var dm model.DeadmanStatus
+	if s.firewall != nil {
+		dm = s.firewall.Deadman()
+	}
+	return responseCacheKey{
+		kind:             kind,
+		rng:              rng,
+		storeGen:         storeGen,
+		samplerAtNs:      samplerAtNs,
+		dockerGen:        dockerGen,
+		alertGen:         alertGen,
+		deadmanActive:    dm.Active,
+		deadmanRev:       dm.RevisionID,
+		deadmanRemaining: dm.RemainingSeconds,
+		respGen:          s.respCacheGen.Load(),
+	}
+}
+
+func (s *Server) serveCachedJSON(w http.ResponseWriter, r *http.Request, cacheSlot, kind, rng string, build func() any) {
+	key := s.makeRespCacheKey(kind, rng)
+	now := time.Now()
+
+	s.respCacheMu.RLock()
+	ent := s.respCache[cacheSlot]
+	s.respCacheMu.RUnlock()
+
+	if ent != nil && ent.key == key && now.Sub(ent.builtAt) < respCacheTTL {
+		h := w.Header()
+		h["Content-Type"] = hdrJSONCT
+		h["Cache-Control"] = hdrNoCache
+		h["Etag"] = ent.etagSlice
+		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), ent.etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		h["Content-Length"] = ent.clSlice
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(ent.body)
+		return
+	}
+
+	data := build()
+	// Re-read key after build so dockerGen/sampler updates performed during build are reflected.
+	postKey := s.makeRespCacheKey(kind, rng)
+
+	buf := etagBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	if err := json.NewEncoder(buf).Encode(apiEnvelope{OK: true, Data: data}); err != nil {
+		putEtagBuf(buf)
+		writeErr(w, http.StatusInternalServerError, "encode_error", err.Error())
+		return
+	}
+	body := make([]byte, buf.Len())
+	copy(body, buf.Bytes())
+	putEtagBuf(buf)
+
+	etag := weakETag(body)
+	rec := &cachedHTTPResponse{
+		key:       postKey,
+		builtAt:   time.Now(),
+		etag:      etag,
+		etagSlice: []string{etag},
+		clSlice:   []string{strconv.Itoa(len(body))},
+		body:      body,
+	}
+
+	s.respCacheMu.Lock()
+	if s.respCache == nil {
+		s.respCache = make(map[string]*cachedHTTPResponse, 8)
+	}
+	if len(s.respCache) >= maxRespCacheEntries {
+		clear(s.respCache)
+	}
+	s.respCache[cacheSlot] = rec
+	s.respCacheMu.Unlock()
+
+	h := w.Header()
+	h["Content-Type"] = hdrJSONCT
+	h["Cache-Control"] = hdrNoCache
+	h["Etag"] = rec.etagSlice
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), rec.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	h["Content-Length"] = rec.clSlice
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(rec.body)
+}
+
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	writeOKWithETag(w, r, http.StatusOK, s.buildOverview("1h"))
+	s.serveCachedJSON(w, r, "overview:1h", "overview", "1h", func() any {
+		return s.buildOverview("1h")
+	})
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request, id auth.Identity) {
@@ -2283,48 +2551,97 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request, id a
 
 // ---- SPA static server ----
 
+var (
+	hdrJSCT      = []string{"application/javascript; charset=utf-8"}
+	hdrCSSCT     = []string{"text/css; charset=utf-8"}
+	hdrHTMLCT    = []string{"text/html; charset=utf-8"}
+	hdrSVGCT     = []string{"image/svg+xml"}
+	hdrPlainCT   = []string{"text/plain; charset=utf-8"}
+	hdrCacheReva = []string{"no-cache"}
+	hdrCache1h   = []string{"public, max-age=3600"}
+	hdrCache1d   = []string{"public, max-age=86400"}
+)
+
 func setAssetHeaders(w http.ResponseWriter, reqPath, etag string, versioned bool) {
-	w.Header().Set("ETag", etag)
-	base := path.Base(reqPath)
+	h := w.Header()
+	h["Etag"] = []string{etag}
 	ext := strings.ToLower(path.Ext(reqPath))
 	switch ext {
 	case ".js", ".mjs":
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		h["Content-Type"] = hdrJSCT
 		if versioned {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			h["Cache-Control"] = hdrCacheImm
 		} else {
-			w.Header().Set("Cache-Control", "no-cache")
+			h["Cache-Control"] = hdrCacheReva
 		}
 	case ".css":
-		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		h["Content-Type"] = hdrCSSCT
 		if versioned {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			h["Cache-Control"] = hdrCacheImm
 		} else {
-			w.Header().Set("Cache-Control", "no-cache")
+			h["Cache-Control"] = hdrCacheReva
 		}
 	case ".html":
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
+		h["Content-Type"] = hdrHTMLCT
+		h["Cache-Control"] = hdrNoStore
 	case ".svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
+		h["Content-Type"] = hdrSVGCT
 		if versioned {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			h["Cache-Control"] = hdrCacheImm
 		} else {
-			w.Header().Set("Cache-Control", "public, max-age=3600")
+			h["Cache-Control"] = hdrCache1h
 		}
 	default:
+		base := path.Base(reqPath)
 		if strings.HasPrefix(strings.ToUpper(base), "LICENSE") {
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.Header().Set("Cache-Control", "public, max-age=86400")
+			h["Content-Type"] = hdrPlainCT
+			h["Cache-Control"] = hdrCache1d
 			return
 		}
 		if mt := mime.TypeByExtension(ext); mt != "" {
-			w.Header().Set("Content-Type", mt)
+			h["Content-Type"] = []string{mt}
 		}
 		if versioned {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			h["Cache-Control"] = hdrCacheImm
 		}
 	}
+}
+
+// queryParamFast extracts a query parameter without allocating a url.Values map
+// when the value contains no percent-encoding or '+' spaces.
+func queryParamFast(r *http.Request, key string) string {
+	raw := r.URL.RawQuery
+	if raw == "" {
+		return ""
+	}
+	for len(raw) > 0 {
+		var part string
+		if idx := strings.IndexByte(raw, '&'); idx >= 0 {
+			part = raw[:idx]
+			raw = raw[idx+1:]
+		} else {
+			part = raw
+			raw = ""
+		}
+		eq := strings.IndexByte(part, '=')
+		var k, v string
+		if eq >= 0 {
+			k, v = part[:eq], part[eq+1:]
+		} else {
+			k = part
+		}
+		if k != key {
+			if strings.IndexByte(k, '%') >= 0 || strings.IndexByte(k, '+') >= 0 {
+				return r.URL.Query().Get(key)
+			}
+			continue
+		}
+		if strings.IndexByte(v, '%') >= 0 || strings.IndexByte(v, '+') >= 0 {
+			return r.URL.Query().Get(key)
+		}
+		return v
+	}
+	return ""
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
@@ -2336,7 +2653,7 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if reqPath == "" || reqPath == "." {
 		reqPath = "index.html"
 	}
-	versioned := strings.TrimSpace(r.URL.Query().Get("v")) != ""
+	versioned := strings.TrimSpace(queryParamFast(r, "v")) != ""
 	raw, gz, etag, ct, ok := web.AssetEntry(reqPath)
 	if !ok {
 		// Never mask missing static assets with 200 index.html.
@@ -2353,27 +2670,28 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 		versioned = false
 	}
 	setAssetHeaders(w, reqPath, etag, versioned)
-	if w.Header().Get("Content-Type") == "" && ct != "" {
-		w.Header().Set("Content-Type", ct)
+	h := w.Header()
+	if len(h["Content-Type"]) == 0 && ct != "" {
+		h["Content-Type"] = []string{ct}
 	}
 	if reqPath != "index.html" && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	if r.Method == http.MethodHead {
-		w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+		h["Content-Length"] = []string{strconv.Itoa(len(raw))}
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 	if len(gz) > 0 && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Add("Vary", "Accept-Encoding")
-		w.Header().Set("Content-Length", strconv.Itoa(len(gz)))
+		h["Content-Encoding"] = hdrGzipEnc
+		h.Add("Vary", "Accept-Encoding")
+		h["Content-Length"] = []string{strconv.Itoa(len(gz))}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(gz)
 		return
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	h["Content-Length"] = []string{strconv.Itoa(len(raw))}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
 }
@@ -2415,19 +2733,21 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 }
 
 func writeOK(w http.ResponseWriter, status int, data any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	h := w.Header()
+	h["Content-Type"] = hdrJSONCT
+	h["Cache-Control"] = hdrNoStore
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": data})
+	_ = json.NewEncoder(w).Encode(apiEnvelope{OK: true, Data: data})
 }
 
 func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
+	h := w.Header()
+	h["Content-Type"] = hdrJSONCT
+	h["Cache-Control"] = hdrNoStore
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"ok":    false,
-		"error": model.APIError{Code: code, Message: msg},
+	_ = json.NewEncoder(w).Encode(apiErrEnvelope{
+		OK:    false,
+		Error: model.APIError{Code: code, Message: msg},
 	})
 }
 

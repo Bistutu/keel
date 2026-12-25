@@ -249,8 +249,7 @@ func (s *Server) handleDBCreateUser(w http.ResponseWriter, r *http.Request, id a
 }
 
 func (s *Server) handleDBDump(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	outDir := filepath.Join(s.store.DataDir(), "backups", "databases")
-	res, err := s.dbmgr.DumpDatabase(r.Context(), r.PathValue("id"), r.PathValue("db"), outDir)
+	res, err := s.dbmgr.DumpDatabase(r.Context(), r.PathValue("id"), r.PathValue("db"), "backups/databases")
 	if err != nil {
 		writeDBErr(w, err)
 		return

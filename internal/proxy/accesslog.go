@@ -10,14 +10,16 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 )
 
 const (
-	defaultMaxTailBytes int64 = 2 << 20 // 2 MiB
-	maxRecentErrors           = 50
-	maxAccessLogLineLen       = 512 * 1024
+	defaultMaxTailBytes     int64 = 2 << 20 // 2 MiB
+	maxRecentErrors               = 50
+	maxAccessLogLineLen           = 512 * 1024
+	maxAccessLogCardinality       = 10000
 )
 
 var (
@@ -37,19 +39,56 @@ var (
 		".kube":  true,
 	}
 
-	jsonKeyTS           = []byte("ts")
-	jsonKeyStatus       = []byte("status")
-	jsonKeySize         = []byte("size")
-	jsonKeyBytesWritten = []byte("bytes_written")
-	jsonKeyRequest      = []byte("request")
-	jsonKeyRemoteIP     = []byte("remote_ip")
-	jsonKeyClientIP     = []byte("client_ip")
-	jsonKeyMethod       = []byte("method")
-	jsonKeyURI          = []byte("uri")
-	jsonLitTrue         = []byte("true")
-	jsonLitFalse        = []byte("false")
-	jsonLitNull         = []byte("null")
+	accessLogReaderPool = sync.Pool{
+		New: func() any {
+			return bufio.NewReaderSize(nil, 64*1024)
+		},
+	}
 )
+
+type counterTable struct {
+	idx     map[string]int32
+	entries []CountItem
+	limit   int
+}
+
+func newCounterTable(initCap, limit int) counterTable {
+	return counterTable{
+		idx:     make(map[string]int32, initCap),
+		entries: make([]CountItem, 0, initCap),
+		limit:   limit,
+	}
+}
+
+func (ct *counterTable) inc(b []byte) {
+	if i, exists := ct.idx[string(b)]; exists {
+		ct.entries[i].Count++
+		return
+	}
+	if len(ct.entries) >= ct.limit {
+		return
+	}
+	k := string(b)
+	ct.idx[k] = int32(len(ct.entries))
+	ct.entries = append(ct.entries, CountItem{Key: k, Count: 1})
+}
+
+func (ct *counterTable) top(limit int) []CountItem {
+	if len(ct.entries) == 0 {
+		return []CountItem{}
+	}
+	items := ct.entries
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Count == items[j].Count {
+			return items[i].Key < items[j].Key
+		}
+		return items[i].Count > items[j].Count
+	})
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	return items
+}
 
 // ValidateAccessLogPath validates that raw is a safe absolute file path and does
 // not target private/system-secret directories (e.g., /etc, /proc, /sys, /dev,
@@ -107,7 +146,7 @@ type AccessStats struct {
 
 // parsedAccess holds zero-alloc byte slices referencing the current line buffer
 // (except when a JSON string contained escape sequences, in which case the
-// *Str field carries the decoded string).
+// *Esc flag triggers lazy unescaping).
 type parsedAccess struct {
 	timeBytes     []byte
 	timeIsNum     bool
@@ -185,20 +224,38 @@ func AnalyzeAccessLogFile(path string, maxTailBytes int64, topN int) (AccessStat
 			return AccessStats{}, err
 		}
 	}
-	var reader io.Reader = f
+	br := accessLogReaderPool.Get().(*bufio.Reader)
+	br.Reset(f)
+	defer func() {
+		br.Reset(nil)
+		accessLogReaderPool.Put(br)
+	}()
 	if truncated {
-		// Discard partial leading line after seek.
-		br := bufio.NewReader(f)
-		_, _ = br.ReadBytes('\n')
-		reader = br
+		// Discard partial leading line after seek using the single pooled reader.
+		for {
+			_, rErr := br.ReadSlice('\n')
+			if rErr != bufio.ErrBufferFull {
+				break
+			}
+		}
 	}
-	stats := AnalyzeAccessLogReader(reader, topN)
+	stats := analyzeAccessLogBufReader(br, topN)
 	stats.Truncated = truncated
 	return stats, nil
 }
 
 // AnalyzeAccessLogReader parses mixed Nginx combined and Caddy JSON log lines safely.
 func AnalyzeAccessLogReader(r io.Reader, topN int) AccessStats {
+	br := accessLogReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	defer func() {
+		br.Reset(nil)
+		accessLogReaderPool.Put(br)
+	}()
+	return analyzeAccessLogBufReader(br, topN)
+}
+
+func analyzeAccessLogBufReader(br *bufio.Reader, topN int) AccessStats {
 	if topN <= 0 || topN > 100 {
 		topN = 10
 	}
@@ -207,14 +264,13 @@ func AnalyzeAccessLogReader(r io.Reader, topN int) AccessStats {
 		TopIPs:       []CountItem{},
 		RecentErrors: []LogSample{},
 	}
-	pathCounts := make(map[string]*int, 64)
-	ipCounts := make(map[string]*int, 64)
+	pathCounts := newCounterTable(64, maxAccessLogCardinality)
+	ipCounts := newCounterTable(64, maxAccessLogCardinality)
 
 	var errRing [maxRecentErrors]errorRingSlot
 	errHead := 0
 	errCount := 0
 
-	br := bufio.NewReaderSize(r, 64*1024)
 	var lineBuf []byte
 	var unescBuf []byte
 
@@ -258,13 +314,7 @@ func AnalyzeAccessLogReader(r io.Reader, topN int) AccessStats {
 					if idx := bytes.IndexByte(basePath, '?'); idx >= 0 {
 						basePath = basePath[:idx]
 					}
-					// Zero-alloc lookup + in-place increment avoids allocating string(basePath) on map write.
-					if p, exists := pathCounts[string(basePath)]; exists {
-						*p++
-					} else {
-						v := 1
-						pathCounts[string(basePath)] = &v
-					}
+					pathCounts.inc(basePath)
 				}
 				if len(sample.clientIPBytes) > 0 {
 					ipB := sample.clientIPBytes
@@ -273,12 +323,7 @@ func AnalyzeAccessLogReader(r io.Reader, topN int) AccessStats {
 							ipB = dec
 						}
 					}
-					if p, exists := ipCounts[string(ipB)]; exists {
-						*p++
-					} else {
-						v := 1
-						ipCounts[string(ipB)] = &v
-					}
+					ipCounts.inc(ipB)
 				}
 				if sample.status >= 400 {
 					slot := &errRing[errHead]
@@ -310,8 +355,8 @@ func AnalyzeAccessLogReader(r io.Reader, topN int) AccessStats {
 		}
 	}
 
-	stats.TopPaths = topCountsPtr(pathCounts, topN)
-	stats.TopIPs = topCountsPtr(ipCounts, topN)
+	stats.TopPaths = pathCounts.top(topN)
+	stats.TopIPs = ipCounts.top(topN)
 	if errCount > 0 {
 		stats.RecentErrors = make([]LogSample, errCount)
 		// Emit newest errors first directly from the ring buffer.
@@ -560,6 +605,16 @@ func parseNginxLine(line []byte) (parsedAccess, bool) {
 	}, true
 }
 
+var jsonStrStop = func() [256]byte {
+	var t [256]byte
+	for i := 0; i < 0x20; i++ {
+		t[i] = 1
+	}
+	t['"'] = 2
+	t['\\'] = 3
+	return t
+}()
+
 // parseCaddyJSONLine is a strict, zero-reflection JSON line scanner extracting
 // ts, status, size/bytes_written, and request.{remote_ip,client_ip,method,uri}
 // while validating and skipping nested objects/arrays cleanly.
@@ -594,130 +649,167 @@ func parseCaddyJSONLine(line []byte) (parsedAccess, bool) {
 		}
 		p.skipWS()
 
-		if !keyEsc && bytes.Equal(key, jsonKeyTS) {
-			if p.pos >= len(p.b) {
-				return parsedAccess{}, false
-			}
-			if p.b[p.pos] == '"' {
-				v, esc, ok := p.scanString()
-				if !ok {
-					return parsedAccess{}, false
-				}
-				out.timeBytes = v
-				out.timeEsc = esc
-				out.timeIsNum = false
-			} else {
-				numB, ok := p.scanNumber()
-				if !ok {
-					return parsedAccess{}, false
-				}
-				out.timeBytes = numB
-				out.timeEsc = false
-				out.timeIsNum = true
-			}
-		} else if !keyEsc && bytes.Equal(key, jsonKeyStatus) {
-			v, ok := p.scanInt64()
-			if !ok {
-				return parsedAccess{}, false
-			}
-			out.status = int(v)
-		} else if !keyEsc && bytes.Equal(key, jsonKeySize) {
-			v, ok := p.scanInt64()
-			if !ok {
-				return parsedAccess{}, false
-			}
-			sizeVal = v
-			hasSize = true
-		} else if !keyEsc && bytes.Equal(key, jsonKeyBytesWritten) {
-			v, ok := p.scanInt64()
-			if !ok {
-				return parsedAccess{}, false
-			}
-			bytesWritten = v
-		} else if !keyEsc && bytes.Equal(key, jsonKeyRequest) {
-			if !p.consume('{') {
-				if !p.consumeNull() {
-					return parsedAccess{}, false
-				}
-			} else {
-				p.skipWS()
-				if !p.consume('}') {
-					for {
-						p.skipWS()
-						rk, rkEsc, ok := p.scanString()
+		matched := false
+		if !keyEsc {
+			switch len(key) {
+			case 2:
+				if string(key) == "ts" {
+					matched = true
+					if p.pos >= len(p.b) {
+						return parsedAccess{}, false
+					}
+					if p.b[p.pos] == '"' {
+						v, esc, ok := p.scanString()
 						if !ok {
 							return parsedAccess{}, false
 						}
-						p.skipWS()
-						if !p.consume(':') {
+						out.timeBytes = v
+						out.timeEsc = esc
+						out.timeIsNum = false
+					} else {
+						numB, ok := p.scanNumber()
+						if !ok {
 							return parsedAccess{}, false
 						}
+						out.timeBytes = numB
+						out.timeEsc = false
+						out.timeIsNum = true
+					}
+				}
+			case 4:
+				if string(key) == "size" {
+					matched = true
+					v, ok := p.scanInt64()
+					if !ok {
+						return parsedAccess{}, false
+					}
+					sizeVal = v
+					hasSize = true
+				}
+			case 6:
+				if string(key) == "status" {
+					matched = true
+					v, ok := p.scanInt64()
+					if !ok {
+						return parsedAccess{}, false
+					}
+					out.status = int(v)
+				}
+			case 7:
+				if string(key) == "request" {
+					matched = true
+					if !p.consume('{') {
+						if !p.consumeNull() {
+							return parsedAccess{}, false
+						}
+					} else {
 						p.skipWS()
-						if !rkEsc && bytes.Equal(rk, jsonKeyRemoteIP) {
-							if p.consumeNull() {
-								remoteIP = nil
-								remoteIPEsc = false
-							} else {
-								v, esc, ok := p.scanString()
+						if !p.consume('}') {
+							for {
+								p.skipWS()
+								rk, rkEsc, ok := p.scanString()
 								if !ok {
 									return parsedAccess{}, false
 								}
-								remoteIP = v
-								remoteIPEsc = esc
-							}
-						} else if !rkEsc && bytes.Equal(rk, jsonKeyClientIP) {
-							if p.consumeNull() {
-								clientIP = nil
-								clientIPEsc = false
-							} else {
-								v, esc, ok := p.scanString()
-								if !ok {
+								p.skipWS()
+								if !p.consume(':') {
 									return parsedAccess{}, false
 								}
-								clientIP = v
-								clientIPEsc = esc
-							}
-						} else if !rkEsc && bytes.Equal(rk, jsonKeyMethod) {
-							if p.consumeNull() {
-								out.methodBytes = nil
-								out.methodEsc = false
-							} else {
-								v, esc, ok := p.scanString()
-								if !ok {
-									return parsedAccess{}, false
+								p.skipWS()
+
+								rMatched := false
+								if !rkEsc {
+									switch len(rk) {
+									case 3:
+										if string(rk) == "uri" {
+											rMatched = true
+											if p.consumeNull() {
+												out.pathBytes = nil
+												out.pathEsc = false
+											} else {
+												v, esc, ok := p.scanString()
+												if !ok {
+													return parsedAccess{}, false
+												}
+												out.pathBytes = v
+												out.pathEsc = esc
+											}
+										}
+									case 6:
+										if string(rk) == "method" {
+											rMatched = true
+											if p.consumeNull() {
+												out.methodBytes = nil
+												out.methodEsc = false
+											} else {
+												v, esc, ok := p.scanString()
+												if !ok {
+													return parsedAccess{}, false
+												}
+												out.methodBytes = v
+												out.methodEsc = esc
+											}
+										}
+									case 9:
+										switch string(rk) {
+										case "remote_ip":
+											rMatched = true
+											if p.consumeNull() {
+												remoteIP = nil
+												remoteIPEsc = false
+											} else {
+												v, esc, ok := p.scanString()
+												if !ok {
+													return parsedAccess{}, false
+												}
+												remoteIP = v
+												remoteIPEsc = esc
+											}
+										case "client_ip":
+											rMatched = true
+											if p.consumeNull() {
+												clientIP = nil
+												clientIPEsc = false
+											} else {
+												v, esc, ok := p.scanString()
+												if !ok {
+													return parsedAccess{}, false
+												}
+												clientIP = v
+												clientIPEsc = esc
+											}
+										}
+									}
 								}
-								out.methodBytes = v
-								out.methodEsc = esc
-							}
-						} else if !rkEsc && bytes.Equal(rk, jsonKeyURI) {
-							if p.consumeNull() {
-								out.pathBytes = nil
-								out.pathEsc = false
-							} else {
-								v, esc, ok := p.scanString()
-								if !ok {
-									return parsedAccess{}, false
+								if !rMatched {
+									if !p.skipValue(0) {
+										return parsedAccess{}, false
+									}
 								}
-								out.pathBytes = v
-								out.pathEsc = esc
-							}
-						} else {
-							if !p.skipValue(0) {
+								p.skipWS()
+								if p.consume(',') {
+									continue
+								}
+								if p.consume('}') {
+									break
+								}
 								return parsedAccess{}, false
 							}
 						}
-						p.skipWS()
-						if p.consume(',') {
-							continue
-						}
-						if p.consume('}') {
-							break
-						}
-						return parsedAccess{}, false
 					}
 				}
+			case 13:
+				if string(key) == "bytes_written" {
+					matched = true
+					v, ok := p.scanInt64()
+					if !ok {
+						return parsedAccess{}, false
+					}
+					bytesWritten = v
+				}
 			}
-		} else {
+		}
+		if !matched {
 			if !p.skipValue(0) {
 				return parsedAccess{}, false
 			}
@@ -761,14 +853,21 @@ type jsonScanner struct {
 }
 
 func (s *jsonScanner) skipWS() {
-	for s.pos < len(s.b) {
-		switch s.b[s.pos] {
-		case ' ', '\t', '\r', '\n':
-			s.pos++
-		default:
-			return
-		}
+	b := s.b
+	i := s.pos
+	n := len(b)
+	if i < n && b[i] > ' ' {
+		return
 	}
+	for i < n {
+		c := b[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
+		break
+	}
+	s.pos = i
 }
 
 func (s *jsonScanner) consume(c byte) bool {
@@ -780,7 +879,7 @@ func (s *jsonScanner) consume(c byte) bool {
 }
 
 func (s *jsonScanner) consumeNull() bool {
-	if s.pos+4 <= len(s.b) && bytes.Equal(s.b[s.pos:s.pos+4], jsonLitNull) {
+	if s.pos+4 <= len(s.b) && string(s.b[s.pos:s.pos+4]) == "null" {
 		s.pos += 4
 		return true
 	}
@@ -788,37 +887,61 @@ func (s *jsonScanner) consumeNull() bool {
 }
 
 func (s *jsonScanner) scanString() (inner []byte, escaped bool, ok bool) {
-	if s.pos >= len(s.b) || s.b[s.pos] != '"' {
+	b := s.b
+	n := len(b)
+	i := s.pos
+	if i >= n || b[i] != '"' {
 		return nil, false, false
 	}
-	s.pos++
-	start := s.pos
-	for s.pos < len(s.b) {
-		c := s.b[s.pos]
+	i++
+	start := i
+	for i+4 <= n {
+		if jsonStrStop[b[i]]|jsonStrStop[b[i+1]]|jsonStrStop[b[i+2]]|jsonStrStop[b[i+3]] != 0 {
+			break
+		}
+		i += 4
+	}
+	for i < n {
+		st := jsonStrStop[b[i]]
+		if st == 0 {
+			i++
+			continue
+		}
+		if st == 2 {
+			s.pos = i + 1
+			return b[start:i], false, true
+		}
+		return s.scanStringSlow(start, i)
+	}
+	return nil, false, false
+}
+
+func (s *jsonScanner) scanStringSlow(start, i int) (inner []byte, escaped bool, ok bool) {
+	b := s.b
+	n := len(b)
+	for i < n {
+		c := b[i]
 		if c == '"' {
-			end := s.pos
-			s.pos++
-			return s.b[start:end], escaped, true
+			s.pos = i + 1
+			return b[start:i], escaped, true
 		}
 		if c == '\\' {
 			escaped = true
-			s.pos++
-			if s.pos >= len(s.b) {
+			i++
+			if i >= n {
 				return nil, false, false
 			}
-			switch s.b[s.pos] {
+			switch b[i] {
 			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				s.pos++
+				i++
 			case 'u':
-				if s.pos+5 > len(s.b) {
+				if i+5 > n {
 					return nil, false, false
 				}
-				for k := 1; k <= 4; k++ {
-					if !isHexDigit(s.b[s.pos+k]) {
-						return nil, false, false
-					}
+				if !isHexDigit(b[i+1]) || !isHexDigit(b[i+2]) || !isHexDigit(b[i+3]) || !isHexDigit(b[i+4]) {
+					return nil, false, false
 				}
-				s.pos += 5
+				i += 5
 			default:
 				return nil, false, false
 			}
@@ -827,68 +950,122 @@ func (s *jsonScanner) scanString() (inner []byte, escaped bool, ok bool) {
 		if c < 0x20 {
 			return nil, false, false
 		}
-		s.pos++
+		i++
 	}
 	return nil, false, false
 }
 
 func (s *jsonScanner) scanNumber() ([]byte, bool) {
-	start := s.pos
-	if s.pos < len(s.b) && s.b[s.pos] == '-' {
-		s.pos++
+	b := s.b
+	n := len(b)
+	i := s.pos
+	start := i
+	if i < n && b[i] == '-' {
+		i++
 	}
-	if s.pos >= len(s.b) {
+	if i >= n {
 		return nil, false
 	}
-	if s.b[s.pos] == '0' {
-		s.pos++
-	} else if s.b[s.pos] >= '1' && s.b[s.pos] <= '9' {
-		s.pos++
-		for s.pos < len(s.b) && s.b[s.pos] >= '0' && s.b[s.pos] <= '9' {
-			s.pos++
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
 		}
 	} else {
 		return nil, false
 	}
-	if s.pos < len(s.b) && s.b[s.pos] == '.' {
-		s.pos++
-		dStart := s.pos
-		for s.pos < len(s.b) && s.b[s.pos] >= '0' && s.b[s.pos] <= '9' {
-			s.pos++
+	if i < n && b[i] == '.' {
+		i++
+		dStart := i
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
 		}
-		if s.pos == dStart {
+		if i == dStart {
 			return nil, false
 		}
 	}
-	if s.pos < len(s.b) && (s.b[s.pos] == 'e' || s.b[s.pos] == 'E') {
-		s.pos++
-		if s.pos < len(s.b) && (s.b[s.pos] == '+' || s.b[s.pos] == '-') {
-			s.pos++
+	if i < n && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < n && (b[i] == '+' || b[i] == '-') {
+			i++
 		}
-		dStart := s.pos
-		for s.pos < len(s.b) && s.b[s.pos] >= '0' && s.b[s.pos] <= '9' {
-			s.pos++
+		dStart := i
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
 		}
-		if s.pos == dStart {
+		if i == dStart {
 			return nil, false
 		}
 	}
-	return s.b[start:s.pos], true
+	s.pos = i
+	return b[start:i], true
 }
 
 func (s *jsonScanner) scanInt64() (int64, bool) {
-	numB, ok := s.scanNumber()
-	if !ok {
+	b := s.b
+	n := len(b)
+	i := s.pos
+	if i >= n {
 		return 0, false
 	}
-	if bytes.IndexAny(numB, ".eE") >= 0 {
+	neg := false
+	if b[i] == '-' {
+		neg = true
+		i++
+		if i >= n {
+			return 0, false
+		}
+	}
+	var val uint64
+	if b[i] == '0' {
+		i++
+		if i < n && b[i] >= '0' && b[i] <= '9' {
+			return 0, false
+		}
+	} else if b[i] >= '1' && b[i] <= '9' {
+		const maxU64Div10 = (1<<63 - 1) / 10
+		val = uint64(b[i] - '0')
+		i++
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			d := uint64(b[i] - '0')
+			if val > maxU64Div10 {
+				// Fall back to strconv for edge-case 64-bit boundary values (e.g. MinInt64).
+				start := s.pos
+				for i < n && b[i] >= '0' && b[i] <= '9' {
+					i++
+				}
+				if i < n && (b[i] == '.' || b[i] == 'e' || b[i] == 'E') {
+					return 0, false
+				}
+				v, err := strconv.ParseInt(string(b[start:i]), 10, 64)
+				if err != nil {
+					return 0, false
+				}
+				s.pos = i
+				return v, true
+			}
+			val = val*10 + d
+			i++
+		}
+	} else {
 		return 0, false
 	}
-	v, err := strconv.ParseInt(string(numB), 10, 64)
-	if err != nil {
+	if i < n && (b[i] == '.' || b[i] == 'e' || b[i] == 'E') {
 		return 0, false
 	}
-	return v, true
+	s.pos = i
+	if neg {
+		if val > 1<<63 {
+			return 0, false
+		}
+		return -int64(val), true
+	}
+	if val > 1<<63-1 {
+		return 0, false
+	}
+	return int64(val), true
 }
 
 func (s *jsonScanner) skipValue(depth int) bool {
@@ -942,13 +1119,13 @@ func (s *jsonScanner) skipValue(depth int) bool {
 			return s.consume(']')
 		}
 	case 't':
-		if s.pos+4 <= len(s.b) && bytes.Equal(s.b[s.pos:s.pos+4], jsonLitTrue) {
+		if s.pos+4 <= len(s.b) && string(s.b[s.pos:s.pos+4]) == "true" {
 			s.pos += 4
 			return true
 		}
 		return false
 	case 'f':
-		if s.pos+5 <= len(s.b) && bytes.Equal(s.b[s.pos:s.pos+5], jsonLitFalse) {
+		if s.pos+5 <= len(s.b) && string(s.b[s.pos:s.pos+5]) == "false" {
 			s.pos += 5
 			return true
 		}
@@ -1039,23 +1216,6 @@ func topCounts(m map[string]int, limit int) []CountItem {
 	items := make([]CountItem, 0, len(m))
 	for k, v := range m {
 		items = append(items, CountItem{Key: k, Count: v})
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if items[i].Count == items[j].Count {
-			return items[i].Key < items[j].Key
-		}
-		return items[i].Count > items[j].Count
-	})
-	if len(items) > limit {
-		items = items[:limit]
-	}
-	return items
-}
-
-func topCountsPtr(m map[string]*int, limit int) []CountItem {
-	items := make([]CountItem, 0, len(m))
-	for k, p := range m {
-		items = append(items, CountItem{Key: k, Count: *p})
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Count == items[j].Count {

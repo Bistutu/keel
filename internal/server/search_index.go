@@ -15,11 +15,10 @@ import (
 )
 
 const (
-	searchIndexTTL         = 10 * time.Second
-	maxSearchHits          = 40
-	maxSearchPrefixLen     = 8
-	maxCachedSearchServers = 64
-	searchScanFastLimit    = 256
+	searchIndexTTL      = 10 * time.Second
+	maxSearchHits       = 40
+	maxSearchPrefixLen  = 8
+	searchScanFastLimit = 256
 )
 
 type searchDoc struct {
@@ -42,44 +41,50 @@ type searchIndex struct {
 	snap    atomic.Pointer[searchSnapshot]
 }
 
-type searchIndexEntry struct {
-	srv     *Server
-	idx     *searchIndex
-	touched time.Time
-}
-
 var (
-	searchRegMu sync.Mutex
-	searchReg   = make(map[*Server]*searchIndexEntry)
+	staticCatalogSearchOnce sync.Once
+	staticCatalogSearchDocs []searchDoc
 )
 
-func (s *Server) searchIdx() *searchIndex {
-	searchRegMu.Lock()
-	defer searchRegMu.Unlock()
-	if ent, ok := searchReg[s]; ok {
-		ent.touched = time.Now()
-		return ent.idx
-	}
-	if len(searchReg) >= maxCachedSearchServers {
-		var oldestKey *Server
-		var oldestTime time.Time
-		for k, v := range searchReg {
-			if oldestKey == nil || v.touched.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = v.touched
+func cachedCatalogSearchDocs() []searchDoc {
+	staticCatalogSearchOnce.Do(func() {
+		zhApps := catalog.ListLang("", "", "zh")
+		enApps := catalog.ListLang("", "", "en")
+		enByID := make(map[string]catalog.Template, len(enApps))
+		for _, ea := range enApps {
+			enByID[ea.ID] = ea
+		}
+		docs := make([]searchDoc, 0, len(zhApps))
+		for _, tpl := range zhApps {
+			ea := enByID[tpl.ID]
+			hit := model.SearchHit{
+				Kind:     "app",
+				ID:       tpl.ID,
+				Title:    tpl.Name,
+				Subtitle: tpl.Category + " · " + tpl.Summary,
+				Route:    "apps",
 			}
+			hay := strings.ToLower(strings.Join([]string{
+				tpl.ID, tpl.Name, tpl.Category,
+				tpl.Summary, ea.Summary,
+				tpl.Description, ea.Description,
+				tpl.Image,
+			}, " "))
+			docs = append(docs, searchDoc{
+				hit:           hit,
+				kindRank:      5,
+				titleLower:    strings.ToLower(hit.Title),
+				subtitleLower: strings.ToLower(hit.Subtitle),
+				hayLower:      hay,
+			})
 		}
-		if oldestKey != nil {
-			delete(searchReg, oldestKey)
-		}
-	}
-	idx := &searchIndex{}
-	searchReg[s] = &searchIndexEntry{
-		srv:     s,
-		idx:     idx,
-		touched: time.Now(),
-	}
-	return idx
+		staticCatalogSearchDocs = docs
+	})
+	return staticCatalogSearchDocs
+}
+
+func (s *Server) searchIdx() *searchIndex {
+	return &s.searchIndex
 }
 
 // InvalidateSearchIndex clears the cached global search snapshot so the next query
@@ -88,12 +93,7 @@ func (s *Server) InvalidateSearchIndex() {
 	if s == nil {
 		return
 	}
-	searchRegMu.Lock()
-	ent, ok := searchReg[s]
-	searchRegMu.Unlock()
-	if ok {
-		ent.idx.snap.Store(nil)
-	}
+	s.searchIndex.snap.Store(nil)
 }
 
 func (s *Server) querySearchIndex(ctx context.Context, rawQuery string, fresh bool) []model.SearchHit {
@@ -109,7 +109,7 @@ func (s *Server) querySearchIndex(ctx context.Context, rawQuery string, fresh bo
 }
 
 func (s *Server) getSearchSnapshot(ctx context.Context, fresh bool) *searchSnapshot {
-	idx := s.searchIdx()
+	idx := &s.searchIndex
 	now := time.Now()
 	if !fresh {
 		if snap := idx.snap.Load(); snap != nil && now.Sub(snap.builtAt) < searchIndexTTL {
@@ -135,7 +135,8 @@ func (s *Server) buildSearchSnapshot(ctx context.Context, now time.Time) *search
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	docs := make([]searchDoc, 0, 128)
+	catDocs := cachedCatalogSearchDocs()
+	docs := make([]searchDoc, 0, len(catDocs)+64)
 	add := func(kindRank int, hit model.SearchHit, extraHay string) {
 		tl := strings.ToLower(hit.Title)
 		sl := strings.ToLower(hit.Subtitle)
@@ -217,29 +218,8 @@ func (s *Server) buildSearchSnapshot(ctx context.Context, now time.Time) *search
 		}
 	}
 
-	// Catalog apps: index both zh and en metadata while returning zh display summary to match catalog.List.
-	zhApps := catalog.ListLang("", "", "zh")
-	enApps := catalog.ListLang("", "", "en")
-	enByID := make(map[string]catalog.Template, len(enApps))
-	for _, ea := range enApps {
-		enByID[ea.ID] = ea
-	}
-	for _, tpl := range zhApps {
-		ea := enByID[tpl.ID]
-		hay := strings.Join([]string{
-			tpl.ID, tpl.Name, tpl.Category,
-			tpl.Summary, ea.Summary,
-			tpl.Description, ea.Description,
-			tpl.Image,
-		}, " ")
-		add(5, model.SearchHit{
-			Kind:     "app",
-			ID:       tpl.ID,
-			Title:    tpl.Name,
-			Subtitle: tpl.Category + " · " + tpl.Summary,
-			Route:    "apps",
-		}, hay)
-	}
+	// Static offline catalog docs are pre-built once and appended directly.
+	docs = append(docs, catDocs...)
 
 	for _, c := range s.loadCertMeta() {
 		add(6, model.SearchHit{
@@ -392,33 +372,39 @@ func (s *Server) buildSearchSnapshot(ctx context.Context, now time.Time) *search
 		}
 	}
 
-	prefixPostings := make(map[string][]uint32, len(docs)*8)
-	trigrams := make(map[string][]uint32, len(docs)*12)
-	for i := range docs {
-		id := uint32(i)
-		toks := splitSearchTokens(docs[i].hayLower)
-		seenPrefix := make(map[string]struct{}, len(toks)*4)
-		seenTri := make(map[string]struct{}, 16)
-		for _, tok := range toks {
-			limit := len([]rune(tok))
-			if limit == 0 {
-				continue
-			}
-			runes := []rune(tok)
-			pMax := min(limit, maxSearchPrefixLen)
-			for n := 1; n <= pMax; n++ {
-				p := string(runes[:n])
-				if _, dup := seenPrefix[p]; !dup {
-					seenPrefix[p] = struct{}{}
-					prefixPostings[p] = append(prefixPostings[p], id)
+	var prefixPostings map[string][]uint32
+	var trigrams map[string][]uint32
+	// lookupCandidates uses direct linear scan when len(docs) <= searchScanFastLimit;
+	// skip allocating inverted maps entirely in that common case.
+	if len(docs) > searchScanFastLimit {
+		prefixPostings = make(map[string][]uint32, len(docs)*8)
+		trigrams = make(map[string][]uint32, len(docs)*12)
+		for i := range docs {
+			id := uint32(i)
+			toks := splitSearchTokens(docs[i].hayLower)
+			seenPrefix := make(map[string]struct{}, len(toks)*4)
+			seenTri := make(map[string]struct{}, 16)
+			for _, tok := range toks {
+				runes := []rune(tok)
+				limit := len(runes)
+				if limit == 0 {
+					continue
 				}
-			}
-			if limit >= 3 {
-				for start := 0; start+3 <= limit; start++ {
-					tri := string(runes[start : start+3])
-					if _, dup := seenTri[tri]; !dup {
-						seenTri[tri] = struct{}{}
-						trigrams[tri] = append(trigrams[tri], id)
+				pMax := min(limit, maxSearchPrefixLen)
+				for n := 1; n <= pMax; n++ {
+					p := string(runes[:n])
+					if _, dup := seenPrefix[p]; !dup {
+						seenPrefix[p] = struct{}{}
+						prefixPostings[p] = append(prefixPostings[p], id)
+					}
+				}
+				if limit >= 3 {
+					for start := 0; start+3 <= limit; start++ {
+						tri := string(runes[start : start+3])
+						if _, dup := seenTri[tri]; !dup {
+							seenTri[tri] = struct{}{}
+							trigrams[tri] = append(trigrams[tri], id)
+						}
 					}
 				}
 			}

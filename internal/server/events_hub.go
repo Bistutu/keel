@@ -29,9 +29,14 @@ const (
 	logSubBufCap              = 16
 	eventsSubBufCap           = 16
 	maxLogSeenEntries         = 1000
+	maxSSESubscribers         = 64
+	maxPooledEtagBufBytes     = 64 << 10
 )
 
-var errHubClosed = errors.New("stream hub is closed")
+var (
+	errHubClosed          = errors.New("stream hub is closed")
+	errTooManySubscribers = errors.New("too many concurrent SSE subscribers")
+)
 
 // ---- Shared Log Fan-Out Hub ----
 
@@ -68,6 +73,7 @@ type logFanoutHub struct {
 	pollInterval time.Duration
 	tailFn       func(source string, lines int) ([]runtime.LogEntry, error)
 	streams      map[string]*logStream
+	totalSubs    int
 	wg           sync.WaitGroup
 }
 
@@ -90,6 +96,7 @@ func (h *logFanoutHub) Close() {
 		toStop = append(toStop, st)
 		delete(h.streams, src)
 	}
+	h.totalSubs = 0
 	h.mu.Unlock()
 	for _, st := range toStop {
 		st.cancel()
@@ -116,6 +123,10 @@ func (h *logFanoutHub) subscribe(source, query, level, since string) (*logSubscr
 		h.mu.Unlock()
 		return nil, nil, nil, errHubClosed
 	}
+	if h.totalSubs >= maxSSESubscribers {
+		h.mu.Unlock()
+		return nil, nil, nil, errTooManySubscribers
+	}
 	st, ok := h.streams[source]
 	if !ok {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -133,6 +144,7 @@ func (h *logFanoutHub) subscribe(source, query, level, since string) (*logSubscr
 	}
 	st.mu.Lock()
 	st.subs[sub] = struct{}{}
+	h.totalSubs++
 	if st.warmed {
 		initEntries := filterLogEntries(st.recent, sub.query, sub.level, sub.since)
 		sub.initialSent = true
@@ -147,7 +159,12 @@ func (h *logFanoutHub) subscribe(source, query, level, since string) (*logSubscr
 			sub.closed.Store(true)
 			h.mu.Lock()
 			st.mu.Lock()
-			delete(st.subs, sub)
+			if _, existed := st.subs[sub]; existed {
+				delete(st.subs, sub)
+				if h.totalSubs > 0 {
+					h.totalSubs--
+				}
+			}
 			empty := len(st.subs) == 0
 			st.mu.Unlock()
 			if empty && h.streams[source] == st {
@@ -299,7 +316,8 @@ func (s *Server) initStreamHubs() {
 }
 
 func (s *Server) handleStreamLogs(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	source, err := s.validateLogSource(r.URL.Query().Get("source"), r.URL.Query().Get("target"))
+	q := r.URL.Query()
+	source, err := s.validateLogSource(q.Get("source"), q.Get("target"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "logs_error", err.Error())
 		return
@@ -316,11 +334,15 @@ func (s *Server) handleStreamLogs(w http.ResponseWriter, r *http.Request, id aut
 
 	sub, st, unsub, err := s.logHub.subscribe(
 		source,
-		r.URL.Query().Get("q"),
-		r.URL.Query().Get("level"),
-		r.URL.Query().Get("since"),
+		q.Get("q"),
+		q.Get("level"),
+		q.Get("since"),
 	)
 	if err != nil {
+		if errors.Is(err, errTooManySubscribers) {
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", err.Error())
+			return
+		}
 		writeErr(w, http.StatusServiceUnavailable, "logs_unavailable", err.Error())
 		return
 	}
@@ -343,17 +365,25 @@ func (s *Server) handleStreamLogs(w http.ResponseWriter, r *http.Request, id aut
 			return
 		case batch := <-sub.ch:
 			if batch.truncated {
-				_, _ = fmt.Fprint(w, "event: overflow\ndata: {\"dropped\":true}\n\n")
+				if _, wErr := fmt.Fprint(w, "event: overflow\ndata: {\"dropped\":true}\n\n"); wErr != nil {
+					return
+				}
 			}
 			if len(batch.entries) == 0 {
-				_, _ = fmt.Fprint(w, "event: logs\ndata: []\n\n")
+				if _, wErr := fmt.Fprint(w, "event: logs\ndata: []\n\n"); wErr != nil {
+					return
+				}
 			} else {
 				b, _ := json.Marshal(batch.entries)
-				_, _ = fmt.Fprintf(w, "event: logs\ndata: %s\n\n", b)
+				if _, wErr := fmt.Fprintf(w, "event: logs\ndata: %s\n\n", b); wErr != nil {
+					return
+				}
 			}
 			flusher.Flush()
 		case <-hbTicker.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			if _, wErr := fmt.Fprint(w, ": keepalive\n\n"); wErr != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -391,16 +421,20 @@ type eventsFanoutHub struct {
 	tickEvery   time.Duration
 	countsEvery time.Duration
 
-	mu          sync.Mutex
-	closed      bool
-	subs        map[*eventsSubscriber]struct{}
-	cancel      context.CancelFunc
-	done        chan struct{}
-	lastCounts  map[string]int
-	lastCountsT time.Time
-	lastMetricT time.Time
-	lastStateJS []byte
-	wg          sync.WaitGroup
+	mu              sync.Mutex
+	closed          bool
+	subs            map[*eventsSubscriber]struct{}
+	cancel          context.CancelFunc
+	done            chan struct{}
+	lastCounts      map[string]int
+	lastCountsT     time.Time
+	lastMetricT     time.Time
+	lastStateSet    bool
+	lastStateCounts map[string]int
+	lastDeadman     model.DeadmanStatus
+	lastAlertsFire  int
+	lastStateJS     []byte
+	wg              sync.WaitGroup
 }
 
 func newEventsFanoutHub(srv *Server, tickEvery, countsEvery time.Duration) *eventsFanoutHub {
@@ -443,6 +477,10 @@ func (h *eventsFanoutHub) subscribe(rng string) (*eventsSubscriber, eventFrame, 
 	if h.closed {
 		h.mu.Unlock()
 		return nil, eventFrame{}, nil, nil, errHubClosed
+	}
+	if len(h.subs) >= maxSSESubscribers {
+		h.mu.Unlock()
+		return nil, eventFrame{}, nil, nil, errTooManySubscribers
 	}
 	if h.cancel == nil {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -517,6 +555,41 @@ func (h *eventsFanoutHub) run(ctx context.Context, done chan struct{}) {
 	}
 }
 
+func equalCountsMap(a, b map[string]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func equalDeadmanStatus(a, b model.DeadmanStatus) bool {
+	if a.Active != b.Active ||
+		a.Driver != b.Driver ||
+		a.RevisionID != b.RevisionID ||
+		a.RemainingSeconds != b.RemainingSeconds ||
+		a.Summary != b.Summary {
+		return false
+	}
+	if (a.ArmedAt == nil) != (b.ArmedAt == nil) {
+		return false
+	}
+	if a.ArmedAt != nil && !a.ArmedAt.Equal(*b.ArmedAt) {
+		return false
+	}
+	if (a.ExpiresAt == nil) != (b.ExpiresAt == nil) {
+		return false
+	}
+	if a.ExpiresAt != nil && !a.ExpiresAt.Equal(*b.ExpiresAt) {
+		return false
+	}
+	return true
+}
+
 func (h *eventsFanoutHub) tick() {
 	now := time.Now()
 	var metricFrame *eventFrame
@@ -548,20 +621,36 @@ func (h *eventsFanoutHub) tick() {
 		h.mu.Unlock()
 	}
 
-	state := eventsStatePayload{
-		Counts:       counts,
-		Deadman:      h.srv.eventDeadman(),
-		AlertsFiring: h.srv.countFiringAlerts(),
-	}
-	stateJS, err := json.Marshal(state)
+	dm := h.srv.eventDeadman()
+	firing := h.srv.countFiringAlerts()
+
+	// Compare summary state fields before json.Marshal to avoid steady-state allocs every 3s.
+	h.mu.Lock()
+	stateUnchanged := h.lastStateSet &&
+		h.lastAlertsFire == firing &&
+		equalDeadmanStatus(h.lastDeadman, dm) &&
+		equalCountsMap(h.lastStateCounts, counts)
+	h.mu.Unlock()
+
 	var stateFrame *eventFrame
-	if err == nil {
-		h.mu.Lock()
-		if !bytes.Equal(stateJS, h.lastStateJS) {
-			h.lastStateJS = stateJS
-			stateFrame = &eventFrame{event: "state", data: stateJS}
+	if !stateUnchanged {
+		state := eventsStatePayload{
+			Counts:       counts,
+			Deadman:      dm,
+			AlertsFiring: firing,
 		}
-		h.mu.Unlock()
+		if stateJS, err := json.Marshal(state); err == nil {
+			h.mu.Lock()
+			if !bytes.Equal(stateJS, h.lastStateJS) {
+				h.lastStateJS = stateJS
+				stateFrame = &eventFrame{event: "state", data: stateJS}
+			}
+			h.lastStateCounts = cloneCountsMap(counts)
+			h.lastDeadman = dm
+			h.lastAlertsFire = firing
+			h.lastStateSet = true
+			h.mu.Unlock()
+		}
 	}
 
 	if metricFrame == nil && stateFrame == nil {
@@ -663,9 +752,16 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request, id auth
 		writeErr(w, http.StatusServiceUnavailable, "events_unavailable", "events hub is not initialized")
 		return
 	}
-	rng := strings.TrimSpace(r.URL.Query().Get("range"))
+	rng := ""
+	if r.URL.RawQuery != "" {
+		rng = strings.TrimSpace(r.URL.Query().Get("range"))
+	}
 	sub, initial, done, unsub, err := s.eventsHub.subscribe(rng)
 	if err != nil {
+		if errors.Is(err, errTooManySubscribers) {
+			writeErr(w, http.StatusTooManyRequests, "rate_limited", err.Error())
+			return
+		}
 		writeErr(w, http.StatusServiceUnavailable, "events_unavailable", err.Error())
 		return
 	}
@@ -676,7 +772,9 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request, id auth
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", initial.event, initial.data)
+	if _, wErr := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", initial.event, initial.data); wErr != nil {
+		return
+	}
 	flusher.Flush()
 
 	hbTicker := time.NewTicker(defaultSSEHeartbeat)
@@ -689,12 +787,18 @@ func (s *Server) handleEventsSSE(w http.ResponseWriter, r *http.Request, id auth
 			return
 		case frame := <-sub.ch:
 			if frame.truncated {
-				_, _ = fmt.Fprint(w, "event: overflow\ndata: {\"dropped\":true}\n\n")
+				if _, wErr := fmt.Fprint(w, "event: overflow\ndata: {\"dropped\":true}\n\n"); wErr != nil {
+					return
+				}
 			}
-			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", frame.event, frame.data)
+			if _, wErr := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", frame.event, frame.data); wErr != nil {
+				return
+			}
 			flusher.Flush()
 		case <-hbTicker.C:
-			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			if _, wErr := fmt.Fprint(w, ": keepalive\n\n"); wErr != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -708,22 +812,43 @@ var etagBufPool = sync.Pool{
 	},
 }
 
+func putEtagBuf(buf *bytes.Buffer) {
+	if buf != nil && buf.Cap() <= maxPooledEtagBufBytes {
+		buf.Reset()
+		etagBufPool.Put(buf)
+	}
+}
+
 func weakETag(data []byte) string {
 	sum := sha256.Sum256(data)
-	return `W/"` + hex.EncodeToString(sum[:8]) + `"`
+	var out [20]byte // W/" + 16 hex + "
+	out[0] = 'W'
+	out[1] = '/'
+	out[2] = '"'
+	hex.Encode(out[3:19], sum[:8])
+	out[19] = '"'
+	return string(out[:])
 }
 
 func ifNoneMatchMatches(header, etag string) bool {
 	if header == "" || etag == "" {
 		return false
 	}
+	if header == etag {
+		return true
+	}
 	norm := strings.TrimPrefix(etag, "W/")
-	for _, part := range strings.Split(header, ",") {
-		cand := strings.TrimSpace(part)
-		if cand == "*" {
-			return true
+	for len(header) > 0 {
+		var part string
+		if idx := strings.IndexByte(header, ','); idx >= 0 {
+			part = header[:idx]
+			header = header[idx+1:]
+		} else {
+			part = header
+			header = ""
 		}
-		if strings.TrimPrefix(cand, "W/") == norm {
+		cand := strings.TrimSpace(part)
+		if cand == "*" || strings.TrimPrefix(cand, "W/") == norm {
 			return true
 		}
 	}
@@ -733,22 +858,23 @@ func ifNoneMatchMatches(header, etag string) bool {
 func writeOKWithETag(w http.ResponseWriter, r *http.Request, status int, data any) {
 	buf := etagBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
-	defer etagBufPool.Put(buf)
+	defer putEtagBuf(buf)
 
-	if err := json.NewEncoder(buf).Encode(map[string]any{"ok": true, "data": data}); err != nil {
+	if err := json.NewEncoder(buf).Encode(apiEnvelope{OK: true, Data: data}); err != nil {
 		writeErr(w, http.StatusInternalServerError, "encode_error", err.Error())
 		return
 	}
 	payload := buf.Bytes()
 	etag := weakETag(payload)
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "private, no-cache")
-	w.Header().Set("ETag", etag)
+	h := w.Header()
+	h["Content-Type"] = hdrJSONCT
+	h["Cache-Control"] = hdrNoCache
+	h["Etag"] = []string{etag}
 	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+	h["Content-Length"] = []string{strconv.Itoa(len(payload))}
 	w.WriteHeader(status)
 	_, _ = w.Write(payload)
 }
@@ -767,7 +893,7 @@ func withWeakETag(next authedHandler) authedHandler {
 	return func(w http.ResponseWriter, r *http.Request, id auth.Identity) {
 		buf := etagBufPool.Get().(*bytes.Buffer)
 		buf.Reset()
-		defer etagBufPool.Put(buf)
+		defer putEtagBuf(buf)
 
 		cw := &etagCaptureWriter{
 			header: make(http.Header),
@@ -775,30 +901,31 @@ func withWeakETag(next authedHandler) authedHandler {
 			buf:    buf,
 		}
 		next(cw, r, id)
+		h := w.Header()
 		for k, vals := range cw.header {
 			if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Cache-Control") {
 				continue
 			}
 			for _, v := range vals {
-				w.Header().Add(k, v)
+				h.Add(k, v)
 			}
 		}
 		if cw.status == http.StatusOK && cw.buf.Len() > 0 {
 			payload := cw.buf.Bytes()
 			etag := weakETag(payload)
-			w.Header().Set("ETag", etag)
-			w.Header().Set("Cache-Control", "private, no-cache")
+			h["Etag"] = []string{etag}
+			h["Cache-Control"] = hdrNoCache
 			if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
 				w.WriteHeader(http.StatusNotModified)
 				return
 			}
-			w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+			h["Content-Length"] = []string{strconv.Itoa(len(payload))}
 			w.WriteHeader(cw.status)
 			_, _ = w.Write(payload)
 			return
 		}
 		if cc := cw.header.Get("Cache-Control"); cc != "" {
-			w.Header().Set("Cache-Control", cc)
+			h.Set("Cache-Control", cc)
 		}
 		w.WriteHeader(cw.status)
 		if cw.buf.Len() > 0 {

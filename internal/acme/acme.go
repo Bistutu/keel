@@ -48,7 +48,9 @@ const (
 	DefaultDNSPodAPIBase = "https://dnspod.tencentcloudapi.com"
 	DefaultDNSPodKeyName = "acme_dnspod_credentials"
 
-	maxHTTPBodyBytes = 2 * 1024 * 1024
+	maxHTTPBodyBytes     = 2 * 1024 * 1024
+	maxRenewalLogBytes   = 2 * 1024 * 1024
+	maxRenewalLogEntries = 2000
 )
 
 var (
@@ -208,17 +210,22 @@ type directory struct {
 }
 
 type Manager struct {
-	mu           sync.Mutex
-	opts         Options
-	client       *http.Client
-	acmeDir      string
-	ordersPath   string
-	logsPath     string
-	orders       []Order
-	http01Tokens map[string]string // token -> keyAuthorization
-	dirCache     map[string]directory
-	nonces       []string
-	accountKids  map[string]string // directoryURL -> account URL (kid)
+	mu            sync.Mutex
+	acctMu        sync.Mutex
+	http01Mu      sync.RWMutex
+	opts          Options
+	client        *http.Client
+	acmeDir       string
+	ordersPath    string
+	logsPath      string
+	orders        []Order
+	http01Tokens  map[string]string // token -> keyAuthorization (guarded by http01Mu)
+	dirCache      map[string]directory
+	nonces        []string
+	accountKids   map[string]string // directoryURL -> account URL (kid)
+	logEntries    int               // cached renewal log line count (-1 = uncounted)
+	maxLogBytes   int64
+	maxLogEntries int
 }
 
 func New(opts Options) (*Manager, error) {
@@ -252,14 +259,17 @@ func New(opts Options) (*Manager, error) {
 		return nil, fmt.Errorf("create acme dir: %w", err)
 	}
 	m := &Manager{
-		opts:         opts,
-		client:       client,
-		acmeDir:      acmeDir,
-		ordersPath:   filepath.Join(acmeDir, "orders.json"),
-		logsPath:     filepath.Join(acmeDir, "renewals.jsonl"),
-		http01Tokens: make(map[string]string),
-		dirCache:     make(map[string]directory),
-		accountKids:  make(map[string]string),
+		opts:          opts,
+		client:        client,
+		acmeDir:       acmeDir,
+		ordersPath:    filepath.Join(acmeDir, "orders.json"),
+		logsPath:      filepath.Join(acmeDir, "renewals.jsonl"),
+		http01Tokens:  make(map[string]string),
+		dirCache:      make(map[string]directory),
+		accountKids:   make(map[string]string),
+		logEntries:    -1,
+		maxLogBytes:   maxRenewalLogBytes,
+		maxLogEntries: maxRenewalLogEntries,
 	}
 	m.loadOrdersLocked()
 	return m, nil
@@ -303,21 +313,67 @@ func ComputeDNS01Value(keyAuth string) string {
 }
 
 // GetHTTP01Response returns the exact RFC 8555 HTTP-01 challenge body for token.
+// Uses a dedicated RWMutex so HTTP-01 challenge validation NEVER blocks on m.mu.
 func (m *Manager) GetHTTP01Response(token string) (string, bool) {
 	if token == "" {
 		return "", false
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	m.http01Mu.RLock()
 	val, ok := m.http01Tokens[token]
+	m.http01Mu.RUnlock()
 	return val, ok
+}
+
+func (m *Manager) setHTTP01Token(token, keyAuth string) {
+	if token == "" || keyAuth == "" {
+		return
+	}
+	m.http01Mu.Lock()
+	m.http01Tokens[token] = keyAuth
+	m.http01Mu.Unlock()
+}
+
+func (m *Manager) deleteHTTP01Token(token string) {
+	if token == "" {
+		return
+	}
+	m.http01Mu.Lock()
+	delete(m.http01Tokens, token)
+	m.http01Mu.Unlock()
+}
+
+func cloneOrder(o Order) Order {
+	cp := o
+	if len(o.Domains) > 0 {
+		cp.Domains = append([]string(nil), o.Domains...)
+	}
+	if len(o.Challenges) > 0 {
+		cp.Challenges = append([]Challenge(nil), o.Challenges...)
+	}
+	if o.NotAfter != nil {
+		t := *o.NotAfter
+		cp.NotAfter = &t
+	}
+	return cp
+}
+
+func (m *Manager) updateOrderByIDLocked(order Order) bool {
+	for i := range m.orders {
+		if m.orders[i].ID == order.ID {
+			m.orders[i] = cloneOrder(order)
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) ListOrders() []Order {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	out := make([]Order, len(m.orders))
-	copy(out, m.orders)
+	for i, o := range m.orders {
+		out[i] = cloneOrder(o)
+	}
+	m.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].CreatedAt.After(out[j].CreatedAt)
 	})
@@ -329,7 +385,7 @@ func (m *Manager) GetOrder(id string) (Order, error) {
 	defer m.mu.Unlock()
 	for _, o := range m.orders {
 		if o.ID == id {
-			return o, nil
+			return cloneOrder(o), nil
 		}
 	}
 	return Order{}, ErrNotFound
@@ -337,30 +393,23 @@ func (m *Manager) GetOrder(id string) (Order, error) {
 
 func (m *Manager) DeleteOrder(id string) error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	idx := -1
 	var removed Order
 	for i, o := range m.orders {
 		if o.ID == id {
 			idx = i
-			removed = o
+			removed = cloneOrder(o)
 			break
 		}
 	}
 	if idx < 0 {
+		m.mu.Unlock()
 		return ErrNotFound
-	}
-	for _, ch := range removed.Challenges {
-		if ch.Token != "" {
-			delete(m.http01Tokens, ch.Token)
-		}
 	}
 	m.orders = append(m.orders[:idx], m.orders[idx+1:]...)
 	if err := m.saveOrdersLocked(); err != nil {
+		m.mu.Unlock()
 		return err
-	}
-	if m.opts.DeleteSecret != nil && removed.KeyVaulted {
-		_ = m.opts.DeleteSecret(orderCertKeyVaultName(removed.ID))
 	}
 	m.appendLogLocked(RenewalLog{
 		Timestamp: time.Now().UTC(),
@@ -370,6 +419,16 @@ func (m *Manager) DeleteOrder(id string) error {
 		Status:    "ok",
 		Message:   "deleted ACME order",
 	})
+	m.mu.Unlock()
+
+	for _, ch := range removed.Challenges {
+		if ch.Token != "" {
+			m.deleteHTTP01Token(ch.Token)
+		}
+	}
+	if m.opts.DeleteSecret != nil && removed.KeyVaulted {
+		_ = m.opts.DeleteSecret(orderCertKeyVaultName(removed.ID))
+	}
 	return nil
 }
 
@@ -458,18 +517,15 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 		}
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	dir, err := m.fetchDirectoryLocked(ctx, dirURL)
+	dir, err := m.fetchDirectory(ctx, dirURL)
 	if err != nil {
 		return Order{}, err
 	}
-	acctKey, err := m.loadOrCreateAccountKeyLocked(dirURL)
+	acctKey, err := m.loadOrCreateAccountKey(dirURL)
 	if err != nil {
 		return Order{}, err
 	}
-	kid, err := m.ensureAccountLocked(ctx, dirURL, dir, acctKey, strings.TrimSpace(req.Email))
+	kid, err := m.ensureAccount(ctx, dirURL, dir, acctKey, strings.TrimSpace(req.Email))
 	if err != nil {
 		return Order{}, err
 	}
@@ -478,7 +534,7 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 	for _, d := range domains {
 		identifiers = append(identifiers, map[string]string{"type": "dns", "value": d})
 	}
-	respBody, hdr, status, err := m.signedPostLocked(ctx, dir, dir.NewOrder, acctKey, kid, map[string]any{"identifiers": identifiers})
+	respBody, hdr, status, err := m.signedPost(ctx, dir, dir.NewOrder, acctKey, kid, map[string]any{"identifiers": identifiers})
 	if err != nil {
 		return Order{}, fmt.Errorf("acme newOrder: %w", err)
 	}
@@ -494,9 +550,19 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 		return Order{}, fmt.Errorf("decode newOrder response: %w", err)
 	}
 
+	var addedTokens []string
+	committed := false
+	defer func() {
+		if !committed {
+			for _, tok := range addedTokens {
+				m.deleteHTTP01Token(tok)
+			}
+		}
+	}()
+
 	challenges := make([]Challenge, 0, len(orderResp.Authorizations))
 	for _, authzURL := range orderResp.Authorizations {
-		aBody, _, aStatus, err := m.signedPostLocked(ctx, dir, authzURL, acctKey, kid, nil)
+		aBody, _, aStatus, err := m.signedPost(ctx, dir, authzURL, acctKey, kid, nil)
 		if err != nil {
 			return Order{}, fmt.Errorf("fetch authorization %s: %w", authzURL, err)
 		}
@@ -540,7 +606,8 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 			}
 			if chType == ChallengeHTTP01 {
 				c.HTTPPath = "/.well-known/acme-challenge/" + ch.Token
-				m.http01Tokens[ch.Token] = keyAuth
+				m.setHTTP01Token(ch.Token, keyAuth)
+				addedTokens = append(addedTokens, ch.Token)
 			} else {
 				bare := strings.TrimPrefix(authz.Identifier.Value, "*.")
 				c.DNSName = "_acme-challenge." + bare
@@ -605,8 +672,12 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
-	m.orders = append(m.orders, order)
+
+	m.mu.Lock()
+	m.orders = append(m.orders, cloneOrder(order))
 	if err := m.saveOrdersLocked(); err != nil {
+		m.orders = m.orders[:len(m.orders)-1]
+		m.mu.Unlock()
 		return Order{}, err
 	}
 	m.appendLogLocked(RenewalLog{
@@ -617,31 +688,44 @@ func (m *Manager) CreateOrder(ctx context.Context, req CreateOrderRequest) (Orde
 		Status:    order.Status,
 		Message:   fmt.Sprintf("created %s ACME order (staging=%v)", order.ChallengeType, order.Staging),
 	})
+	m.mu.Unlock()
+	committed = true
 	return order, nil
 }
 
 // VerifyOrder answers pending challenges, polls until ready, generates a fresh ECDSA P-256
 // CSR + private key, finalizes the order, downloads the fullchain PEM, vaults the key,
 // and cleans up any auto-managed DNS-01 TXT records.
-func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error) {
+// All CA HTTP requests, DNS operations, and polling sleeps execute without holding m.mu so
+// HTTP-01 challenge lookups and read endpoints never stall or deadlock.
+func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (retOrder Order, retErr error) {
 	if m.opts.GetSecret == nil || m.opts.SetSecret == nil {
 		return Order{}, ErrSecretVaultRequired
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 
-	idx := -1
+	m.mu.Lock()
+	var order Order
+	found := false
 	for i := range m.orders {
 		if m.orders[i].ID == orderID {
-			idx = i
+			order = cloneOrder(m.orders[i])
+			found = true
 			break
 		}
 	}
-	if idx < 0 {
+	m.mu.Unlock()
+	if !found {
 		return Order{}, ErrNotFound
 	}
-	order := m.orders[idx]
-	// Always clean up auto-managed DNS-01 TXT records when VerifyOrder finishes.
+
+	// Ensure HTTP-01 challenge responses are registered before notifying the CA.
+	for _, ch := range order.Challenges {
+		if ch.Type == ChallengeHTTP01 && ch.Token != "" && ch.KeyAuth != "" {
+			m.setHTTP01Token(ch.Token, ch.KeyAuth)
+		}
+	}
+
+	// Always clean up auto-managed DNS-01 TXT records and HTTP-01 tokens when VerifyOrder finishes.
 	defer func() {
 		for i := range order.Challenges {
 			ch := &order.Challenges[i]
@@ -664,25 +748,29 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 				ch.AutoManaged = false
 			}
 			if ch.Type == ChallengeHTTP01 && ch.Token != "" {
-				delete(m.http01Tokens, ch.Token)
+				m.deleteHTTP01Token(ch.Token)
 			}
 		}
 		order.UpdatedAt = time.Now().UTC()
-		m.orders[idx] = order
-		_ = m.saveOrdersLocked()
+		m.mu.Lock()
+		if m.updateOrderByIDLocked(order) {
+			_ = m.saveOrdersLocked()
+		}
+		m.mu.Unlock()
+		retOrder = cloneOrder(order)
 	}()
 
-	dir, err := m.fetchDirectoryLocked(ctx, order.DirectoryURL)
+	dir, err := m.fetchDirectory(ctx, order.DirectoryURL)
 	if err != nil {
-		return m.failOrderLocked(idx, order, err)
+		return m.failOrder(&order, err)
 	}
-	acctKey, err := m.loadOrCreateAccountKeyLocked(order.DirectoryURL)
+	acctKey, err := m.loadOrCreateAccountKey(order.DirectoryURL)
 	if err != nil {
-		return m.failOrderLocked(idx, order, err)
+		return m.failOrder(&order, err)
 	}
-	kid, err := m.ensureAccountLocked(ctx, order.DirectoryURL, dir, acctKey, order.Email)
+	kid, err := m.ensureAccount(ctx, order.DirectoryURL, dir, acctKey, order.Email)
 	if err != nil {
-		return m.failOrderLocked(idx, order, err)
+		return m.failOrder(&order, err)
 	}
 
 	// Notify CA that every challenge is ready to verify.
@@ -691,14 +779,14 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 		if ch.Status == "valid" {
 			continue
 		}
-		body, _, status, err := m.signedPostLocked(ctx, dir, ch.URL, acctKey, kid, map[string]any{})
+		body, _, status, err := m.signedPost(ctx, dir, ch.URL, acctKey, kid, map[string]any{})
 		if err != nil {
 			ch.LastError = err.Error()
-			return m.failOrderLocked(idx, order, fmt.Errorf("answer challenge %s: %w", ch.Domain, err))
+			return m.failOrder(&order, fmt.Errorf("answer challenge %s: %w", ch.Domain, err))
 		}
 		if status < 200 || status >= 300 {
 			ch.LastError = truncate(body, 300)
-			return m.failOrderLocked(idx, order, fmt.Errorf("answer challenge %s HTTP %d: %s", ch.Domain, status, ch.LastError))
+			return m.failOrder(&order, fmt.Errorf("answer challenge %s HTTP %d: %s", ch.Domain, status, ch.LastError))
 		}
 	}
 
@@ -710,12 +798,12 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 			orderStatus = "ready"
 			break
 		}
-		body, _, status, err := m.signedPostLocked(ctx, dir, order.OrderURL, acctKey, kid, nil)
+		body, _, status, err := m.signedPost(ctx, dir, order.OrderURL, acctKey, kid, nil)
 		if err != nil {
-			return m.failOrderLocked(idx, order, fmt.Errorf("poll order: %w", err))
+			return m.failOrder(&order, fmt.Errorf("poll order: %w", err))
 		}
 		if status < 200 || status >= 300 {
-			return m.failOrderLocked(idx, order, fmt.Errorf("poll order HTTP %d: %s", status, truncate(body, 300)))
+			return m.failOrder(&order, fmt.Errorf("poll order HTTP %d: %s", status, truncate(body, 300)))
 		}
 		var polled struct {
 			Status      string `json:"status"`
@@ -725,7 +813,7 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 			} `json:"error"`
 		}
 		if err := json.Unmarshal(body, &polled); err != nil {
-			return m.failOrderLocked(idx, order, fmt.Errorf("decode order poll: %w", err))
+			return m.failOrder(&order, fmt.Errorf("decode order poll: %w", err))
 		}
 		orderStatus = polled.Status
 		certURL = polled.Certificate
@@ -737,20 +825,20 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 			if polled.Error != nil && polled.Error.Detail != "" {
 				detail = polled.Error.Detail
 			}
-			return m.failOrderLocked(idx, order, errors.New(detail))
+			return m.failOrder(&order, errors.New(detail))
 		}
 		if err := sleepCtx(ctx, m.opts.PollInterval); err != nil {
-			return m.failOrderLocked(idx, order, err)
+			return m.failOrder(&order, err)
 		}
 	}
 	if orderStatus != "ready" && orderStatus != "valid" {
-		return m.failOrderLocked(idx, order, fmt.Errorf("order timed out in status %q", orderStatus))
+		return m.failOrder(&order, fmt.Errorf("order timed out in status %q", orderStatus))
 	}
 
 	// Generate fresh ECDSA P-256 certificate key + CSR and finalize order.
 	certKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return m.failOrderLocked(idx, order, err)
+		return m.failOrder(&order, err)
 	}
 	csrTmpl := &x509.CertificateRequest{
 		Subject:  pkix.Name{CommonName: order.Domains[0]},
@@ -758,23 +846,23 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 	}
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, csrTmpl, certKey)
 	if err != nil {
-		return m.failOrderLocked(idx, order, err)
+		return m.failOrder(&order, err)
 	}
 	keyDER, err := x509.MarshalECPrivateKey(certKey)
 	if err != nil {
-		return m.failOrderLocked(idx, order, err)
+		return m.failOrder(&order, err)
 	}
 	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
 
 	if orderStatus == "ready" {
-		finBody, _, finStatus, err := m.signedPostLocked(ctx, dir, order.FinalizeURL, acctKey, kid, map[string]any{
+		finBody, _, finStatus, err := m.signedPost(ctx, dir, order.FinalizeURL, acctKey, kid, map[string]any{
 			"csr": base64.RawURLEncoding.EncodeToString(csrDER),
 		})
 		if err != nil {
-			return m.failOrderLocked(idx, order, fmt.Errorf("finalize order: %w", err))
+			return m.failOrder(&order, fmt.Errorf("finalize order: %w", err))
 		}
 		if finStatus < 200 || finStatus >= 300 {
-			return m.failOrderLocked(idx, order, fmt.Errorf("finalize HTTP %d: %s", finStatus, truncate(finBody, 300)))
+			return m.failOrder(&order, fmt.Errorf("finalize HTTP %d: %s", finStatus, truncate(finBody, 300)))
 		}
 		var finResp struct {
 			Status      string `json:"status"`
@@ -789,9 +877,9 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 		// Poll briefly if finalize returned "processing".
 		for attempt := 0; certURL == "" && attempt < m.opts.PollAttempts; attempt++ {
 			if err := sleepCtx(ctx, m.opts.PollInterval); err != nil {
-				return m.failOrderLocked(idx, order, err)
+				return m.failOrder(&order, err)
 			}
-			body, _, status, err := m.signedPostLocked(ctx, dir, order.OrderURL, acctKey, kid, nil)
+			body, _, status, err := m.signedPost(ctx, dir, order.OrderURL, acctKey, kid, nil)
 			if err != nil || status < 200 || status >= 300 {
 				continue
 			}
@@ -803,27 +891,27 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 				orderStatus = p.Status
 				certURL = p.Certificate
 				if orderStatus == "invalid" {
-					return m.failOrderLocked(idx, order, errors.New("order became invalid during finalization"))
+					return m.failOrder(&order, errors.New("order became invalid during finalization"))
 				}
 			}
 		}
 	}
 	if certURL == "" {
-		return m.failOrderLocked(idx, order, errors.New("CA did not return certificate download URL"))
+		return m.failOrder(&order, errors.New("CA did not return certificate download URL"))
 	}
 
-	certBody, _, certStatus, err := m.signedPostLocked(ctx, dir, certURL, acctKey, kid, nil)
+	certBody, _, certStatus, err := m.signedPost(ctx, dir, certURL, acctKey, kid, nil)
 	if err != nil {
-		return m.failOrderLocked(idx, order, fmt.Errorf("download certificate: %w", err))
+		return m.failOrder(&order, fmt.Errorf("download certificate: %w", err))
 	}
 	if certStatus < 200 || certStatus >= 300 {
-		return m.failOrderLocked(idx, order, fmt.Errorf("download certificate HTTP %d: %s", certStatus, truncate(certBody, 300)))
+		return m.failOrder(&order, fmt.Errorf("download certificate HTTP %d: %s", certStatus, truncate(certBody, 300)))
 	}
 	certPEM := string(certBody)
 	notAfter := parseFirstCertNotAfter(certBody)
 
 	if err := m.opts.SetSecret(orderCertKeyVaultName(order.ID), keyPEM); err != nil {
-		return m.failOrderLocked(idx, order, fmt.Errorf("vault certificate key: %w", err))
+		return m.failOrder(&order, fmt.Errorf("vault certificate key: %w", err))
 	}
 	order.Status = "valid"
 	order.CertificateURL = certURL
@@ -840,13 +928,15 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 		order.CertID = "acme_" + order.ID
 	}
 	if m.opts.SaveCert != nil {
-		if err := m.opts.SaveCert(order, certPEM, keyPEM); err != nil {
-			return m.failOrderLocked(idx, order, fmt.Errorf("save issued cert: %w", err))
+		if err := m.opts.SaveCert(cloneOrder(order), certPEM, keyPEM); err != nil {
+			return m.failOrder(&order, fmt.Errorf("save issued cert: %w", err))
 		}
 	}
 	order.UpdatedAt = time.Now().UTC()
-	m.orders[idx] = order
-	_ = m.saveOrdersLocked()
+	m.mu.Lock()
+	if m.updateOrderByIDLocked(order) {
+		_ = m.saveOrdersLocked()
+	}
 	m.appendLogLocked(RenewalLog{
 		Timestamp: order.UpdatedAt,
 		OrderID:   order.ID,
@@ -855,7 +945,8 @@ func (m *Manager) VerifyOrder(ctx context.Context, orderID string) (Order, error
 		Status:    "valid",
 		Message:   "certificate issued and private key vaulted",
 	})
-	return order, nil
+	m.mu.Unlock()
+	return cloneOrder(order), nil
 }
 
 // RenewDue renews any valid order whose NotAfter is within withinDays (default 30).
@@ -931,12 +1022,14 @@ func (m *Manager) RenewDue(ctx context.Context, withinDays int) ([]RenewResult, 
 	return results, nil
 }
 
-func (m *Manager) failOrderLocked(idx int, order Order, err error) (Order, error) {
+func (m *Manager) failOrder(order *Order, err error) (Order, error) {
 	order.Status = "invalid"
 	order.LastError = err.Error()
 	order.UpdatedAt = time.Now().UTC()
-	m.orders[idx] = order
-	_ = m.saveOrdersLocked()
+	m.mu.Lock()
+	if m.updateOrderByIDLocked(*order) {
+		_ = m.saveOrdersLocked()
+	}
 	m.appendLogLocked(RenewalLog{
 		Timestamp: order.UpdatedAt,
 		OrderID:   order.ID,
@@ -945,13 +1038,18 @@ func (m *Manager) failOrderLocked(idx int, order Order, err error) (Order, error
 		Status:    "invalid",
 		Message:   err.Error(),
 	})
-	return order, err
+	m.mu.Unlock()
+	return cloneOrder(*order), err
 }
 
-func (m *Manager) fetchDirectoryLocked(ctx context.Context, dirURL string) (directory, error) {
+func (m *Manager) fetchDirectory(ctx context.Context, dirURL string) (directory, error) {
+	m.mu.Lock()
 	if cached, ok := m.dirCache[dirURL]; ok {
+		m.mu.Unlock()
 		return cached, nil
 	}
+	m.mu.Unlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dirURL, nil)
 	if err != nil {
 		return directory{}, err
@@ -975,16 +1073,22 @@ func (m *Manager) fetchDirectoryLocked(ctx context.Context, dirURL string) (dire
 	if dir.NewNonce == "" || dir.NewAccount == "" || dir.NewOrder == "" {
 		return directory{}, errors.New("incomplete ACME directory response")
 	}
+	m.mu.Lock()
 	m.dirCache[dirURL] = dir
+	m.mu.Unlock()
 	return dir, nil
 }
 
-func (m *Manager) getNonceLocked(ctx context.Context, dir directory) (string, error) {
+func (m *Manager) getNonce(ctx context.Context, dir directory) (string, error) {
+	m.mu.Lock()
 	if n := len(m.nonces); n > 0 {
 		nonce := m.nonces[n-1]
 		m.nonces = m.nonces[:n-1]
+		m.mu.Unlock()
 		return nonce, nil
 	}
+	m.mu.Unlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, dir.NewNonce, nil)
 	if err != nil {
 		return "", err
@@ -1016,22 +1120,30 @@ func (m *Manager) getNonceLocked(ctx context.Context, dir directory) (string, er
 	return nonce, nil
 }
 
-func (m *Manager) pushNonceLocked(nonce string) {
-	if nonce == "" || len(m.nonces) >= 16 {
+func (m *Manager) pushNonce(nonce string) {
+	if nonce == "" {
 		return
 	}
-	m.nonces = append(m.nonces, nonce)
+	m.mu.Lock()
+	if len(m.nonces) < 16 {
+		m.nonces = append(m.nonces, nonce)
+	}
+	m.mu.Unlock()
 }
 
-func (m *Manager) ensureAccountLocked(ctx context.Context, dirURL string, dir directory, key *ecdsa.PrivateKey, email string) (string, error) {
+func (m *Manager) ensureAccount(ctx context.Context, dirURL string, dir directory, key *ecdsa.PrivateKey, email string) (string, error) {
+	m.mu.Lock()
 	if kid, ok := m.accountKids[dirURL]; ok && kid != "" {
+		m.mu.Unlock()
 		return kid, nil
 	}
+	m.mu.Unlock()
+
 	payload := map[string]any{"termsOfServiceAgreed": true}
 	if email != "" {
 		payload["contact"] = []string{"mailto:" + email}
 	}
-	body, hdr, status, err := m.signedPostLocked(ctx, dir, dir.NewAccount, key, "", payload)
+	body, hdr, status, err := m.signedPost(ctx, dir, dir.NewAccount, key, "", payload)
 	if err != nil {
 		return "", fmt.Errorf("acme newAccount: %w", err)
 	}
@@ -1042,13 +1154,15 @@ func (m *Manager) ensureAccountLocked(ctx context.Context, dirURL string, dir di
 	if kid == "" {
 		return "", errors.New("acme newAccount response missing Location header")
 	}
+	m.mu.Lock()
 	m.accountKids[dirURL] = kid
+	m.mu.Unlock()
 	return kid, nil
 }
 
-func (m *Manager) signedPostLocked(ctx context.Context, dir directory, targetURL string, key *ecdsa.PrivateKey, kid string, payload any) ([]byte, http.Header, int, error) {
+func (m *Manager) signedPost(ctx context.Context, dir directory, targetURL string, key *ecdsa.PrivateKey, kid string, payload any) ([]byte, http.Header, int, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		nonce, err := m.getNonceLocked(ctx, dir)
+		nonce, err := m.getNonce(ctx, dir)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -1069,7 +1183,7 @@ func (m *Manager) signedPostLocked(ctx context.Context, dir directory, targetURL
 		hdr := resp.Header.Clone()
 		status := resp.StatusCode
 		resp.Body.Close()
-		m.pushNonceLocked(hdr.Get("Replay-Nonce"))
+		m.pushNonce(hdr.Get("Replay-Nonce"))
 		if readErr != nil {
 			return nil, hdr, status, readErr
 		}
@@ -1135,7 +1249,10 @@ func signJWS(key *ecdsa.PrivateKey, kid, nonce, targetURL string, payload any) (
 	})
 }
 
-func (m *Manager) loadOrCreateAccountKeyLocked(dirURL string) (*ecdsa.PrivateKey, error) {
+func (m *Manager) loadOrCreateAccountKey(dirURL string) (*ecdsa.PrivateKey, error) {
+	m.acctMu.Lock()
+	defer m.acctMu.Unlock()
+
 	vaultKey := accountKeyVaultName(dirURL)
 	if existing, err := m.opts.GetSecret(vaultKey); err == nil && strings.TrimSpace(existing) != "" {
 		block, _ := pem.Decode([]byte(existing))
@@ -1268,7 +1385,7 @@ func (m *Manager) loadOrdersLocked() {
 			if o.Status == "pending" {
 				for _, ch := range o.Challenges {
 					if ch.Type == ChallengeHTTP01 && ch.Token != "" && ch.KeyAuth != "" {
-						m.http01Tokens[ch.Token] = ch.KeyAuth
+						m.setHTTP01Token(ch.Token, ch.KeyAuth)
 					}
 				}
 			}
@@ -1319,12 +1436,171 @@ func (m *Manager) appendLogLocked(entry RenewalLog) {
 	if err != nil {
 		return
 	}
+	if m.logEntries < 0 {
+		m.logEntries = countFileLines(m.logsPath)
+	}
 	f, err := os.OpenFile(m.logsPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
+	_, wErr := f.Write(append(b, '\n'))
+	fi, sErr := f.Stat()
+	_ = f.Close()
+	if wErr != nil {
+		return
+	}
+	m.logEntries++
+
+	maxBytes := m.maxLogBytes
+	if maxBytes <= 0 {
+		maxBytes = maxRenewalLogBytes
+	}
+	maxEntries := m.maxLogEntries
+	if maxEntries <= 0 {
+		maxEntries = maxRenewalLogEntries
+	}
+	if (sErr == nil && fi.Size() > maxBytes) || m.logEntries > maxEntries {
+		m.trimRenewalLogsLocked(maxBytes, maxEntries)
+	}
+}
+
+func countFileLines(path string) int {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
 	defer f.Close()
-	_, _ = f.Write(append(b, '\n'))
+	count := 0
+	buf := make([]byte, 32*1024)
+	for {
+		n, rErr := f.Read(buf)
+		if n > 0 {
+			count += bytes.Count(buf[:n], []byte{'\n'})
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	return count
+}
+
+func (m *Manager) trimRenewalLogsLocked(maxBytes int64, maxEntries int) {
+	f, err := os.Open(m.logsPath)
+	if err != nil {
+		return
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return
+	}
+	size := fi.Size()
+	readCap := maxBytes * 2
+	if readCap < 64*1024 {
+		readCap = 64 * 1024
+	}
+	offset := int64(0)
+	if size > readCap {
+		offset = size - readCap
+	}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			_ = f.Close()
+			return
+		}
+	}
+	raw, rErr := io.ReadAll(io.LimitReader(f, readCap+1))
+	_ = f.Close()
+	if rErr != nil {
+		return
+	}
+	if offset > 0 {
+		if nl := bytes.IndexByte(raw, '\n'); nl >= 0 {
+			raw = raw[nl+1:]
+		}
+	}
+
+	rawLines := bytes.Split(raw, []byte{'\n'})
+	lines := make([][]byte, 0, len(rawLines))
+	for _, ln := range rawLines {
+		ln = bytes.TrimSpace(ln)
+		if len(ln) > 0 {
+			lines = append(lines, ln)
+		}
+	}
+	if len(lines) == 0 {
+		m.logEntries = 0
+		return
+	}
+
+	targetEntries := (maxEntries * 3) / 4
+	if targetEntries < 1 {
+		targetEntries = 1
+	}
+	targetBytes := (maxBytes * 3) / 4
+	if targetBytes < 1 {
+		targetBytes = 1
+	}
+
+	// Keep the newest entries within both entry-count and byte-size hysteresis targets.
+	startIdx := len(lines)
+	var keptBytes int64
+	for i := len(lines) - 1; i >= 0; i-- {
+		lineSize := int64(len(lines[i]) + 1)
+		keptCount := len(lines) - i
+		if keptCount > targetEntries {
+			break
+		}
+		if keptCount > 1 && keptBytes+lineSize > targetBytes {
+			break
+		}
+		keptBytes += lineSize
+		startIdx = i
+	}
+	kept := lines[startIdx:]
+
+	tmp, err := os.CreateTemp(m.acmeDir, "renewals-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	bw := bufio.NewWriter(tmp)
+	for _, ln := range kept {
+		if _, err := bw.Write(ln); err != nil {
+			_ = tmp.Close()
+			return
+		}
+		if err := bw.WriteByte('\n'); err != nil {
+			_ = tmp.Close()
+			return
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		return
+	}
+	if err := os.Rename(tmpPath, m.logsPath); err != nil {
+		return
+	}
+	cleanup = false
+	m.logEntries = len(kept)
 }
 
 func (m *Manager) validateEndpointURL(raw string) error {

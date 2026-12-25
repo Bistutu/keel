@@ -32,8 +32,10 @@ const (
 	connectionsRelPath = "databases/connections.json"
 	defaultDumpsRelDir = "databases/dumps"
 	maxOutputBytes     = 256 * 1024
+	maxDumpStderrBytes = 64 * 1024
 	maxQueryRows       = 500
 	defaultCLITimeout  = 15 * time.Second
+	defaultDumpTimeout = 5 * time.Minute
 )
 
 var (
@@ -65,6 +67,7 @@ type Options struct {
 	DeleteSecret SecretDeleter
 	Runner       RunnerFunc
 	LookPath     func(file string) (string, error)
+	DumpTimeout  time.Duration
 }
 
 type Connection struct {
@@ -145,7 +148,9 @@ type Manager struct {
 	setSecret    SecretSetter
 	deleteSecret SecretDeleter
 	runner       RunnerFunc
+	customRunner bool
 	lookPath     func(string) (string, error)
+	dumpTimeout  time.Duration
 }
 
 func New(opts Options) (*Manager, error) {
@@ -168,8 +173,13 @@ func New(opts Options) (*Manager, error) {
 		lp = exec.LookPath
 	}
 	run := opts.Runner
+	customRunner := run != nil
 	if run == nil {
 		run = defaultRunner
+	}
+	dumpTimeout := opts.DumpTimeout
+	if dumpTimeout <= 0 {
+		dumpTimeout = defaultDumpTimeout
 	}
 	return &Manager{
 		root:         realRoot,
@@ -177,7 +187,9 @@ func New(opts Options) (*Manager, error) {
 		setSecret:    opts.SetSecret,
 		deleteSecret: opts.DeleteSecret,
 		runner:       run,
+		customRunner: customRunner,
 		lookPath:     lp,
+		dumpTimeout:  dumpTimeout,
 	}, nil
 }
 
@@ -727,7 +739,9 @@ func (m *Manager) CreateUser(ctx context.Context, connID, username, password, db
 	return ActionResult{OK: true, Command: redacted, Output: strings.TrimSpace(string(out)), Message: "scoped user created"}, nil
 }
 
-// DumpDatabase writes a 0600 gzip-compressed dump inside dataDir (rejecting path traversal).
+// DumpDatabase streams a 0600 gzip-compressed dump inside dataDir (rejecting path traversal).
+// Dump commands stream stdout directly into gzip.Writer -> tmpFile with bounded stderr
+// capture (64 KiB) so large databases are never truncated or buffered in RAM.
 func (m *Manager) DumpDatabase(ctx context.Context, connID, dbName, outDir string) (DumpResult, error) {
 	c, pw, err := m.loadConnWithSecret(connID)
 	if err != nil {
@@ -752,10 +766,11 @@ func (m *Manager) DumpDatabase(ctx context.Context, connID, dbName, outDir strin
 	bin := m.dumpBin(c.Engine)
 	ts := time.Now().UTC().Format("20060102-150405")
 	safeName := dbName
-	if safeName == "" {
+	if safeName == "" || ValidateIdentifier(safeName) != nil {
 		safeName = c.Engine
 	}
-	if !m.hasBin(bin) {
+	binPath, lpErr := m.lookPath(bin)
+	if lpErr != nil {
 		return DumpResult{
 			DryRun:  true,
 			Message: fmt.Sprintf("dryrun: %s CLI binary not installed on host", bin),
@@ -784,10 +799,6 @@ func (m *Manager) DumpDatabase(ctx context.Context, connID, dbName, outDir strin
 
 	filename := fmt.Sprintf("keel-db-%s-%s-%s%s", c.Engine, safeName, ts, ext)
 	dest := filepath.Join(targetDir, filename)
-	out, err := m.runCLI(ctx, env, bin, args...)
-	if err != nil {
-		return DumpResult{}, errors.New(cleanErr(err, out))
-	}
 
 	tmp, err := os.CreateTemp(targetDir, ".keel-dump-*")
 	if err != nil {
@@ -803,11 +814,34 @@ func (m *Manager) DumpDatabase(ctx context.Context, connID, dbName, outDir strin
 	h := sha256.New()
 	mw := io.MultiWriter(tmp, h)
 	gw := gzip.NewWriter(mw)
-	if _, err := gw.Write(out); err != nil {
-		_ = gw.Close()
-		_ = tmp.Close()
-		return DumpResult{}, err
+
+	timeout := m.dumpTimeout
+	if timeout <= 0 {
+		timeout = defaultDumpTimeout
 	}
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if m.customRunner {
+		out, rErr := m.runner(dctx, env, bin, args...)
+		if rErr != nil {
+			_ = gw.Close()
+			_ = tmp.Close()
+			return DumpResult{}, errors.New(cleanErr(rErr, out))
+		}
+		if _, err := gw.Write(out); err != nil {
+			_ = gw.Close()
+			_ = tmp.Close()
+			return DumpResult{}, err
+		}
+	} else {
+		if err := streamDumpToWriter(dctx, env, binPath, args, gw); err != nil {
+			_ = gw.Close()
+			_ = tmp.Close()
+			return DumpResult{}, err
+		}
+	}
+
 	if err := gw.Close(); err != nil {
 		_ = tmp.Close()
 		return DumpResult{}, err
@@ -1009,16 +1043,44 @@ func defaultRunner(ctx context.Context, env []string, name string, args ...strin
 	cmd.Stdout = lb
 	cmd.Stderr = lb
 	err := cmd.Run()
-	return lb.buf.Bytes(), err
+	return lb.Bytes(), err
+}
+
+func streamDumpToWriter(ctx context.Context, env []string, bin string, args []string, dst io.Writer) error {
+	cmd := exec.CommandContext(ctx, bin, args...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	stderr := &limitBuffer{max: maxDumpStderrBytes}
+	cmd.Stderr = stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dst, stdout)
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		return errors.New(cleanErr(waitErr, stderr.Bytes()))
+	}
+	if copyErr != nil {
+		return copyErr
+	}
+	return nil
 }
 
 type limitBuffer struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	max       int
 	truncated bool
 }
 
 func (l *limitBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	remain := l.max - l.buf.Len()
 	if remain <= 0 {
 		l.truncated = true
@@ -1032,22 +1094,41 @@ func (l *limitBuffer) Write(p []byte) (int, error) {
 	return l.buf.Write(p)
 }
 
+func (l *limitBuffer) Bytes() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Bytes()
+}
+
 func (m *Manager) safeOutDir(outDir string) (string, error) {
 	outDir = strings.TrimSpace(outDir)
 	if outDir == "" {
 		return filepath.Join(m.root, defaultDumpsRelDir), nil
 	}
-	if strings.ContainsRune(outDir, 0) || filepath.IsAbs(outDir) || strings.HasPrefix(outDir, "/") || strings.HasPrefix(outDir, "\\") {
+	if strings.ContainsRune(outDir, 0) {
 		return "", ErrInvalidPath
 	}
-	cleaned := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(outDir, "\\", "/")))
-	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-		return "", ErrInvalidPath
-	}
-	cand := filepath.Join(m.root, cleaned)
-	rel, err := filepath.Rel(m.root, cand)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", ErrInvalidPath
+	var cand string
+	if filepath.IsAbs(outDir) {
+		for _, seg := range strings.Split(filepath.ToSlash(outDir), "/") {
+			if seg == ".." {
+				return "", ErrInvalidPath
+			}
+		}
+		cand = filepath.Clean(outDir)
+	} else {
+		if strings.HasPrefix(outDir, "/") || strings.HasPrefix(outDir, "\\") {
+			return "", ErrInvalidPath
+		}
+		cleaned := filepath.Clean(filepath.FromSlash(strings.ReplaceAll(outDir, "\\", "/")))
+		if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			return "", ErrInvalidPath
+		}
+		cand = filepath.Join(m.root, cleaned)
+		rel, err := filepath.Rel(m.root, cand)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", ErrInvalidPath
+		}
 	}
 	probe := cand
 	var tail []string

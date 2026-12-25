@@ -52,6 +52,8 @@ type chainedAuditEvent struct {
 
 type auditSparseIndex struct {
 	loaded               bool
+	dirty                bool
+	unsavedLines         int64
 	dev                  uint64
 	ino                  uint64
 	indexedOffset        int64
@@ -71,6 +73,8 @@ type auditSparseIndex struct {
 
 func (idx *auditSparseIndex) reset(dev, ino uint64) {
 	idx.loaded = true
+	idx.dirty = false
+	idx.unsavedLines = 0
 	idx.dev = dev
 	idx.ino = ino
 	idx.indexedOffset = 0
@@ -817,7 +821,7 @@ func (s *Store) ensureAuditIndexLoadedLocked() {
 	s.auditIdx = idx
 }
 
-func (s *Store) saveAuditIndexLocked() {
+func (s *Store) encodeAuditIndexLocked() []byte {
 	idx := &s.auditIdx
 	headerLen := 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 8 + 32 + 32 + 32 + 4
 	buf := make([]byte, headerLen+len(idx.offsets)*8+4)
@@ -863,10 +867,25 @@ func (s *Store) saveAuditIndexLocked() {
 	}
 	crc := crc32.ChecksumIEEE(buf[:p])
 	binary.LittleEndian.PutUint32(buf[p:], crc)
+	idx.dirty = false
+	idx.unsavedLines = 0
+	return buf
+}
+
+func (s *Store) writeAuditIndexBytes(buf []byte) {
+	if len(buf) == 0 {
+		return
+	}
 	_ = writeFileAtomic(filepath.Join(s.root, auditIndexRelPath), buf, 0o600)
 }
 
-// syncAuditSparseIndex incrementally indexes new non-empty lines since indexedOffset.
+func (s *Store) saveAuditIndexLocked() {
+	s.writeAuditIndexBytes(s.encodeAuditIndexLocked())
+}
+
+// syncAuditSparseIndex incrementally indexes new non-empty lines since indexedOffset
+// strictly in memory without performing fsyncs on the read path.
+// Persistence of .index.bin is debounced on writes (every auditIndexStride appends) and Close().
 // Returns (totalLines, offsetsSnapshot). Caller holds auditRotateMu.RLock().
 func (s *Store) syncAuditSparseIndex(f *os.File, stat statKey) (int64, []int64, error) {
 	s.auditMetaMu.Lock()
@@ -933,10 +952,16 @@ func (s *Store) syncAuditSparseIndex(f *os.File, stat statKey) (int64, []int64, 
 
 	s.auditMetaMu.Lock()
 	if s.auditIdx.dev == stat.dev && s.auditIdx.ino == stat.ino && s.auditIdx.indexedOffset == startOff {
+		added := total - s.auditIdx.totalLines
 		s.auditIdx.offsets = append(s.auditIdx.offsets, newOffsets...)
 		s.auditIdx.totalLines = total
 		s.auditIdx.indexedOffset = indexedEnd
-		s.saveAuditIndexLocked()
+		if indexedEnd > startOff || added > 0 {
+			s.auditIdx.dirty = true
+			if added > 0 {
+				s.auditIdx.unsavedLines += added
+			}
+		}
 		snap := append([]int64(nil), s.auditIdx.offsets...)
 		s.auditMetaMu.Unlock()
 		return total, snap, nil

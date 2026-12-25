@@ -14,6 +14,7 @@ import (
 	"hash"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bistutu/keel/internal/diff"
@@ -34,6 +36,7 @@ const (
 	settingsRelPath   = "settings/config.json"
 	secretsDirRel     = "secrets"
 	maxRevIndexSize   = 2000
+	auditRecentCap    = 128
 	defaultAuditKeep  = 10
 	gitDebounceWindow = 2 * time.Second
 )
@@ -105,7 +108,7 @@ type gitJob struct {
 //  4. driftMu          (protects driftCached, driftAt, driftItems — never held during I/O)
 //  5. auditRotateMu    (RLock for append/read/verify; Lock only for rename+reopen in RotateAudit)
 //  6. auditAppendMu    (serializes persistent auditFile writes & auditLastHash/auditHasher)
-//  7. auditMetaMu      (leaf: protects sparse auditIdx & incremental verify checkpoint)
+//  7. auditMetaMu      (RWMutex leaf: protects sparse auditIdx, recent audit ring buffer & incremental verify checkpoint)
 //  8. cacheMu          (leaf: protects bounded statCache map)
 //  9. settingsMu       (leaf: protects settings reads/writes)
 //
@@ -114,8 +117,9 @@ type gitJob struct {
 //
 // Disk atomic writes (writeFileAtomic with parent-dir fsync) run outside all global domain locks.
 type Store struct {
-	root      string
-	pathLocks [pathLockShards]sync.Mutex
+	root        string
+	mutationGen atomic.Uint64
+	pathLocks   [pathLockShards]sync.Mutex
 
 	manifestMu      sync.RWMutex
 	manifest        map[string]manifestEntry
@@ -134,17 +138,25 @@ type Store struct {
 	driftAt     time.Time
 	driftItems  []model.DriftItem
 
-	auditRotateMu  sync.RWMutex
-	auditAppendMu  sync.Mutex
-	auditMetaMu    sync.Mutex
-	auditFile      *os.File
-	auditFileDev   uint64
-	auditFileIno   uint64
-	auditFileSize  int64
-	auditLastHash  string
-	auditHashReady bool
-	auditHasher    hash.Hash
-	auditIdx       auditSparseIndex
+	auditRotateMu   sync.RWMutex
+	auditAppendMu   sync.Mutex
+	auditMetaMu     sync.RWMutex
+	auditFile       *os.File
+	auditFileDev    uint64
+	auditFileIno    uint64
+	auditFileSize   int64
+	auditLastHash   string
+	auditHashReady  bool
+	auditHasher     hash.Hash
+	auditIdx        auditSparseIndex
+	auditRingLoaded bool
+	auditRingDev    uint64
+	auditRingIno    uint64
+	auditRingSize   int64
+	auditRingTotal  int64
+	auditRingBuf    []model.AuditEvent
+	auditRingHead   int
+	auditRingCount  int
 
 	cacheMu   sync.Mutex
 	statCache map[string]statCacheEntry
@@ -221,6 +233,8 @@ func New(dataDir string) (*Store, error) {
 	s.initRevRingLocked(revs)
 	s.revMu.Unlock()
 
+	s.warmAuditRecent()
+
 	settings, err := s.loadSettingsUnlocked()
 	if err != nil {
 		return nil, err
@@ -234,7 +248,7 @@ func New(dataDir string) (*Store, error) {
 }
 
 // Close flushes pending async git commits, compacts manifest WAL, persists audit index,
-// and closes open append descriptors cleanly.
+// and closes open append descriptors cleanly. Safe to call multiple times (idempotent).
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
 		s.gitStateMu.Lock()
@@ -266,7 +280,7 @@ func (s *Store) Close() error {
 			s.auditFile = nil
 		}
 		s.auditMetaMu.Lock()
-		if s.auditIdx.loaded && s.auditIdx.totalLines > 0 {
+		if s.auditIdx.loaded && s.auditIdx.totalLines > 0 && s.auditIdx.dirty {
 			s.saveAuditIndexLocked()
 		}
 		s.auditMetaMu.Unlock()
@@ -278,6 +292,17 @@ func (s *Store) Close() error {
 
 func (s *Store) DataDir() string {
 	return s.root
+}
+
+// MutationGen returns a monotonically increasing generation counter incremented
+// after every durable store mutation (writes, deletes, secrets, settings,
+// revisions, drift adoption, and audit appends/rotations).
+func (s *Store) MutationGen() uint64 {
+	return s.mutationGen.Load()
+}
+
+func (s *Store) bumpMutationGen() {
+	s.mutationGen.Add(1)
 }
 
 func (s *Store) IsGitEnabled() bool {
@@ -439,7 +464,11 @@ func (s *Store) SetSecret(key, val string) error {
 	pl := s.pathLockFor(secretsDirRel + "/" + key + ".secret")
 	pl.Lock()
 	defer pl.Unlock()
-	return writeFileAtomic(abs, []byte(val), 0o600)
+	if err := writeFileAtomic(abs, []byte(val), 0o600); err != nil {
+		return err
+	}
+	s.bumpMutationGen()
+	return nil
 }
 
 func (s *Store) GetSecret(key string) (string, error) {
@@ -471,6 +500,7 @@ func (s *Store) DeleteSecret(key string) error {
 	if err := os.Remove(abs); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	s.bumpMutationGen()
 	return nil
 }
 
@@ -514,6 +544,9 @@ func (s *Store) AtomicWrite(rel, content string, meta WriteMeta) (model.Revision
 	}
 	pl.Unlock()
 
+	if changed || len(walEntries) > 0 || len(auditEvents) > 0 {
+		s.bumpMutationGen()
+	}
 	for _, ev := range auditEvents {
 		_ = s.AppendAudit(ev)
 	}
@@ -689,6 +722,9 @@ func (s *Store) AtomicWriteBatchBytes(ops []WriteOpBytes, meta WriteMeta) ([]mod
 	}
 	unlockAll()
 
+	if len(revs) > 0 || len(walEntries) > 0 || len(auditEvents) > 0 {
+		s.bumpMutationGen()
+	}
 	for _, ev := range auditEvents {
 		_ = s.AppendAudit(ev)
 	}
@@ -899,6 +935,7 @@ func (s *Store) WritePrivate(rel, content string) error {
 		return err
 	}
 	s.cacheDelete(norm)
+	s.bumpMutationGen()
 	return nil
 }
 
@@ -922,6 +959,7 @@ func (s *Store) RemovePrivate(rel string) error {
 		return err
 	}
 	s.cacheDelete(norm)
+	s.bumpMutationGen()
 	return nil
 }
 
@@ -1157,6 +1195,7 @@ func (s *Store) DeleteFile(rel string, meta WriteMeta) (model.Revision, error) {
 	}
 	pl.Unlock()
 
+	s.bumpMutationGen()
 	if !secret {
 		s.enqueueGit(rev.Summary, []string{norm})
 	}
@@ -1456,6 +1495,7 @@ func (s *Store) PruneRevisions(keepPerTarget int) (int, error) {
 	s.initRevRingLocked(kept)
 	s.rewriteRevIndexFileLocked(kept)
 	s.revMu.Unlock()
+	s.bumpMutationGen()
 	return deleted, nil
 }
 
@@ -1629,6 +1669,7 @@ func (s *Store) AdoptDrift(rel, author, source string) (model.Revision, error) {
 		s.manifestMu.Unlock()
 		s.invalidateDrift()
 		pl.Unlock()
+		s.bumpMutationGen()
 		s.enqueueGit(rev.Summary, []string{norm})
 		return rev, nil
 	}
@@ -1682,6 +1723,7 @@ func (s *Store) AdoptDrift(rel, author, source string) (model.Revision, error) {
 	if wErr != nil {
 		return model.Revision{}, wErr
 	}
+	s.bumpMutationGen()
 	s.enqueueGit(rev.Summary, []string{norm})
 	_ = s.AppendAudit(model.AuditEvent{
 		ID:        newID("aud"),
@@ -1729,6 +1771,9 @@ func (s *Store) SyncExpectedHash(rel string) error {
 		wErr := s.appendManifestWALLocked([]manifestEntry{entry})
 		s.manifestMu.Unlock()
 		s.invalidateDrift()
+		if wErr == nil {
+			s.bumpMutationGen()
+		}
 		return wErr
 	}
 	if err != nil {
@@ -1757,10 +1802,163 @@ func (s *Store) SyncExpectedHash(rel string) error {
 	wErr := s.appendManifestWALLocked([]manifestEntry{me})
 	s.manifestMu.Unlock()
 	s.invalidateDrift()
+	if wErr == nil {
+		s.bumpMutationGen()
+	}
 	return wErr
 }
 
-// ---- Audit Log (Persistent Append FD + Sparse Byte-Offset Index + Non-Blocking Rotation) ----
+// ---- Audit Log (Persistent Append FD + In-Memory Tail Ring + Sparse Index + Non-Blocking Rotation) ----
+
+func cloneAuditEvent(ev model.AuditEvent) model.AuditEvent {
+	if len(ev.Metadata) == 0 {
+		ev.Metadata = nil
+	} else {
+		ev.Metadata = maps.Clone(ev.Metadata)
+	}
+	return ev
+}
+
+func auditMatchesFilter(ev model.AuditEvent, filter string) bool {
+	return strings.Contains(strings.ToLower(ev.Action), filter) ||
+		strings.Contains(strings.ToLower(ev.Target), filter) ||
+		strings.Contains(strings.ToLower(ev.Actor), filter)
+}
+
+func (s *Store) resetAuditRingLocked(dev, ino uint64, size, total int64) {
+	s.auditRingLoaded = true
+	s.auditRingDev = dev
+	s.auditRingIno = ino
+	s.auditRingSize = size
+	s.auditRingTotal = total
+	s.auditRingHead = 0
+	s.auditRingCount = 0
+	if len(s.auditRingBuf) > 0 {
+		clear(s.auditRingBuf)
+	}
+}
+
+func (s *Store) pushAuditRingLocked(ev model.AuditEvent) {
+	if len(s.auditRingBuf) == 0 {
+		s.auditRingBuf = make([]model.AuditEvent, auditRecentCap)
+	}
+	s.auditRingBuf[s.auditRingHead] = cloneAuditEvent(ev)
+	s.auditRingHead = (s.auditRingHead + 1) % len(s.auditRingBuf)
+	if s.auditRingCount < len(s.auditRingBuf) {
+		s.auditRingCount++
+	}
+	s.auditRingTotal++
+}
+
+// seedAuditRingFromFileLocked populates the sparse index and recent-audit ring buffer
+// from f without performing any disk fsyncs. Caller must hold auditRotateMu.RLock()
+// and auditAppendMu.Lock() (or be in single-threaded New()).
+func (s *Store) seedAuditRingFromFileLocked(f *os.File, stat statKey) {
+	totalLines, _, idxErr := s.syncAuditSparseIndex(f, stat)
+	events := readTailJSONL(f, auditRecentCap)
+
+	s.auditMetaMu.Lock()
+	s.resetAuditRingLocked(stat.dev, stat.ino, stat.size, 0)
+	for i := len(events) - 1; i >= 0; i-- {
+		s.pushAuditRingLocked(events[i])
+	}
+	if idxErr == nil {
+		s.auditRingTotal = totalLines
+	} else {
+		s.auditRingTotal = int64(len(events))
+	}
+	s.auditMetaMu.Unlock()
+}
+
+func (s *Store) warmAuditRecent() {
+	abs := filepath.Join(s.root, auditRelPath)
+	f, err := os.Open(abs)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return
+	}
+	stat, ok := fileStatKey(info)
+	if !ok {
+		return
+	}
+	s.seedAuditRingFromFileLocked(f, stat)
+}
+
+func (s *Store) tryListAuditFromRing(limit, offset int, filter string, needTotal bool) ([]model.AuditEvent, int, bool) {
+	s.auditMetaMu.RLock()
+	defer s.auditMetaMu.RUnlock()
+
+	if !s.auditRingLoaded {
+		return nil, 0, false
+	}
+	total := int(s.auditRingTotal)
+	capRing := len(s.auditRingBuf)
+
+	if filter == "" {
+		if offset >= total {
+			return []model.AuditEvent{}, total, true
+		}
+		if offset+limit <= s.auditRingCount || int64(s.auditRingCount) == s.auditRingTotal {
+			avail := total - offset
+			if avail > limit {
+				avail = limit
+			}
+			if rem := s.auditRingCount - offset; avail > rem {
+				avail = rem
+			}
+			if avail <= 0 {
+				return []model.AuditEvent{}, total, true
+			}
+			out := make([]model.AuditEvent, avail)
+			for i := 0; i < avail; i++ {
+				idx := (s.auditRingHead - 1 - (offset + i) + capRing) % capRing
+				out[i] = s.auditRingBuf[idx]
+			}
+			return out, total, true
+		}
+		return nil, 0, false
+	}
+
+	// Filtered query: exact when the ring holds the entire log.
+	if int64(s.auditRingCount) == s.auditRingTotal {
+		out := make([]model.AuditEvent, 0, min(limit, s.auditRingCount))
+		matchedTotal := 0
+		for i := 0; i < s.auditRingCount; i++ {
+			idx := (s.auditRingHead - 1 - i + capRing) % capRing
+			ev := s.auditRingBuf[idx]
+			if !auditMatchesFilter(ev, filter) {
+				continue
+			}
+			if matchedTotal >= offset && len(out) < limit {
+				out = append(out, ev)
+			}
+			matchedTotal++
+		}
+		return out, matchedTotal, true
+	}
+
+	// For ListAudit (total not needed, offset == 0), return directly from the ring
+	// if enough matching recent events are already present.
+	if !needTotal && offset == 0 {
+		out := make([]model.AuditEvent, 0, min(limit, s.auditRingCount))
+		for i := 0; i < s.auditRingCount; i++ {
+			idx := (s.auditRingHead - 1 - i + capRing) % capRing
+			ev := s.auditRingBuf[idx]
+			if !auditMatchesFilter(ev, filter) {
+				continue
+			}
+			out = append(out, ev)
+			if len(out) == limit {
+				return out, 0, true
+			}
+		}
+	}
+	return nil, 0, false
+}
 
 func (s *Store) AppendAudit(ev model.AuditEvent) error {
 	if ev.ID == "" {
@@ -1794,14 +1992,39 @@ func (s *Store) AppendAudit(ev model.AuditEvent) error {
 		if oErr != nil {
 			return oErr
 		}
+		var (
+			sk     statKey
+			statOK bool
+		)
 		if fi, stErr := f.Stat(); stErr == nil {
-			if sk, ok := fileStatKey(fi); ok {
-				s.auditFileDev = sk.dev
-				s.auditFileIno = sk.ino
+			if k, ok := fileStatKey(fi); ok {
+				sk = k
+				statOK = true
+				s.auditFileDev = k.dev
+				s.auditFileIno = k.ino
 			}
 			s.auditFileSize = fi.Size()
 		}
 		s.auditFile = f
+		if statOK {
+			if s.auditFileSize == 0 {
+				s.auditMetaMu.Lock()
+				s.auditIdx.reset(sk.dev, sk.ino)
+				s.resetAuditRingLocked(sk.dev, sk.ino, 0, 0)
+				s.auditMetaMu.Unlock()
+			} else {
+				s.auditMetaMu.RLock()
+				ringMatches := s.auditRingLoaded && s.auditRingDev == sk.dev && s.auditRingIno == sk.ino && s.auditRingSize == s.auditFileSize
+				idxMatches := s.auditIdx.loaded && s.auditIdx.dev == sk.dev && s.auditIdx.ino == sk.ino && s.auditIdx.indexedOffset == s.auditFileSize
+				s.auditMetaMu.RUnlock()
+				if !ringMatches || !idxMatches {
+					if rf, rErr := os.Open(abs); rErr == nil {
+						s.seedAuditRingFromFileLocked(rf, sk)
+						_ = rf.Close()
+					}
+				}
+			}
+		}
 	}
 	startOff := s.auditFileSize
 	if _, err := s.auditFile.Write(line); err != nil {
@@ -1811,6 +2034,7 @@ func (s *Store) AppendAudit(ev model.AuditEvent) error {
 	s.auditLastHash = hashHex
 	s.auditHashReady = true
 
+	var flushIdxBuf []byte
 	s.auditMetaMu.Lock()
 	if s.auditIdx.loaded && s.auditIdx.dev == s.auditFileDev && s.auditIdx.ino == s.auditFileIno && s.auditIdx.indexedOffset == startOff {
 		if s.auditIdx.totalLines%auditIndexStride == 0 {
@@ -1818,29 +2042,87 @@ func (s *Store) AppendAudit(ev model.AuditEvent) error {
 		}
 		s.auditIdx.totalLines++
 		s.auditIdx.indexedOffset = s.auditFileSize
+		s.auditIdx.dirty = true
+		s.auditIdx.unsavedLines++
+		if s.auditIdx.unsavedLines >= auditIndexStride {
+			flushIdxBuf = s.encodeAuditIndexLocked()
+		}
+	}
+	if s.auditRingLoaded && s.auditRingDev == s.auditFileDev && s.auditRingIno == s.auditFileIno && s.auditRingSize == startOff {
+		s.pushAuditRingLocked(ev)
+		s.auditRingSize = s.auditFileSize
 	}
 	s.auditMetaMu.Unlock()
+
+	if len(flushIdxBuf) > 0 {
+		s.writeAuditIndexBytes(flushIdxBuf)
+	}
+	s.bumpMutationGen()
 	return nil
 }
 
 func (s *Store) ListAudit(limit int, actionFilter string) ([]model.AuditEvent, error) {
-	items, _, err := s.ListAuditPaged(limit, 0, actionFilter)
+	items, _, err := s.listAuditInternal(limit, 0, actionFilter, false)
 	return items, err
 }
 
 // ListAuditPaged returns newest-first audit events with pagination.
-// Uses a backward tail-seek fast path for offset == 0 and a sparse byte-offset index
-// for offset > 0, always returning the true total event count when actionFilter == "".
+// Serves hot tail reads from the in-memory recent-audit ring buffer with zero syscalls,
+// and falls back cleanly to the sparse byte-offset index / file scan for older pages
+// or filtered queries requiring more items.
 func (s *Store) ListAuditPaged(limit, offset int, actionFilter string) ([]model.AuditEvent, int, error) {
+	return s.listAuditInternal(limit, offset, actionFilter, true)
+}
+
+func (s *Store) listAuditInternal(limit, offset int, actionFilter string, needTotal bool) ([]model.AuditEvent, int, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
 	if offset < 0 {
 		offset = 0
 	}
+	var filter string
+	if actionFilter != "" {
+		filter = strings.ToLower(strings.TrimSpace(actionFilter))
+	}
+
+	if events, total, hit := s.tryListAuditFromRing(limit, offset, filter, needTotal); hit {
+		return events, total, nil
+	}
 
 	s.auditRotateMu.RLock()
 	defer s.auditRotateMu.RUnlock()
+
+	if events, total, hit := s.tryListAuditFromRing(limit, offset, filter, needTotal); hit {
+		return events, total, nil
+	}
+
+	// Cold load: if the ring hasn't been seeded yet and the log exists on disk, seed it once
+	// under auditAppendMu so concurrent AppendAudit calls cannot interleave or duplicate events.
+	s.auditMetaMu.RLock()
+	ringLoaded := s.auditRingLoaded
+	s.auditMetaMu.RUnlock()
+	if !ringLoaded {
+		s.auditAppendMu.Lock()
+		s.auditMetaMu.RLock()
+		stillUnloaded := !s.auditRingLoaded
+		s.auditMetaMu.RUnlock()
+		if stillUnloaded {
+			abs := filepath.Join(s.root, auditRelPath)
+			if rf, oErr := os.Open(abs); oErr == nil {
+				if info, stErr := rf.Stat(); stErr == nil && info.Size() > 0 {
+					if stat, statOK := fileStatKey(info); statOK {
+						s.seedAuditRingFromFileLocked(rf, stat)
+					}
+				}
+				_ = rf.Close()
+			}
+		}
+		s.auditAppendMu.Unlock()
+		if events, total, hit := s.tryListAuditFromRing(limit, offset, filter, needTotal); hit {
+			return events, total, nil
+		}
+	}
 
 	abs := filepath.Join(s.root, auditRelPath)
 	f, err := os.Open(abs)
@@ -1852,7 +2134,7 @@ func (s *Store) ListAuditPaged(limit, offset int, actionFilter string) ([]model.
 	}
 	defer f.Close()
 
-	if actionFilter == "" {
+	if filter == "" {
 		info, stErr := f.Stat()
 		if stErr != nil {
 			return nil, 0, stErr
@@ -1914,7 +2196,6 @@ func (s *Store) ListAuditPaged(limit, offset int, actionFilter string) ([]model.
 		}
 	}
 
-	filter := strings.ToLower(strings.TrimSpace(actionFilter))
 	var matched []model.AuditEvent
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
@@ -1927,10 +2208,7 @@ func (s *Store) ListAuditPaged(limit, offset int, actionFilter string) ([]model.
 		if err := json.Unmarshal(raw, &ev); err != nil {
 			continue
 		}
-		if filter != "" &&
-			!strings.Contains(strings.ToLower(ev.Action), filter) &&
-			!strings.Contains(strings.ToLower(ev.Target), filter) &&
-			!strings.Contains(strings.ToLower(ev.Actor), filter) {
+		if filter != "" && !auditMatchesFilter(ev, filter) {
 			continue
 		}
 		matched = append(matched, ev)
@@ -2003,11 +2281,13 @@ func (s *Store) RotateAudit(maxBytes int64) (bool, error) {
 
 	s.auditMetaMu.Lock()
 	s.auditIdx.reset(0, 0)
+	s.resetAuditRingLocked(0, 0, 0, 0)
 	_ = os.Remove(filepath.Join(s.root, auditIndexRelPath))
 	s.auditMetaMu.Unlock()
 
 	s.auditAppendMu.Unlock()
 	s.auditRotateMu.Unlock()
+	s.bumpMutationGen()
 
 	// Compress renamed snapshot strictly outside audit locks.
 	in, err := os.Open(snapPath)
@@ -2197,6 +2477,7 @@ func (s *Store) SaveSettings(settings model.Settings, author, source string) (mo
 	if err != nil {
 		return settings, model.Revision{}, err
 	}
+	s.bumpMutationGen()
 	return settings, rev, nil
 }
 

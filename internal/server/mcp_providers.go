@@ -33,7 +33,7 @@ func (s *Server) wireMCPProviders() {
 	if s.dbmgr != nil {
 		s.mcp.SetDatabase(mcpDatabaseAdapter{dm: s.dbmgr})
 	}
-	s.mcp.SetSecurity(mcpSecurityAdapter{})
+	s.mcp.SetSecurity(mcpSecurityAdapter{srv: s})
 	if s.acme != nil {
 		s.mcp.SetACME(mcpACMEAdapter{mgr: s.acme})
 	}
@@ -42,7 +42,7 @@ func (s *Server) wireMCPProviders() {
 		s.mcp.SetProbes(mcpProbesAdapter{mgr: s.probes})
 	}
 	s.mcp.SetAuditVerify(mcpAuditVerifyAdapter{st: s.store})
-	s.mcp.SetS3Backup(mcpS3BackupAdapter{bm: s.backup, st: s.store})
+	s.mcp.SetS3Backup(mcpS3BackupAdapter{srv: s, bm: s.backup, st: s.store})
 }
 
 type mcpMetricsAdapter struct {
@@ -235,17 +235,26 @@ func (a mcpDatabaseAdapter) QueryReadOnly(ctx context.Context, connID, dbName, q
 	return a.dm.Query(ctx, connID, dbName, query, false, maxRows)
 }
 
-type mcpSecurityAdapter struct{}
+type mcpSecurityAdapter struct {
+	srv *Server
+}
 
-func (mcpSecurityAdapter) SSHStatus(ctx context.Context) (any, error) {
-	cfg, _, err := getSysSecManager().LoadSSHConfig()
+func (a mcpSecurityAdapter) syssec() *syssec.Manager {
+	if a.srv != nil {
+		return a.srv.syssecManager()
+	}
+	return getSysSecManager()
+}
+
+func (a mcpSecurityAdapter) SSHStatus(ctx context.Context) (any, error) {
+	cfg, _, err := a.syssec().LoadSSHConfig()
 	if err != nil {
 		return map[string]any{"available": false, "message": err.Error()}, nil
 	}
 	return map[string]any{"available": true, "settings": cfg}, nil
 }
 
-func (mcpSecurityAdapter) SSHKeys() (any, error) {
+func (a mcpSecurityAdapter) SSHKeys() (any, error) {
 	keyPath, err := defaultAuthorizedKeysPath()
 	if err != nil {
 		return []syssec.SSHKey{}, nil
@@ -257,20 +266,20 @@ func (mcpSecurityAdapter) SSHKeys() (any, error) {
 	return keys, nil
 }
 
-func (mcpSecurityAdapter) Fail2BanStatus(ctx context.Context) (any, error) {
-	return getSysSecManager().Fail2banStatus(ctx)
+func (a mcpSecurityAdapter) Fail2BanStatus(ctx context.Context) (any, error) {
+	return a.syssec().Fail2banStatus(ctx)
 }
 
-func (mcpSecurityAdapter) ListSessions() (any, error) {
-	return getSysSecManager().ListActiveSessions(context.Background())
+func (a mcpSecurityAdapter) ListSessions() (any, error) {
+	return a.syssec().ListActiveSessions(context.Background())
 }
 
-func (mcpSecurityAdapter) ToolboxStatus(ctx context.Context) (any, error) {
-	return getSysSecManager().ToolboxInfo(ctx), nil
+func (a mcpSecurityAdapter) ToolboxStatus(ctx context.Context) (any, error) {
+	return a.syssec().ToolboxInfo(ctx), nil
 }
 
-func (mcpSecurityAdapter) ListHosts() (any, error) {
-	entries, _, err := getSysSecManager().LoadHosts()
+func (a mcpSecurityAdapter) ListHosts() (any, error) {
+	entries, _, err := a.syssec().LoadHosts()
 	if err != nil {
 		return nil, err
 	}
@@ -329,8 +338,9 @@ func (a mcpAuditVerifyAdapter) VerifyAuditChain() (any, error) {
 }
 
 type mcpS3BackupAdapter struct {
-	bm *backup.Manager
-	st *store.Store
+	srv *Server
+	bm  *backup.Manager
+	st  *store.Store
 }
 
 func (a mcpS3BackupAdapter) S3Status(context.Context) (any, error) {
@@ -359,6 +369,9 @@ func (a mcpS3BackupAdapter) ListS3Objects(ctx context.Context) (any, error) {
 	cfg, err := a.bm.LoadS3Config()
 	if err != nil || !cfg.Enabled || cfg.SecretKeyName == "" || !a.st.HasSecret(cfg.SecretKeyName) {
 		return []any{}, nil
+	}
+	if a.srv != nil {
+		return a.bm.ListS3Archives(ctx, a.srv.s3HTTPClient.Load())
 	}
 	return a.bm.ListS3Archives(ctx, nil)
 }

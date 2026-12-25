@@ -17,12 +17,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Bistutu/keel/internal/diff"
 )
 
-const fail2banCacheTTL = 5 * time.Second
+const (
+	fail2banCacheTTL     = 5 * time.Second
+	maxRunnerOutputBytes = 512 * 1024
+)
 
 var (
 	ErrInvalidSSHConfig = errors.New("invalid sshd configuration")
@@ -36,6 +40,7 @@ var (
 
 	jailRe     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
 	hostnameRe = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+	renameFile = os.Rename
 )
 
 type RunnerFunc func(ctx context.Context, name string, args ...string) ([]byte, error)
@@ -361,10 +366,15 @@ func (m *Manager) SaveSSHConfig(ctx context.Context, s SSHSettings, dryRun bool)
 			out, vErr := m.runCLI(ctx, "sshd", "-t", "-f", tmp.Name())
 			_ = os.Remove(tmp.Name())
 			if vErr != nil {
-				res.Message = fmt.Sprintf("sshd syntax check failed: %s", cleanErr(vErr, out))
-				return res, errors.New(res.Message)
+				if (dryRun || os.Geteuid() != 0) && isHostKeyPermOnlyError(out) {
+					res.Message = "warning: sshd -t skipped (root-only host keys unreadable as non-root); passed static validation"
+				} else {
+					res.Message = fmt.Sprintf("sshd syntax check failed: %s", cleanErr(vErr, out))
+					return res, errors.New(res.Message)
+				}
+			} else {
+				res.Validated = true
 			}
-			res.Validated = true
 		}
 	} else {
 		res.Message = "dryrun: sshd binary not installed; passed static validation"
@@ -389,8 +399,39 @@ func (m *Manager) SaveSSHConfig(ctx context.Context, s SSHSettings, dryRun bool)
 	}
 	res.Applied = true
 	res.DryRun = false
-	res.Message = "sshd_config saved"
+	if res.Message == "" {
+		res.Message = "sshd_config saved"
+	}
 	return res, nil
+}
+
+// isHostKeyPermOnlyError reports whether every non-empty line in sshd -t output
+// is strictly a host-key permission/availability error (never swallowing real syntax errors).
+func isHostKeyPermOnlyError(out []byte) bool {
+	text := strings.TrimSpace(string(out))
+	if text == "" {
+		return false
+	}
+	hasHostKeyErr := false
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		isHostKeyLine := strings.Contains(lower, "could not load host key") ||
+			strings.Contains(lower, "unable to load host key") ||
+			strings.Contains(lower, "no hostkeys available") ||
+			(strings.Contains(lower, "ssh_host_") && strings.Contains(lower, "permission denied")) ||
+			strings.Contains(lower, "privilege separation directory")
+		if !isHostKeyLine {
+			return false
+		}
+		if strings.Contains(lower, "host key") || strings.Contains(lower, "hostkeys") || strings.Contains(lower, "ssh_host_") {
+			hasHostKeyErr = true
+		}
+	}
+	return hasHostKeyErr
 }
 
 // ---- Authorized Keys ----
@@ -796,6 +837,15 @@ func (m *Manager) SaveHosts(entries []HostEntry, dryRun bool) (WriteResult, erro
 		}
 	}
 	if err := writeAtomic(m.hostsPath, []byte(after), 0o644); err != nil {
+		if errors.Is(err, syscall.EBUSY) || errors.Is(err, syscall.EXDEV) {
+			if ipErr := writeInPlace(m.hostsPath, []byte(after), 0o644); ipErr != nil {
+				return res, fmt.Errorf("hosts atomic rename blocked (%v) and in-place fallback failed: %w", err, ipErr)
+			}
+			res.Applied = true
+			res.DryRun = false
+			res.Message = "hosts file updated (in-place write for bind-mounted target)"
+			return res, nil
+		}
 		return res, err
 	}
 	res.Applied = true
@@ -811,12 +861,7 @@ func (m *Manager) ToolboxInfo(ctx context.Context) ToolboxSnapshot {
 	if h, err := os.Hostname(); err == nil {
 		snap.Hostname = h
 	}
-	if raw, err := os.ReadFile("/etc/timezone"); err == nil && strings.TrimSpace(string(raw)) != "" {
-		snap.Timezone = strings.TrimSpace(string(raw))
-	} else {
-		zone, _ := time.Now().Zone()
-		snap.Timezone = zone
-	}
+	snap.Timezone = detectTimezone("/etc/timezone", "/etc/localtime")
 	if raw, err := os.ReadFile(m.resolvPath); err == nil {
 		for _, line := range strings.Split(string(raw), "\n") {
 			f := strings.Fields(strings.TrimSpace(line))
@@ -845,6 +890,43 @@ func (m *Manager) ToolboxInfo(ctx context.Context) ToolboxSnapshot {
 		snap.KernelVersion = strings.TrimSpace(string(out))
 	}
 	return snap
+}
+
+func detectTimezone(etcTimezonePath, localtimePath string) string {
+	if raw, err := os.ReadFile(etcTimezonePath); err == nil {
+		if tz := strings.TrimSpace(string(raw)); tz != "" {
+			return tz
+		}
+	}
+	if target, err := os.Readlink(localtimePath); err == nil {
+		if tz := extractZoneinfoName(target); tz != "" {
+			return tz
+		}
+	}
+	if resolved, err := filepath.EvalSymlinks(localtimePath); err == nil {
+		if tz := extractZoneinfoName(resolved); tz != "" {
+			return tz
+		}
+	}
+	zone, _ := time.Now().Zone()
+	return zone
+}
+
+func extractZoneinfoName(linkTarget string) string {
+	slash := filepath.ToSlash(strings.TrimSpace(linkTarget))
+	const marker = "zoneinfo/"
+	idx := strings.LastIndex(slash, marker)
+	if idx < 0 {
+		return ""
+	}
+	tz := strings.TrimLeft(slash[idx+len(marker):], "/")
+	tz = strings.TrimPrefix(tz, "posix/")
+	tz = strings.TrimPrefix(tz, "right/")
+	tz = strings.Trim(tz, "/")
+	if tz == "" || strings.Contains(tz, "..") {
+		return ""
+	}
+	return tz
 }
 
 // ---- Helpers ----
@@ -899,13 +981,42 @@ func (m *Manager) runCLI(ctx context.Context, name string, args ...string) ([]by
 	return m.runner(rctx, name, args...)
 }
 
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	remain := l.max - l.buf.Len()
+	if remain <= 0 {
+		l.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remain {
+		l.buf.Write(p[:remain])
+		l.truncated = true
+		return len(p), nil
+	}
+	return l.buf.Write(p)
+}
+
+func (l *limitedBuffer) Bytes() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Bytes()
+}
+
 func defaultRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	lb := &limitedBuffer{max: maxRunnerOutputBytes}
+	cmd.Stdout = lb
+	cmd.Stderr = lb
 	err := cmd.Run()
-	return buf.Bytes(), err
+	return lb.Bytes(), err
 }
 
 func writeAtomic(dest string, data []byte, mode os.FileMode) error {
@@ -938,11 +1049,27 @@ func writeAtomic(dest string, data []byte, mode os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dest); err != nil {
+	if err := renameFile(tmpPath, dest); err != nil {
 		return err
 	}
 	cleanup = false
 	return nil
+}
+
+func writeInPlace(dest string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(dest, os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func cleanErr(err error, out []byte) string {
