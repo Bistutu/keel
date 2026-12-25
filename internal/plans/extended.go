@@ -405,7 +405,12 @@ func validateSchedulePayload(p *SchedulePayload) error {
 		p.TaskType = "shell"
 	}
 	switch p.TaskType {
-	case "shell", "backup_site", "backup_db", "url_curl", "clean_logs", "renew_ssl":
+	case backup.TaskTypeShell,
+		backup.TaskTypeBackupSiteConfig, backup.TaskTypeBackupSite,
+		backup.TaskTypeBackupDB,
+		backup.TaskTypeURLCurl,
+		backup.TaskTypeCleanKeelLogs, backup.TaskTypeCleanLogs,
+		backup.TaskTypeRenewSSL:
 	default:
 		return fmt.Errorf("invalid schedule task_type %q", p.TaskType)
 	}

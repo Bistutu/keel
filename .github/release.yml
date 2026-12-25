@@ -1,0 +1,39 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - duplicate
+      - invalid
+    authors:
+      - dependabot
+      - dependabot[bot]
+  categories:
+    - title: Security
+      labels:
+        - security
+    - title: Features
+      labels:
+        - feat
+        - enhancement
+        - feature
+    - title: Performance
+      labels:
+        - perf
+        - performance
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Documentation & Website
+      labels:
+        - docs
+        - documentation
+    - title: CI/CD, Packaging & Maintenance
+      labels:
+        - ci
+        - chore
+        - dependencies
+        - packaging
+    - title: Other Changes
+      labels:
+        - "*"

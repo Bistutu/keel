@@ -13,7 +13,7 @@ import {
   bindTableSort,
 } from '../core/dom.js';
 import { icon } from '../icons.js';
-import { cardHead, emptyState } from '../core/widgets.js';
+import { emptyState } from '../core/widgets.js';
 
 function isKernelThread(p) {
   const name = String(p?.name || '').trim();
@@ -61,6 +61,7 @@ export async function mount(el, ctx) {
 
   const restartPoller = () => {
     if (poller) { poller.stop(); poller = null; }
+    if (ctx.scope.signal.aborted) return;
     if (intervalMs > 0) poller = ctx.scope.poll((signal) => loadProcs(signal), intervalMs);
   };
   ctx.scope.onCleanup(() => {
@@ -107,31 +108,6 @@ export async function mount(el, ctx) {
         </tr>`;
       })
       .join('');
-
-    tbody.querySelectorAll('[data-sig]').forEach((btn) =>
-      btn.addEventListener('click', async () => {
-        const pid = Number(btn.dataset.pid);
-        const name = btn.dataset.pname || String(pid);
-        const sig = btn.dataset.sig;
-        const isCritical = sig === 'SIGKILL' || pid <= 100;
-        const ok = await confirmDialog({
-          title: t('confirm'),
-          message: t('procKillConfirm', { pid, name, sig }),
-          danger: isCritical,
-          requireText: sig === 'SIGKILL' ? String(pid) : '',
-        });
-        if (!ok) return;
-        withBusy(btn, async () => {
-          try {
-            await keelAPI.signalProcess(pid, sig);
-            toast(t('procSignalSent', { sig, pid }), 'ok');
-            await loadProcs(ctx.scope.signal);
-          } catch (err) {
-            toast(err.message, 'error');
-          }
-        });
-      })
-    );
   };
 
   const renderUpdates = () => {
@@ -188,20 +164,19 @@ export async function mount(el, ctx) {
   const buildShell = () => {
     const headerHTML = embedded
       ? ''
-      : `<div class="page-header">
+      : `<header class="page-header">
           <div>
-            <h2 class="page-title">${esc(t('processesTitle'))}</h2>
-            <div class="page-subtitle">${esc(t('pageSub_processes'))}</div>
+            <h1 class="page-title">${esc(t('processesTitle'))}</h1>
+            <p class="page-subtitle">${esc(t('pageSub_processes'))}</p>
           </div>
-        </div>`;
+        </header>`;
 
     el.innerHTML = `
       ${headerHTML}
       <div class="card">
-        ${cardHead({
-          title: t('processesTitle'),
-          subtitle: t('processesSub'),
-          actionsHTML: `<div class="toolbar-inline">
+        <div class="card-head">
+          <div class="card-sub">${esc(t('processesSub'))}</div>
+          <div class="toolbar-inline">
             <input class="input toolbar-search" id="proc-q" placeholder="${esc(t('proc.searchPlaceholder'))}" aria-label="${esc(t('common.search'))}" />
             <label class="checkbox"><input type="checkbox" id="proc-hide-kernel" checked /> <span>${esc(t('proc.hideKernel'))}</span></label>
             <select class="select toolbar-select" id="proc-sort" aria-label="${esc(t('filter'))}">
@@ -215,8 +190,8 @@ export async function mount(el, ctx) {
               <option value="0">${esc(t('liveIntervalOff'))}</option>
             </select>
             <button type="button" class="btn btn-sm" id="proc-refresh">${icon('refresh', 13)}<span>${esc(t('refresh'))}</span></button>
-          </div>`,
-        })}
+          </div>
+        </div>
         <div class="table-wrap is-cards">
           <table class="responsive-table" id="proc-table">
             <thead>
@@ -250,6 +225,31 @@ export async function mount(el, ctx) {
         <div class="card-body" id="proc-upd-body"></div>
       </div>
     `;
+
+    el.querySelector('#proc-body')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('[data-sig]');
+      if (!btn || btn.disabled) return;
+      const pid = Number(btn.dataset.pid);
+      const name = btn.dataset.pname || String(pid);
+      const sig = btn.dataset.sig;
+      const isCritical = sig === 'SIGKILL' || pid <= 100;
+      const ok = await confirmDialog({
+        title: t('confirm'),
+        message: t('procKillConfirm', { pid, name, sig }),
+        danger: isCritical,
+        requireText: sig === 'SIGKILL' ? String(pid) : '',
+      });
+      if (!ok) return;
+      withBusy(btn, async () => {
+        try {
+          await keelAPI.signalProcess(pid, sig);
+          toast(t('procSignalSent', { sig, pid }), 'ok');
+          await loadProcs(ctx.scope.signal);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
 
     sorter = bindTableSort(el.querySelector('#proc-table'), [], renderRows, {
       initialKey: 'cpu_percent',

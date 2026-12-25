@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/bits"
 	"net/http"
 	"os"
 	"os/exec"
@@ -26,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bistutu/keel/internal/auth"
@@ -63,19 +65,45 @@ const (
 	encSaltSize     = 16
 	encMaxChunkSize = 16 * 1024 * 1024
 
-	maxRestoreFileBytes  = 64 << 20  // 64 MiB per file
-	maxRestoreTotalBytes = 512 << 20 // 512 MiB total uncompressed
-	maxRestoreEntries    = 10_000
-	maxRunLogBytes       = 512 * 1024
-	defaultPassSecretKey = "backup_passphrase"
+	maxRestoreFileBytes        = 64 << 20  // 64 MiB per file
+	maxRestoreTotalBytes       = 512 << 20 // 512 MiB total uncompressed
+	maxRestoreEntries          = 10_000
+	maxRunLogBytes             = 512 * 1024
+	maxShellOutputBytes        = 1 << 20 // 1 MiB cap for TaskTypeShell stdout/stderr
+	maxConcurrentScheduledJobs = 4
+	defaultPassSecretKey       = "backup_passphrase"
 )
 
 var (
-	cronFieldRe   = regexp.MustCompile(`^[0-9*,/-]+$`)
-	shellBins     = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "zsh": true, "ksh": true, "fish": true, "csh": true, "tcsh": true, "cmd": true, "cmd.exe": true, "powershell": true, "pwsh": true}
-	scriptEvalBin = regexp.MustCompile(`^(python[0-9.]*|perl|ruby|node|nodejs|php|lua|deno|bun)$`)
-	evalFlags     = map[string]bool{"-c": true, "-e": true, "-r": true, "--eval": true, "--exec": true}
+	currentEncIterations atomic.Int64
+	shellBins            = map[string]bool{"sh": true, "bash": true, "dash": true, "ash": true, "zsh": true, "ksh": true, "fish": true, "csh": true, "tcsh": true, "cmd": true, "cmd.exe": true, "powershell": true, "pwsh": true}
+	scriptEvalBin        = regexp.MustCompile(`^(python[0-9.]*|perl|ruby|node|nodejs|php|lua|deno|bun)$`)
+	evalFlags            = map[string]bool{"-c": true, "-e": true, "-r": true, "--eval": true, "--exec": true}
 )
+
+func init() {
+	currentEncIterations.Store(encIterations)
+}
+
+func encIterCount() int {
+	if n := int(currentEncIterations.Load()); n > 0 {
+		return n
+	}
+	return encIterations
+}
+
+// SetEncIterationsForTest overrides the PBKDF2 iteration count used for backup
+// archive encryption/decryption in tests and returns a restore function.
+// Production code never calls this and retains the 120,000 iteration default.
+func SetEncIterationsForTest(n int) (restore func()) {
+	if n <= 0 {
+		n = encIterations
+	}
+	prev := currentEncIterations.Swap(int64(n))
+	return func() {
+		currentEncIterations.Store(prev)
+	}
+}
 
 type scheduleRuntimeState struct {
 	LastRunAt      *time.Time `json:"last_run_at,omitempty"`
@@ -107,12 +135,25 @@ type Manager struct {
 	onEvent        EventCallback
 	hooks          TaskHooks
 	stopCh         chan struct{}
+	stopCtx        context.Context
+	stopCancel     context.CancelFunc
+	closed         bool
+	jobSem         chan struct{}
+	inFlight       map[string]bool
 	once           sync.Once
 	wg             sync.WaitGroup
 }
 
 func New(st *store.Store) *Manager {
-	return &Manager{store: st, stopCh: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Manager{
+		store:      st,
+		stopCh:     make(chan struct{}),
+		stopCtx:    ctx,
+		stopCancel: cancel,
+		jobSem:     make(chan struct{}, maxConcurrentScheduledJobs),
+		inFlight:   make(map[string]bool),
+	}
 }
 
 // SetTaskHooks configures optional callbacks for backup_site, backup_db,
@@ -156,7 +197,13 @@ func (m *Manager) emitEvent(kind, target, detail string) {
 
 // StartScheduler runs due backup policies (with retention pruning) and cron tasks every minute.
 func (m *Manager) StartScheduler() {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
 	m.wg.Add(1)
+	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
 		ticker := time.NewTicker(30 * time.Second)
@@ -178,10 +225,61 @@ func (m *Manager) StartScheduler() {
 	}()
 }
 
-// Close stops the background scheduler and waits for it to exit cleanly.
+// Close stops the background scheduler and waits for all in-flight jobs to exit cleanly.
 func (m *Manager) Close() {
-	m.once.Do(func() { close(m.stopCh) })
+	m.mu.Lock()
+	m.closed = true
+	m.mu.Unlock()
+	m.once.Do(func() {
+		if m.stopCancel != nil {
+			m.stopCancel()
+		}
+		close(m.stopCh)
+	})
 	m.wg.Wait()
+}
+
+func (m *Manager) dispatchAsync(jobKey string, fn func(ctx context.Context)) bool {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return false
+	}
+	if m.inFlight == nil {
+		m.inFlight = make(map[string]bool)
+	}
+	if m.inFlight[jobKey] {
+		m.mu.Unlock()
+		return false
+	}
+	if m.jobSem == nil {
+		m.jobSem = make(chan struct{}, maxConcurrentScheduledJobs)
+	}
+	sem := m.jobSem
+	parentCtx := m.stopCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	m.inFlight[jobKey] = true
+	m.wg.Add(1)
+	m.mu.Unlock()
+
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			delete(m.inFlight, jobKey)
+			m.mu.Unlock()
+			m.wg.Done()
+		}()
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-m.stopCh:
+			return
+		}
+		fn(parentCtx)
+	}()
+	return true
 }
 
 func (m *Manager) runDueJobs(now time.Time) {
@@ -191,23 +289,30 @@ func (m *Manager) runDueJobs(now time.Time) {
 			continue
 		}
 		if CronMatches(p.ScheduleCron, now) {
-			pass := ""
-			if p.Encrypt {
-				pass = m.resolveScheduledPassphrase()
-			}
-			if _, err := m.RunBackup(pass, p.ID, "scheduler", "system"); err == nil && p.RetentionCount > 0 {
-				m.pruneArchives(p.ID, p.RetentionCount)
-			}
+			pol := p
+			m.dispatchAsync("policy:"+pol.ID, func(context.Context) {
+				pass := ""
+				if pol.Encrypt {
+					pass = m.resolveScheduledPassphrase()
+				}
+				if _, err := m.RunBackup(pass, pol.ID, "scheduler", "system"); err == nil && pol.RetentionCount > 0 {
+					m.pruneArchives(pol.ID, pol.RetentionCount)
+				}
+			})
 		}
 	}
-	tasks, _ := m.ListSchedules()
+	// Load declarative schedules directly without computing NextRun on every tick.
+	tasks, _ := m.loadDeclarativeSchedules()
 	for _, t := range tasks {
 		if !t.Enabled || !CronMatches(t.CronExpr, now) {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		_, _ = m.RunScheduleNow(ctx, t.ID, "scheduler", "system")
-		cancel()
+		taskID := t.ID
+		m.dispatchAsync("schedule:"+taskID, func(parentCtx context.Context) {
+			ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+			defer cancel()
+			_, _ = m.RunScheduleNow(ctx, taskID, "scheduler", "system")
+		})
 	}
 }
 
@@ -993,6 +1098,9 @@ func (m *Manager) streamTarGz(dst io.Writer, includePaths []string) error {
 
 func isExcludedFromBackup(rel string) bool {
 	rel = strings.ToLower(strings.Trim(rel, "/"))
+	if store.IsProtectedRel(rel) && rel != "settings/config.json" {
+		return true
+	}
 	for _, blocked := range []string{"auth", "secrets", "backups/archives", ".git", "revisions/blobs"} {
 		if rel == blocked || strings.HasPrefix(rel, blocked+"/") {
 			return true
@@ -1127,7 +1235,7 @@ func newChunkedEncryptWriter(dst io.Writer, passphrase string) (*chunkedEncryptW
 	if _, err := rand.Read(prefix[:]); err != nil {
 		return nil, err
 	}
-	key := auth.PBKDF2SHA256([]byte(passphrase), salt[:], encIterations, 32)
+	key := auth.PBKDF2SHA256([]byte(passphrase), salt[:], encIterCount(), 32)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -1243,7 +1351,7 @@ func newChunkedDecryptReader(src io.Reader, passphrase string) (*chunkedDecryptR
 	if cSize == 0 || cSize > encMaxChunkSize {
 		return nil, errors.New("invalid KEELENC2 chunk size")
 	}
-	key := auth.PBKDF2SHA256([]byte(passphrase), salt, encIterations, 32)
+	key := auth.PBKDF2SHA256([]byte(passphrase), salt, encIterCount(), 32)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -1328,7 +1436,7 @@ func decryptAESGCMV1(blob []byte, passphrase string) ([]byte, error) {
 	off := len(encMagicV1)
 	salt := blob[off : off+16]
 	off += 16
-	key := auth.PBKDF2SHA256([]byte(passphrase), salt, encIterations, 32)
+	key := auth.PBKDF2SHA256([]byte(passphrase), salt, encIterCount(), 32)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -1349,7 +1457,7 @@ func encryptAESGCMV1(plaintext []byte, passphrase string) ([]byte, error) {
 	if _, err := rand.Read(salt[:]); err != nil {
 		return nil, err
 	}
-	key := auth.PBKDF2SHA256([]byte(passphrase), salt[:], encIterations, 32)
+	key := auth.PBKDF2SHA256([]byte(passphrase), salt[:], encIterCount(), 32)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -1371,7 +1479,7 @@ func encryptAESGCMV1(plaintext []byte, passphrase string) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// ---- Strict Cron Parsing, NextRun & Humanizer ----
+// ---- Strict Cron Parsing, Bitmask NextRun & Humanizer ----
 
 var cronBounds = [5]struct {
 	name     string
@@ -1384,84 +1492,353 @@ var cronBounds = [5]struct {
 	{"day-of-week", 0, 7},
 }
 
-func ValidateCron(expr string) error {
-	fields := strings.Fields(strings.TrimSpace(expr))
-	if len(fields) != 5 {
-		return fmt.Errorf("cron expression %q must have 5 fields", expr)
-	}
-	for i, f := range fields {
-		if !cronFieldRe.MatchString(f) {
-			return fmt.Errorf("invalid cron %s field %q", cronBounds[i].name, f)
-		}
-		if err := validateCronFieldBounds(f, cronBounds[i].min, cronBounds[i].max); err != nil {
-			return fmt.Errorf("invalid cron %s field %q: %w", cronBounds[i].name, f, err)
-		}
-	}
-	return nil
+var maxDaysPerMonth = [13]int{0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}
+
+var errNoCronMatchWithinYear = errors.New("no matching run time found within 1 year")
+
+type cronSchedule struct {
+	minute uint64 // bits 0..59
+	hour   uint32 // bits 0..23
+	dom    uint32 // bits 1..31
+	month  uint16 // bits 1..12
+	dow    uint8  // bits 0..6 (0=Sunday; 7 folded into 0)
 }
 
-func validateCronFieldBounds(field string, minV, maxV int) error {
-	for _, part := range strings.Split(field, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return errors.New("empty list element")
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f'
+}
+
+func parseCronUint(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 9 {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
 		}
-		if base, stepStr, hasStep := strings.Cut(part, "/"); hasStep {
-			n, err := strconv.Atoi(stepStr)
-			if err != nil || n <= 0 || n > maxV-minV+1 {
-				return fmt.Errorf("step %q out of range", stepStr)
-			}
-			part = base
-		}
-		if part == "*" {
-			continue
-		}
-		if aStr, bStr, isRange := strings.Cut(part, "-"); isRange {
-			a, err1 := strconv.Atoi(aStr)
-			b, err2 := strconv.Atoi(bStr)
-			if err1 != nil || err2 != nil || a < minV || b > maxV || a > b {
-				return fmt.Errorf("range %q outside [%d,%d]", part, minV, maxV)
-			}
-			continue
-		}
-		n, err := strconv.Atoi(part)
-		if err != nil || n < minV || n > maxV {
-			return fmt.Errorf("value %q outside [%d,%d]", part, minV, maxV)
+		n = n*10 + int(c-'0')
+	}
+	return n, true
+}
+
+func parseCronFieldMask(field string, minV, maxV int) (uint64, error) {
+	if len(field) == 0 {
+		return 0, errors.New("empty field")
+	}
+	for i := 0; i < len(field); i++ {
+		c := field[i]
+		if !((c >= '0' && c <= '9') || c == '*' || c == ',' || c == '/' || c == '-') {
+			return 0, errors.New("contains invalid character")
 		}
 	}
-	return nil
+
+	var mask uint64
+	rem := field
+	for {
+		var part string
+		if comma := strings.IndexByte(rem, ','); comma >= 0 {
+			part = rem[:comma]
+			rem = rem[comma+1:]
+		} else {
+			part = rem
+			rem = ""
+		}
+		if part == "" {
+			return 0, errors.New("empty list element")
+		}
+
+		step := 1
+		if slash := strings.IndexByte(part, '/'); slash >= 0 {
+			stepStr := part[slash+1:]
+			n, ok := parseCronUint(stepStr)
+			if !ok || n <= 0 || n > maxV-minV+1 {
+				return 0, fmt.Errorf("step %q out of range", stepStr)
+			}
+			step = n
+			part = part[:slash]
+		}
+
+		var start, end int
+		if part == "*" {
+			start, end = minV, maxV
+		} else if dash := strings.IndexByte(part, '-'); dash >= 0 {
+			a, ok1 := parseCronUint(part[:dash])
+			b, ok2 := parseCronUint(part[dash+1:])
+			if !ok1 || !ok2 || a < minV || b > maxV || a > b {
+				return 0, fmt.Errorf("range %q outside [%d,%d]", part, minV, maxV)
+			}
+			start, end = a, b
+		} else {
+			n, ok := parseCronUint(part)
+			if !ok || n < minV || n > maxV {
+				return 0, fmt.Errorf("value %q outside [%d,%d]", part, minV, maxV)
+			}
+			start, end = n, n
+		}
+
+		for v := start; v <= end; v += step {
+			mask |= uint64(1) << uint(v)
+		}
+
+		if rem == "" {
+			// Check for trailing comma (e.g. "1,") since rem became "" after splitting.
+			if field[len(field)-1] == ',' {
+				return 0, errors.New("empty list element")
+			}
+			break
+		}
+	}
+	return mask, nil
+}
+
+func parseCron(expr string) (cronSchedule, error) {
+	var fields [5]string
+	nFields := 0
+	i := 0
+	n := len(expr)
+	for i < n {
+		for i < n && isASCIIWhitespace(expr[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && !isASCIIWhitespace(expr[i]) {
+			i++
+		}
+		if nFields >= 5 {
+			return cronSchedule{}, fmt.Errorf("cron expression %q must have 5 fields", expr)
+		}
+		fields[nFields] = expr[start:i]
+		nFields++
+	}
+	if nFields != 5 {
+		return cronSchedule{}, fmt.Errorf("cron expression %q must have 5 fields", expr)
+	}
+
+	var masks [5]uint64
+	for idx := 0; idx < 5; idx++ {
+		m, err := parseCronFieldMask(fields[idx], cronBounds[idx].min, cronBounds[idx].max)
+		if err != nil {
+			return cronSchedule{}, fmt.Errorf("invalid cron %s field %q: %w", cronBounds[idx].name, fields[idx], err)
+		}
+		masks[idx] = m
+	}
+
+	dowMask := masks[4]
+	if dowMask&(1<<7) != 0 {
+		dowMask |= 1
+	}
+	return cronSchedule{
+		minute: masks[0],
+		hour:   uint32(masks[1]),
+		dom:    uint32(masks[2]),
+		month:  uint16(masks[3]),
+		dow:    uint8(dowMask & 0x7f),
+	}, nil
+}
+
+func (s cronSchedule) matches(t time.Time) bool {
+	return (s.minute&(uint64(1)<<uint(t.Minute())) != 0) &&
+		(s.hour&(uint32(1)<<uint(t.Hour())) != 0) &&
+		(s.dom&(uint32(1)<<uint(t.Day())) != 0) &&
+		(s.month&(uint16(1)<<uint(t.Month())) != 0) &&
+		(s.dow&(uint8(1)<<uint(t.Weekday())) != 0)
+}
+
+func (s cronSchedule) hasAnyValidCalendarDay() bool {
+	if s.minute == 0 || s.hour == 0 || s.dom == 0 || s.month == 0 || s.dow == 0 {
+		return false
+	}
+	for m := 1; m <= 12; m++ {
+		if s.month&(uint16(1)<<uint(m)) == 0 {
+			continue
+		}
+		// Bits 1..maxDaysPerMonth[m]
+		validDays := (uint32(1) << uint(maxDaysPerMonth[m]+1)) - 2
+		if s.dom&validDays != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isLeapYear(y int) bool {
+	return (y%4 == 0 && y%100 != 0) || y%400 == 0
+}
+
+func daysInMonthUTC(y, m int) int {
+	switch m {
+	case 2:
+		if isLeapYear(y) {
+			return 29
+		}
+		return 28
+	case 4, 6, 9, 11:
+		return 30
+	default:
+		return 31
+	}
+}
+
+// weekdayUTC returns 0=Sunday..6=Saturday for Gregorian UTC date (y, m, d) using Sakamoto's formula.
+func weekdayUTC(y, m, d int) int {
+	t := [12]int{0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4}
+	if m < 3 {
+		y--
+	}
+	return (y + y/4 - y/100 + y/400 + t[m-1] + d) % 7
+}
+
+func beforeLimit(y, m, d, h, min, limY, limM, limD, limH, limMin int) bool {
+	if y != limY {
+		return y < limY
+	}
+	if m != limM {
+		return m < limM
+	}
+	if d != limD {
+		return d < limD
+	}
+	if h != limH {
+		return h < limH
+	}
+	return min < limMin
+}
+
+func (s cronSchedule) next(from time.Time) (time.Time, error) {
+	if !s.hasAnyValidCalendarDay() {
+		return time.Time{}, errNoCronMatchWithinYear
+	}
+
+	start := from.UTC().Truncate(time.Minute).Add(time.Minute)
+	limit := start.Add(366 * 24 * time.Hour)
+
+	y, mon, d := start.Date()
+	m := int(mon)
+	h := start.Hour()
+	min := start.Minute()
+
+	limY, limMon, limD := limit.Date()
+	limM := int(limMon)
+	limH := limit.Hour()
+	limMin := limit.Minute()
+
+	for beforeLimit(y, m, d, h, min, limY, limM, limD, limH, limMin) {
+		// 1. Jump to next matching month.
+		remMon := s.month >> uint(m)
+		if remMon == 0 {
+			y++
+			m = bits.TrailingZeros16(s.month)
+			d, h, min = 1, 0, 0
+			continue
+		}
+		if tz := bits.TrailingZeros16(remMon); tz > 0 {
+			m += tz
+			d, h, min = 1, 0, 0
+			continue
+		}
+
+		// 2. Jump to next matching day-of-month & day-of-week within month m.
+		dim := daysInMonthUTC(y, m)
+		if d > dim {
+			m++
+			if m > 12 {
+				y++
+				m = 1
+			}
+			d, h, min = 1, 0, 0
+			continue
+		}
+		remDom := s.dom >> uint(d)
+		if remDom == 0 {
+			m++
+			if m > 12 {
+				y++
+				m = 1
+			}
+			d, h, min = 1, 0, 0
+			continue
+		}
+		nextD := d + bits.TrailingZeros32(remDom)
+		if nextD > dim {
+			m++
+			if m > 12 {
+				y++
+				m = 1
+			}
+			d, h, min = 1, 0, 0
+			continue
+		}
+		if nextD != d {
+			d = nextD
+			h, min = 0, 0
+		}
+		if s.dow&(uint8(1)<<uint(weekdayUTC(y, m, d))) == 0 {
+			d++
+			h, min = 0, 0
+			continue
+		}
+
+		// 3. Jump to next matching hour.
+		remHour := s.hour >> uint(h)
+		if remHour == 0 {
+			d++
+			h, min = 0, 0
+			continue
+		}
+		if tz := bits.TrailingZeros32(remHour); tz > 0 {
+			h += tz
+			min = 0
+		}
+
+		// 4. Jump to next matching minute.
+		remMin := s.minute >> uint(min)
+		if remMin == 0 {
+			h++
+			min = 0
+			if h > 23 {
+				d++
+				h = 0
+			}
+			continue
+		}
+		min += bits.TrailingZeros64(remMin)
+
+		if !beforeLimit(y, m, d, h, min, limY, limM, limD, limH, limMin) {
+			return time.Time{}, errNoCronMatchWithinYear
+		}
+		return time.Date(y, time.Month(m), d, h, min, 0, 0, time.UTC), nil
+	}
+
+	return time.Time{}, errNoCronMatchWithinYear
+}
+
+func ValidateCron(expr string) error {
+	_, err := parseCron(expr)
+	return err
 }
 
 // CronMatches checks whether a standard 5-field cron expression matches timestamp t.
 // Day-of-week treats both 0 and 7 as Sunday.
 func CronMatches(expr string, t time.Time) bool {
-	fields := strings.Fields(strings.TrimSpace(expr))
-	if len(fields) != 5 {
+	s, err := parseCron(expr)
+	if err != nil {
 		return false
 	}
-	dow := int(t.Weekday())
-	dowMatch := matchCronField(fields[4], dow, 0, 7) || (dow == 0 && matchCronField(fields[4], 7, 0, 7))
-	return matchCronField(fields[0], t.Minute(), 0, 59) &&
-		matchCronField(fields[1], t.Hour(), 0, 23) &&
-		matchCronField(fields[2], t.Day(), 1, 31) &&
-		matchCronField(fields[3], int(t.Month()), 1, 12) &&
-		dowMatch
+	return s.matches(t)
 }
 
 // NextRun computes the next UTC minute matching expr after from (up to 1 year ahead).
 func NextRun(expr string, from time.Time) (time.Time, error) {
-	if err := ValidateCron(expr); err != nil {
+	s, err := parseCron(expr)
+	if err != nil {
 		return time.Time{}, err
 	}
-	t := from.UTC().Truncate(time.Minute).Add(time.Minute)
-	limit := t.Add(366 * 24 * time.Hour)
-	for t.Before(limit) {
-		if CronMatches(expr, t) {
-			return t, nil
-		}
-		t = t.Add(time.Minute)
-	}
-	return time.Time{}, errors.New("no matching run time found within 1 year")
+	return s.next(from)
 }
 
 // HumanizeCron returns a crisp human-readable description for common cron schedules.
@@ -1490,42 +1867,6 @@ func HumanizeCron(expr string) string {
 func isDigits(s string) bool {
 	_, err := strconv.Atoi(s)
 	return s != "" && err == nil
-}
-
-func matchCronField(field string, val, minV, maxV int) bool {
-	for _, part := range strings.Split(field, ",") {
-		part = strings.TrimSpace(part)
-		step := 1
-		if base, stepStr, hasStep := strings.Cut(part, "/"); hasStep {
-			n, err := strconv.Atoi(stepStr)
-			if err != nil || n <= 0 {
-				return false
-			}
-			step = n
-			part = base
-		}
-		start, end := minV, maxV
-		if part != "*" {
-			if aStr, bStr, isRange := strings.Cut(part, "-"); isRange {
-				a, err1 := strconv.Atoi(aStr)
-				b, err2 := strconv.Atoi(bStr)
-				if err1 != nil || err2 != nil {
-					return false
-				}
-				start, end = a, b
-			} else {
-				n, err := strconv.Atoi(part)
-				if err != nil {
-					return false
-				}
-				start, end = n, n
-			}
-		}
-		if val >= start && val <= end && (val-start)%step == 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // ---- Drift-Free Declarative Schedules + Runtime State & Run History ----
@@ -1650,7 +1991,10 @@ func (m *Manager) RunScheduleNow(ctx context.Context, id, actor, source string) 
 				cmd = exec.CommandContext(runCtx, fields[0], fields[1:]...)
 			}
 			cmd.Dir = m.store.DataDir()
-			out, err := cmd.CombinedOutput()
+			outBuf := &limitedOutputBuffer{max: maxShellOutputBytes}
+			cmd.Stdout = outBuf
+			cmd.Stderr = outBuf
+			err := cmd.Run()
 			runErr = err
 			if err != nil {
 				var ee *exec.ExitError
@@ -1660,7 +2004,7 @@ func (m *Manager) RunScheduleNow(ctx context.Context, id, actor, source string) 
 					exitCode = 1
 				}
 			}
-			outStr = strings.TrimSpace(string(out))
+			outStr = strings.TrimSpace(string(outBuf.Bytes()))
 			if len(outStr) > 4096 {
 				outStr = outStr[:4096] + "..."
 			}
@@ -2508,4 +2852,33 @@ func detectArchiveFormat(absPath string) (encrypted bool, err error) {
 		return false, nil
 	}
 	return false, errors.New("unsupported S3 archive format (expected gzip .tar.gz or KEELENC1/KEELENC2 .kenc)")
+}
+
+type limitedOutputBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (l *limitedOutputBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	remain := l.max - l.buf.Len()
+	if remain <= 0 {
+		l.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remain {
+		l.buf.Write(p[:remain])
+		l.truncated = true
+		return len(p), nil
+	}
+	return l.buf.Write(p)
+}
+
+func (l *limitedOutputBuffer) Bytes() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Bytes()
 }

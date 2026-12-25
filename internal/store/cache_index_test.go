@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Bistutu/keel/internal/model"
+	"github.com/Bistutu/keel/internal/testsim"
 )
 
 func TestDriftSameMillisecondSSHEditAndStatCache(t *testing.T) {
@@ -36,11 +37,18 @@ func TestDriftSameMillisecondSSHEditAndStatCache(t *testing.T) {
 		t.Fatalf("expected immediate same-ms drift detection, got %+v err=%v", drifts, err)
 	}
 
-	// Restore matching content, wait past recentWriteWindowNs (10ms) to exercise stat cache hit.
+	// Restore matching content, wait deterministically until statKey passes recentWriteWindowNs.
 	if err := os.WriteFile(abs, []byte(`{"name":"rapid","v":1}`), 0o640); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(25 * time.Millisecond)
+	testsim.Eventually(t, 500*time.Millisecond, func() bool {
+		fi, lErr := os.Lstat(abs)
+		if lErr != nil {
+			return false
+		}
+		k, ok := fileStatKey(fi)
+		return ok && k.isFresh(time.Now().UnixNano())
+	}, "file statKey did not age past recentWriteWindowNs")
 	drifts, err = st.DetectDriftFresh()
 	if err != nil || len(drifts) != 0 {
 		t.Fatalf("expected zero drift after restore, got %+v err=%v", drifts, err)
@@ -400,4 +408,292 @@ func TestConcurrentStoreShardedLocksAndRotation(t *testing.T) {
 	if err != nil || !post.OK || post.ChainedEvents != 1 {
 		t.Fatalf("expected clean 1-event chain after rotate, got %+v err=%v", post, err)
 	}
+}
+
+func TestMutationGenAndCloseIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	assertBumped := func(label string, prev uint64) uint64 {
+		t.Helper()
+		cur := st.MutationGen()
+		if cur <= prev {
+			t.Fatalf("%s did not increment MutationGen: prev=%d cur=%d", label, prev, cur)
+		}
+		return cur
+	}
+
+	g := st.MutationGen()
+	if _, err := st.AtomicWrite("sites/g.json", `{"v":1}`, WriteMeta{Target: "site:g"}); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("AtomicWrite", g)
+
+	if _, err := st.AtomicWriteBatch([]WriteOp{{Rel: "sites/g2.json", Content: `{"v":1}`, Target: "site:g2"}}, WriteMeta{}); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("AtomicWriteBatch", g)
+
+	if err := st.WritePrivate("certs/meta.json", `{}`); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("WritePrivate", g)
+
+	if err := st.RemovePrivate("certs/meta.json"); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("RemovePrivate", g)
+
+	if err := st.SetSecret("k1", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("SetSecret", g)
+
+	if err := st.DeleteSecret("k1"); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("DeleteSecret", g)
+
+	settings := DefaultSettings()
+	settings.GitSync = false
+	settings.InstanceName = "Gen Test"
+	if _, _, err := st.SaveSettings(settings, "tester", "api"); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("SaveSettings", g)
+
+	if err := st.AppendAudit(model.AuditEvent{Actor: "tester", Action: "gen.audit", Target: "t1"}); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("AppendAudit", g)
+
+	if _, err := st.AtomicWrite("sites/g.json", `{"v":2}`, WriteMeta{Target: "site:g"}); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("AtomicWrite v2", g)
+
+	if _, err := st.PruneRevisions(1); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("PruneRevisions", g)
+
+	abs, _ := st.SafePath("sites/g.json")
+	if err := os.WriteFile(abs, []byte(`{"v":3}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdoptDrift("sites/g.json", "tester", "ssh"); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("AdoptDrift", g)
+
+	if err := os.WriteFile(abs, []byte(`{"v":4}`), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SyncExpectedHash("sites/g.json"); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("SyncExpectedHash", g)
+
+	if _, err := st.DeleteFile("sites/g.json", WriteMeta{Target: "site:g"}); err != nil {
+		t.Fatal(err)
+	}
+	g = assertBumped("DeleteFile", g)
+
+	if rotated, err := st.RotateAudit(1); err != nil || !rotated {
+		t.Fatalf("RotateAudit: rotated=%v err=%v", rotated, err)
+	}
+	assertBumped("RotateAudit", g)
+
+	// Close must be safely idempotent.
+	if err := st.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestAuditRecentRingAndNoReadPathIndexFlush(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	idxPath := filepath.Join(dir, auditIndexRelPath)
+
+	// Append 20 events (< auditIndexStride=64) with metadata mutation check.
+	for i := 0; i < 20; i++ {
+		meta := map[string]string{"idx": fmt.Sprintf("%d", i)}
+		action := "normal.op"
+		if i%5 == 0 {
+			action = "special.op"
+		}
+		if err := st.AppendAudit(model.AuditEvent{
+			ID:       fmt.Sprintf("ev_%04d", i),
+			Actor:    "admin",
+			Action:   action,
+			Target:   fmt.Sprintf("tgt-%04d", i),
+			Metadata: meta,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Mutate caller's map after AppendAudit; ring copy must stay immutable.
+		meta["idx"] = "mutated"
+	}
+
+	// Reads must NEVER create/fsync .index.bin.
+	tail, total, err := st.ListAuditPaged(10, 0, "")
+	if err != nil || len(tail) != 10 || total != 20 {
+		t.Fatalf("ListAuditPaged(10,0): len=%d total=%d err=%v", len(tail), total, err)
+	}
+	if tail[0].ID != "ev_0019" || tail[0].Metadata["idx"] != "19" {
+		t.Fatalf("unexpected newest event or mutated metadata: %+v", tail[0])
+	}
+	if _, statErr := os.Stat(idxPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected .index.bin NOT to be written on read path before stride threshold, statErr=%v", statErr)
+	}
+
+	// Filtered query when ring holds entire log must return exact matches & total.
+	filt, fTotal, err := st.ListAuditPaged(2, 1, "special.op")
+	if err != nil || fTotal != 4 || len(filt) != 2 || filt[0].ID != "ev_0010" || filt[1].ID != "ev_0005" {
+		t.Fatalf("ring-full filtered query mismatch: len=%d total=%d items=%+v err=%v", len(filt), fTotal, filt, err)
+	}
+
+	// Append 200 more events (total 220 > ring cap 128 and > stride 64).
+	for i := 20; i < 220; i++ {
+		action := "normal.op"
+		if i%5 == 0 {
+			action = "special.op"
+		}
+		if err := st.AppendAudit(model.AuditEvent{
+			ID:     fmt.Sprintf("ev_%04d", i),
+			Actor:  "admin",
+			Action: action,
+			Target: fmt.Sprintf("tgt-%04d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Periodic write-path flush should have written .index.bin at stride multiples.
+	idxInfoBefore, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatalf("expected .index.bin after >=64 appends: %v", err)
+	}
+
+	// Read older page crossing ring boundary (offset=120, limit=30 -> disk/sparse-index fallback).
+	page, total, err := st.ListAuditPaged(30, 120, "")
+	if err != nil || total != 220 || len(page) != 30 || page[0].ID != "ev_0099" || page[29].ID != "ev_0070" {
+		t.Fatalf("cross-boundary page mismatch: len=%d total=%d first=%v err=%v", len(page), total, page, err)
+	}
+	// Verify read path did NOT rewrite .index.bin.
+	idxInfoAfter, err := os.Stat(idxPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !idxInfoAfter.ModTime().Equal(idxInfoBefore.ModTime()) || idxInfoAfter.Size() != idxInfoBefore.Size() {
+		t.Fatalf("read path unexpectedly rewrote .index.bin")
+	}
+
+	// ListAudit with filter satisfied from ring (newest 5 special.op in [92..219]: 215, 210, 205, 200, 195).
+	fRing, err := st.ListAudit(5, "special.op")
+	if err != nil || len(fRing) != 5 || fRing[0].ID != "ev_0215" || fRing[4].ID != "ev_0195" {
+		t.Fatalf("ListAudit filtered ring mismatch: len=%d items=%+v err=%v", len(fRing), fRing, err)
+	}
+	// ListAudit with filter requiring more matches than present in ring falls back cleanly to disk.
+	fMore, err := st.ListAudit(40, "special.op")
+	if err != nil || len(fMore) != 40 || fMore[0].ID != "ev_0215" || fMore[39].ID != "ev_0020" {
+		t.Fatalf("ListAudit filtered fallback mismatch: len=%d err=%v", len(fMore), err)
+	}
+	// ListAuditPaged with filter returns true total (220/5 = 44).
+	fPaged, fPagedTotal, err := st.ListAuditPaged(5, 0, "special.op")
+	if err != nil || fPagedTotal != 44 || len(fPaged) != 5 || fPaged[0].ID != "ev_0215" {
+		t.Fatalf("ListAuditPaged filtered mismatch: len=%d total=%d err=%v", len(fPaged), fPagedTotal, err)
+	}
+
+	// Close persists final dirty index; reopen warms recent ring automatically.
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	reopened, rTotal, err := st2.ListAuditPaged(10, 0, "")
+	if err != nil || rTotal != 220 || len(reopened) != 10 || reopened[0].ID != "ev_0219" || reopened[9].ID != "ev_0210" {
+		t.Fatalf("reopened ring warm mismatch: len=%d total=%d first=%+v err=%v", len(reopened), rTotal, reopened, err)
+	}
+
+	// Rotation resets ring cleanly.
+	if rotated, err := st2.RotateAudit(1); err != nil || !rotated {
+		t.Fatalf("RotateAudit: rotated=%v err=%v", rotated, err)
+	}
+	empty, eTotal, err := st2.ListAuditPaged(10, 0, "")
+	if err != nil || eTotal != 0 || len(empty) != 0 {
+		t.Fatalf("expected empty ring after rotate, got len=%d total=%d err=%v", len(empty), eTotal, err)
+	}
+}
+
+func BenchmarkListAuditTail(b *testing.B) {
+	dir := b.TempDir()
+	st, err := New(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+
+	for i := 0; i < 250; i++ {
+		if err := st.AppendAudit(model.AuditEvent{
+			ID:      fmt.Sprintf("aud_%04d", i),
+			Actor:   "admin",
+			Source:  "api",
+			Action:  "site.save",
+			Target:  fmt.Sprintf("site:app-%04d", i),
+			Summary: "updated site configuration",
+		}); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.Run("ListAudit_10_Ring", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			evs, err := st.ListAudit(10, "")
+			if err != nil || len(evs) != 10 {
+				b.Fatalf("unexpected ListAudit: len=%d err=%v", len(evs), err)
+			}
+		}
+	})
+
+	b.Run("ListAuditPaged_10_0_Ring", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			evs, total, err := st.ListAuditPaged(10, 0, "")
+			if err != nil || len(evs) != 10 || total != 250 {
+				b.Fatalf("unexpected ListAuditPaged: len=%d total=%d err=%v", len(evs), total, err)
+			}
+		}
+	})
+
+	b.Run("DiskBaseline_ReadTailJSONL_10", func(b *testing.B) {
+		abs := filepath.Join(st.DataDir(), auditRelPath)
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			f, err := os.Open(abs)
+			if err != nil {
+				b.Fatal(err)
+			}
+			evs := readTailJSONL(f, 10)
+			_ = f.Close()
+			if len(evs) != 10 {
+				b.Fatalf("unexpected disk tail len=%d", len(evs))
+			}
+		}
+	})
 }

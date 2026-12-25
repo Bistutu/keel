@@ -22,9 +22,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,12 +34,14 @@ import (
 const ExpiringThresholdDays = 30
 
 const (
-	maxPEMBytes      = 256 * 1024
-	maxLocalFiles    = 200
-	maxWalkDepth     = 4
-	defaultPort      = 443
-	defaultTimeout   = 8 * time.Second
-	defaultValidDays = 365
+	maxPEMBytes              = 256 * 1024
+	maxLocalFiles            = 200
+	maxWalkDepth             = 4
+	defaultPort              = 443
+	defaultTimeout           = 8 * time.Second
+	defaultValidDays         = 365
+	localCertCacheTTL        = 60 * time.Second
+	maxLocalCertCacheEntries = 64
 )
 
 // CertReport contains public metadata for an inspected or generated X.509 certificate.
@@ -247,38 +251,186 @@ func GenerateSelfSigned(hosts []string, days int) (certPEM, keyPEM string, repor
 	return string(certBytes), string(keyBytes), rep, nil
 }
 
-// DefaultLocalCertDirs lists common read-only TLS certificate directories on Linux hosts.
+type localCertCacheEntry struct {
+	reports   []CertReport
+	expiresAt time.Time
+}
+
+var (
+	localCertCacheMu sync.RWMutex
+	localCertCache   = make(map[string]localCertCacheEntry)
+)
+
+// InvalidateLocalCertCache clears the in-memory TTL cache used by DiscoverLocalCerts.
+func InvalidateLocalCertCache() {
+	localCertCacheMu.Lock()
+	clear(localCertCache)
+	localCertCacheMu.Unlock()
+}
+
+// DefaultLocalCertDirs lists common read-only TLS certificate directories on Linux and macOS hosts.
 func DefaultLocalCertDirs() []string {
-	return []string{
+	dirs := []string{
 		"/etc/letsencrypt/live",
 		"/var/lib/caddy/.local/share/caddy/certificates",
 		"/etc/caddy/certs",
 		"/etc/nginx/ssl",
 		"/etc/ssl/keel",
+		"/opt/homebrew/etc/letsencrypt/live",
+		"/opt/homebrew/etc/caddy/certs",
+		"/opt/homebrew/etc/nginx/ssl",
+		"/usr/local/etc/letsencrypt/live",
+		"/usr/local/etc/caddy/certs",
+		"/usr/local/etc/nginx/ssl",
+		"/Library/Application Support/Caddy/certificates",
 	}
+	if runtime.GOOS == "darwin" {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			dirs = append(dirs, filepath.Join(home, "Library", "Application Support", "Caddy", "certificates"))
+		}
+	}
+	return dirs
+}
+
+func cloneCertReports(src []CertReport) []CertReport {
+	out := make([]CertReport, len(src))
+	for i, r := range src {
+		if len(r.DNSNames) > 0 {
+			r.DNSNames = append([]string(nil), r.DNSNames...)
+		}
+		if len(r.IPAddresses) > 0 {
+			r.IPAddresses = append([]string(nil), r.IPAddresses...)
+		}
+		out[i] = r
+	}
+	return out
+}
+
+func isSafeCertFilename(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	ext := filepath.Ext(lower)
+	if ext != ".pem" && ext != ".crt" && ext != ".cer" {
+		return false
+	}
+	if strings.Contains(lower, "privkey") || strings.Contains(lower, "key.") ||
+		strings.HasSuffix(lower, "-key.pem") || strings.HasSuffix(lower, "_key.pem") {
+		return false
+	}
+	return true
+}
+
+func isWithinAnyRoot(target string, roots []string) bool {
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, target)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
 }
 
 // DiscoverLocalCerts performs a bounded, read-only scan for public X.509
-// certificate PEM files. Unreadable directories are skipped gracefully and
-// files containing private keys are never reported or returned.
+// certificate PEM files (cached for 60s). Symlinks are resolved safely via
+// filepath.EvalSymlinks and accepted only when targeting regular non-key files
+// inside allowed certificate roots (including sibling letsencrypt/archive dirs).
+// Unreadable directories are skipped gracefully and files containing private
+// keys are never reported or returned.
 func DiscoverLocalCerts(dirs []string) []CertReport {
 	if len(dirs) == 0 {
 		dirs = DefaultLocalCertDirs()
 	}
+	normDirs := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			continue
+		}
+		normDirs = append(normDirs, filepath.Clean(d))
+	}
+	cacheKey := strings.Join(normDirs, "\x00")
+	nowMono := time.Now()
+
+	localCertCacheMu.RLock()
+	if entry, ok := localCertCache[cacheKey]; ok && nowMono.Before(entry.expiresAt) {
+		res := cloneCertReports(entry.reports)
+		localCertCacheMu.RUnlock()
+		return res
+	}
+	localCertCacheMu.RUnlock()
+
+	reports := discoverLocalCertsUncached(normDirs)
+
+	localCertCacheMu.Lock()
+	if len(localCertCache) >= maxLocalCertCacheEntries {
+		for k, v := range localCertCache {
+			if !nowMono.Before(v.expiresAt) {
+				delete(localCertCache, k)
+			}
+		}
+		if len(localCertCache) >= maxLocalCertCacheEntries {
+			clear(localCertCache)
+		}
+	}
+	localCertCache[cacheKey] = localCertCacheEntry{
+		reports:   cloneCertReports(reports),
+		expiresAt: time.Now().Add(localCertCacheTTL),
+	}
+	localCertCacheMu.Unlock()
+
+	return reports
+}
+
+func discoverLocalCertsUncached(dirs []string) []CertReport {
 	now := time.Now().UTC()
 	seen := make(map[string]bool)
+	visitedReal := make(map[string]bool)
 	reports := make([]CertReport, 0)
 	scanned := 0
 
-	for _, root := range dirs {
-		root = filepath.Clean(strings.TrimSpace(root))
-		if root == "" {
-			continue
+	type rootPair struct {
+		walkRoot string
+		realRoot string
+	}
+	roots := make([]rootPair, 0, len(dirs))
+	allowedRoots := make([]string, 0, len(dirs)+2)
+	allowedSeen := make(map[string]bool)
+	addAllowed := func(p string) {
+		if p != "" && !allowedSeen[p] {
+			allowedSeen[p] = true
+			allowedRoots = append(allowedRoots, p)
 		}
+	}
+
+	for _, root := range dirs {
 		info, err := os.Stat(root)
 		if err != nil || !info.IsDir() {
 			continue
 		}
+		realRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			continue
+		}
+		walkRoot := root
+		if linfo, lErr := os.Lstat(root); lErr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			walkRoot = realRoot
+		}
+		roots = append(roots, rootPair{walkRoot: walkRoot, realRoot: realRoot})
+		addAllowed(realRoot)
+
+		// Let's Encrypt stores live/<domain>/*.pem as symlinks into sibling archive/<domain>/.
+		if filepath.Base(realRoot) == "live" && strings.EqualFold(filepath.Base(filepath.Dir(realRoot)), "letsencrypt") {
+			archiveCand := filepath.Join(filepath.Dir(realRoot), "archive")
+			if realArchive, aErr := filepath.EvalSymlinks(archiveCand); aErr == nil {
+				if st, sErr := os.Stat(realArchive); sErr == nil && st.IsDir() {
+					addAllowed(realArchive)
+				}
+			}
+		}
+	}
+
+	for _, rp := range roots {
+		root := rp.walkRoot
+		realRoot := rp.realRoot
 		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return nil
@@ -293,23 +445,58 @@ func DiscoverLocalCerts(dirs []string) []CertReport {
 					return filepath.SkipDir
 				}
 			}
-			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
 				return nil
 			}
-			name := strings.ToLower(d.Name())
-			ext := filepath.Ext(name)
-			if ext != ".pem" && ext != ".crt" && ext != ".cer" {
+			if !isSafeCertFilename(d.Name()) {
 				return nil
 			}
-			if strings.Contains(name, "privkey") || strings.Contains(name, "key.") || strings.HasSuffix(name, "-key.pem") {
-				return nil
+
+			var (
+				readPath string
+				fi       fs.FileInfo
+			)
+			if d.Type()&os.ModeSymlink != 0 {
+				resolved, rErr := filepath.EvalSymlinks(p)
+				if rErr != nil {
+					return nil
+				}
+				if !isWithinAnyRoot(resolved, allowedRoots) {
+					return nil
+				}
+				if !isSafeCertFilename(filepath.Base(resolved)) {
+					return nil
+				}
+				fi, err = os.Stat(resolved)
+				if err != nil || !fi.Mode().IsRegular() {
+					return nil
+				}
+				if visitedReal[resolved] {
+					return nil
+				}
+				visitedReal[resolved] = true
+				readPath = resolved
+			} else {
+				fi, err = d.Info()
+				if err != nil || !fi.Mode().IsRegular() {
+					return nil
+				}
+				realPath := p
+				if err == nil && rel != "" {
+					realPath = filepath.Join(realRoot, rel)
+				}
+				if visitedReal[realPath] {
+					return nil
+				}
+				visitedReal[realPath] = true
+				readPath = p
 			}
-			fi, err := d.Info()
-			if err != nil || fi.Size() <= 0 || fi.Size() > maxPEMBytes {
+
+			if fi.Size() <= 0 || fi.Size() > maxPEMBytes {
 				return nil
 			}
 			scanned++
-			raw, err := os.ReadFile(p)
+			raw, err := os.ReadFile(readPath)
 			if err != nil {
 				return nil
 			}

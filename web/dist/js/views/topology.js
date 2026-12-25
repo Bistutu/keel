@@ -1,9 +1,10 @@
 // View 3: Service Routing Topology — Responsive layered dependency graph with inline inspection & deep links.
 
 import { keelAPI } from '../api.js';
+import { parseRoute } from '../core/router.js';
 import { esc, asArray, badgeForStatus, openDrawer } from '../core/dom.js';
 import { icon } from '../icons.js';
-import { cardHead, emptyState } from '../core/widgets.js';
+import { emptyState } from '../core/widgets.js';
 
 const KIND_ORDER = ['domain', 'site', 'proxy', 'upstream', 'stack', 'container', 'service', 'port'];
 
@@ -84,21 +85,21 @@ export async function mount(el, ctx) {
 
   const headerHTML = embedded
     ? ''
-    : `<div class="page-header">
+    : `<header class="page-header">
         <div>
-          <h2 class="page-title">${esc(t('topologyTitle'))}</h2>
-          <div class="page-subtitle">${esc(t('pageSub_topology'))}</div>
+          <h1 class="page-title">${esc(t('topologyTitle'))}</h1>
+          <p class="page-subtitle">${esc(t('pageSub_topology'))}</p>
         </div>
-      </div>`;
+      </header>`;
 
   if (nodes.length === 0) {
     el.innerHTML = `${headerHTML}<div class="card">${emptyState({
       iconName: 'topology',
       title: t('topologyEmpty'),
       ctaLabel: t('quickNewSite'),
-      ctaAttr: 'data-go="sites"',
+      ctaAttr: 'data-go="sites?action=new"',
     })}</div>`;
-    el.querySelector('[data-go]')?.addEventListener('click', () => ctx.navigate('sites'));
+    el.querySelector('[data-go]')?.addEventListener('click', () => ctx.navigate('sites', { params: { action: 'new' } }));
     return;
   }
 
@@ -140,9 +141,10 @@ export async function mount(el, ctx) {
                 ? 'var(--ok)'
                 : 'var(--accent)';
         const limit = maxChars(n.w);
-        const lbl = String(n.label || n.id).slice(0, limit);
+        const fullLabel = String(n.label || n.id);
+        const lbl = fullLabel.slice(0, limit);
         const sub = String(n.sub || (n.tls_days_left !== undefined ? `TLS ${n.tls_days_left}d` : '')).slice(0, limit + 2);
-        return `<g class="topo-svg-node" data-nid="${esc(n.id)}" role="button" tabindex="0" transform="translate(${n.x},${n.y})">
+        return `<g class="topo-svg-node" data-nid="${esc(n.id)}" role="button" tabindex="0" aria-label="${esc(`${kindLabel(n.kind, t)}: ${fullLabel}`)}" transform="translate(${n.x},${n.y})">
           <rect width="${n.w}" height="${n.h}" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1" />
           <circle cx="13" cy="18" r="3.5" fill="${dot}" />
           <text x="23" y="22" font-size="11.5" font-weight="600" font-family="ui-monospace, monospace" fill="var(--text)">${esc(lbl)}</text>
@@ -161,14 +163,13 @@ export async function mount(el, ctx) {
   el.innerHTML = `
     ${headerHTML}
     <div class="card">
-      ${cardHead({
-        title: t('topologyTitle'),
-        subtitle: t('topologySub'),
-        actionsHTML: `
+      <div class="card-head">
+        <div class="card-sub">${esc(t('topologySub'))}</div>
+        <div class="row">
           <span class="badge ${warnCount > 0 ? 'warn' : 'ok'}">${esc(t('topoNodesCount', { n: nodes.length }))} · ${esc(alertLabel)}</span>
           <button type="button" class="btn btn-sm" id="topo-refresh">${icon('refresh', 13)}<span>${esc(t('refresh'))}</span></button>
-        `,
-      })}
+        </div>
+      </div>
       <div class="card-body">
         <div class="topo-canvas" id="topo-wrap"></div>
       </div>
@@ -202,38 +203,44 @@ export async function mount(el, ctx) {
         });
         root.querySelector('#topo-jump')?.addEventListener('click', () => {
           close();
-          const [v, q] = String(n.route).replace(/^#\/?/, '').split('?');
-          ctx.navigate(v, { params: q ? Object.fromEntries(new URLSearchParams(q)) : {} });
+          const parsed = parseRoute(n.route || '#/overview');
+          ctx.navigate(parsed.view, { id: parsed.id, params: parsed.params });
         });
       },
     });
   };
 
+  const wrap = el.querySelector('#topo-wrap');
+  wrap?.addEventListener('click', (e) => {
+    const node = e.target.closest?.('[data-nid]');
+    if (node) inspect(node.dataset.nid);
+  });
+  wrap?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const node = e.target.closest?.('[data-nid]');
+    if (node) {
+      e.preventDefault();
+      inspect(node.dataset.nid);
+    }
+  });
+
   const paintGraph = () => {
-    const wrap = el.querySelector('#topo-wrap');
     if (!wrap) return;
     wrap.innerHTML = renderGraph();
-    wrap.querySelectorAll('[data-nid]').forEach((node) => {
-      node.addEventListener('click', () => inspect(node.dataset.nid));
-      node.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); inspect(node.dataset.nid); } });
-    });
   };
 
   paintGraph();
-  if (typeof ResizeObserver !== 'undefined') {
-    const wrap = el.querySelector('#topo-wrap');
-    if (wrap) {
-      let lastW = wrap.clientWidth;
-      const ro = new ResizeObserver((entries) => {
-        const nextW = Math.round(entries?.[0]?.contentRect?.width || wrap.clientWidth);
-        if (Math.abs(nextW - lastW) >= 24) {
-          lastW = nextW;
-          paintGraph();
-        }
-      });
-      ro.observe(wrap);
-      ctx.scope.onCleanup(() => ro.disconnect());
-    }
+  if (typeof ResizeObserver !== 'undefined' && wrap) {
+    let lastW = wrap.clientWidth;
+    const ro = new ResizeObserver((entries) => {
+      const nextW = Math.round(entries?.[0]?.contentRect?.width || wrap.clientWidth);
+      if (Math.abs(nextW - lastW) >= 24) {
+        lastW = nextW;
+        paintGraph();
+      }
+    });
+    ro.observe(wrap);
+    ctx.scope.onCleanup(() => ro.disconnect());
   }
   el.querySelector('#topo-refresh')?.addEventListener('click', () => ctx.refresh());
 }

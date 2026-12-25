@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 )
 
@@ -14,11 +15,12 @@ import (
 // portable across Linux, macOS, and BSD). If real PTY allocation is added via platform
 // ioctls later, callers already handle Mode == "pty" | "pipe".
 type interactiveShell struct {
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout io.ReadCloser
-	mode   string
-	ptyOK  bool
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	mode      string
+	ptyOK     bool
+	closeOnce sync.Once
 }
 
 func platformPTYAvailable() bool {
@@ -71,11 +73,13 @@ func (s *interactiveShell) Write(p []byte) (int, error) { return s.stdin.Write(p
 func (s *interactiveShell) Resize(cols, rows int) error { return nil }
 func (s *interactiveShell) Mode() string                { return s.mode }
 func (s *interactiveShell) Close() error {
-	_ = s.stdin.Close()
-	_ = s.stdout.Close()
-	if s.cmd.Process != nil {
-		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
-	}
-	_ = s.cmd.Wait()
+	s.closeOnce.Do(func() {
+		_ = s.stdin.Close()
+		_ = s.stdout.Close()
+		if s.cmd.Process != nil {
+			_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
+		}
+		_ = s.cmd.Wait()
+	})
 	return nil
 }

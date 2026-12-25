@@ -67,7 +67,7 @@ func (s *Server) capabilitiesCached(fresh bool) (model.Capabilities, map[string]
 	}
 
 	initSys := "other"
-	if _, err := exec.LookPath("systemctl"); err == nil {
+	if kruntime.IsSystemdLive() {
 		initSys = "systemd"
 	} else if _, err := exec.LookPath("rc-service"); err == nil {
 		initSys = "openrc"
@@ -112,7 +112,7 @@ func (s *Server) capabilitiesCached(fresh bool) (model.Capabilities, map[string]
 }
 
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	fresh := r.URL.Query().Get("fresh") == "1"
+	fresh := queryParamFast(r, "fresh") == "1"
 	caps, bins := s.capabilitiesCached(fresh)
 	writeOK(w, http.StatusOK, map[string]any{
 		"os":              caps.OS,
@@ -139,60 +139,75 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request, id a
 }
 
 func (s *Server) handleMetricsHistory(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	rng := strings.TrimSpace(r.URL.Query().Get("range"))
+	rng := strings.TrimSpace(queryParamFast(r, "range"))
 	if rng == "" {
 		rng = "1h"
 	}
 	writeOK(w, http.StatusOK, s.sampler.HistoryRange(rng))
 }
 
+type dashboardSnapshotResponse struct {
+	Overview     model.Overview      `json:"overview"`
+	SitesCount   int                 `json:"sites_count"`
+	StacksCount  int                 `json:"stacks_count"`
+	PendingPlans int                 `json:"pending_plans"`
+	DriftCount   int                 `json:"drift_count"`
+	CertWarnings int                 `json:"cert_warnings"`
+	Topology     model.TopologyGraph `json:"topology"`
+	ActiveAlerts []alerts.Event      `json:"active_alerts"`
+	Capabilities model.Capabilities  `json:"capabilities"`
+	CollectedAt  time.Time           `json:"collected_at"`
+}
+
 func (s *Server) handleDashboardSnapshot(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	rng := strings.TrimSpace(r.URL.Query().Get("range"))
+	rng := strings.TrimSpace(queryParamFast(r, "range"))
 	if rng == "" {
 		rng = "1h"
 	}
-	b := s.buildOverviewData(rng)
-	ov := b.overview
-	certs := s.loadCertMeta()
-	certWarn := 0
-	for _, c := range certs {
-		if c.Status == "expiring" || c.Status == "expired" || c.Status == "error" {
-			certWarn++
-		}
-	}
-	var containers []model.DockerContainer
-	if b.caps.Docker {
-		if cs, cErr := s.runtime.ListContainers(r.Context(), true); cErr == nil {
-			containers = cs
-		}
-	}
-	topo := topology.BuildWithOptions(b.sites, b.stacks, b.services, ov.Host.Ports, ov.ProxyEngine, topology.Options{
-		Certs:      certs,
-		Containers: containers,
-	})
-	activeAlerts := make([]alerts.Event, 0)
-	if s.alerts != nil {
-		for _, ev := range s.alerts.ListEvents(20) {
-			if ev.Status == "firing" {
-				activeAlerts = append(activeAlerts, ev)
+	s.serveCachedJSON(w, r, "snapshot:"+rng, "snapshot", rng, func() any {
+		b := s.buildOverviewData(rng)
+		ov := b.overview
+		certs := s.loadCertMeta()
+		certWarn := 0
+		for _, c := range certs {
+			if c.Status == "expiring" || c.Status == "expired" || c.Status == "error" {
+				certWarn++
 			}
 		}
-	}
-	collectedAt := ov.Host.CollectedAt
-	if collectedAt.IsZero() {
-		collectedAt = time.Now().UTC()
-	}
-	writeOKWithETag(w, r, http.StatusOK, map[string]any{
-		"overview":      ov,
-		"sites_count":   ov.Counts["sites"],
-		"stacks_count":  ov.Counts["stacks"],
-		"pending_plans": ov.Counts["pending_plans"],
-		"drift_count":   ov.Counts["drift"],
-		"cert_warnings": certWarn,
-		"topology":      topo,
-		"active_alerts": activeAlerts,
-		"capabilities":  b.caps,
-		"collected_at":  collectedAt,
+		var containers []model.DockerContainer
+		if b.caps.Docker {
+			if cs, cErr := s.runtime.ListContainers(r.Context(), true); cErr == nil {
+				containers = cs
+			}
+		}
+		topo := topology.BuildWithOptions(b.sites, b.stacks, b.services, ov.Host.Ports, ov.ProxyEngine, topology.Options{
+			Certs:      certs,
+			Containers: containers,
+		})
+		activeAlerts := make([]alerts.Event, 0)
+		if s.alerts != nil {
+			for _, ev := range s.alerts.ListEvents(20) {
+				if ev.Status == "firing" {
+					activeAlerts = append(activeAlerts, ev)
+				}
+			}
+		}
+		collectedAt := ov.Host.CollectedAt
+		if collectedAt.IsZero() {
+			collectedAt = time.Now().UTC()
+		}
+		return dashboardSnapshotResponse{
+			Overview:     ov,
+			SitesCount:   ov.Counts["sites"],
+			StacksCount:  ov.Counts["stacks"],
+			PendingPlans: ov.Counts["pending_plans"],
+			DriftCount:   ov.Counts["drift"],
+			CertWarnings: certWarn,
+			Topology:     topo,
+			ActiveAlerts: activeAlerts,
+			Capabilities: b.caps,
+			CollectedAt:  collectedAt,
+		}
 	})
 }
 
@@ -267,10 +282,10 @@ func (s *Server) doctorCLIChecks(ctx context.Context, fresh bool) []doctorCheck 
 		add("git", "warn", "git not found (config revision git mirror disabled)", "apt install git")
 	}
 
-	if lookAny("systemctl") != "" {
-		add("systemctl", "ok", "systemctl available", "")
+	if kruntime.IsSystemdLive() {
+		add("systemctl", "ok", "systemd active", "")
 	} else {
-		add("systemctl", "warn", "systemctl not found (native systemd management unavailable)", "systemd host required")
+		add("systemctl", "warn", "systemd not active (native systemd management unavailable)", "systemd host required")
 	}
 
 	if fw := lookAny("nft", "ufw", "iptables"); fw != "" {
@@ -307,7 +322,7 @@ func (s *Server) doctorCLIChecks(ctx context.Context, fresh bool) []doctorCheck 
 }
 
 func (s *Server) handleMetaDoctor(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	fresh := r.URL.Query().Get("fresh") == "1"
+	fresh := queryParamFast(r, "fresh") == "1"
 	cliChecks := s.doctorCLIChecks(r.Context(), fresh)
 	checks := make([]doctorCheck, 0, len(cliChecks)+4)
 	checks = append(checks, cliChecks...)
@@ -364,8 +379,7 @@ func (s *Server) handleMetaDoctor(w http.ResponseWriter, r *http.Request, id aut
 }
 
 func (s *Server) handleGlobalSearch(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	fresh := r.URL.Query().Get("fresh") == "1"
-	hits := s.querySearchIndex(r.Context(), r.URL.Query().Get("q"), fresh)
+	hits := s.querySearchIndex(r.Context(), queryParamFast(r, "q"), queryParamFast(r, "fresh") == "1")
 	writeOK(w, http.StatusOK, hits)
 }
 
@@ -746,7 +760,7 @@ func (s *Server) handleDockerPrune(w http.ResponseWriter, r *http.Request, id au
 		kind = "images"
 	}
 	switch kind {
-	case "images", "containers", "volumes", "networks", "all":
+	case "images", "containers", "volumes", "networks", "all", "system":
 	default:
 		writeErr(w, http.StatusBadRequest, "validation_failed", "unsupported prune kind")
 		return
@@ -779,31 +793,59 @@ func (s *Server) handleDockerConvert(w http.ResponseWriter, r *http.Request, id 
 
 // ---- SSL/TLS Certificate Manager ----
 
-func (s *Server) loadCertMeta() []model.CertInfo {
-	raw, err := s.store.ReadPrivate(certsMetaRel)
-	if err != nil {
-		return []model.CertInfo{}
-	}
-	var out []model.CertInfo
-	if json.Unmarshal([]byte(raw), &out) != nil {
-		return []model.CertInfo{}
-	}
-	now := time.Now().UTC()
-	for i := range out {
-		if !out[i].NotAfter.IsZero() {
-			days := int(out[i].NotAfter.Sub(now).Hours() / 24)
-			out[i].DaysRemaining = days
-			switch {
-			case days < 0:
-				out[i].Status = "expired"
-			case days < tlsinfo.ExpiringThresholdDays:
-				out[i].Status = "expiring"
-			default:
-				out[i].Status = "ok"
-			}
+func cloneCertInfoSlice(src []model.CertInfo) []model.CertInfo {
+	out := make([]model.CertInfo, len(src))
+	for i := range src {
+		cp := src[i]
+		if len(src[i].SANs) > 0 {
+			cp.SANs = append([]string(nil), src[i].SANs...)
 		}
+		out[i] = cp
 	}
 	return out
+}
+
+func (s *Server) loadCertMeta() []model.CertInfo {
+	gen := s.store.MutationGen()
+	now := time.Now().UTC()
+	s.certMetaMu.RLock()
+	if !s.certMetaAt.IsZero() && s.certMetaGen == gen && now.Sub(s.certMetaAt) < time.Minute {
+		out := cloneCertInfoSlice(s.certMeta)
+		s.certMetaMu.RUnlock()
+		return out
+	}
+	s.certMetaMu.RUnlock()
+
+	raw, err := s.store.ReadPrivate(certsMetaRel)
+	out := []model.CertInfo{}
+	if err == nil {
+		var parsed []model.CertInfo
+		if json.Unmarshal([]byte(raw), &parsed) == nil && parsed != nil {
+			for i := range parsed {
+				if !parsed[i].NotAfter.IsZero() {
+					days := int(parsed[i].NotAfter.Sub(now).Hours() / 24)
+					parsed[i].DaysRemaining = days
+					switch {
+					case days < 0:
+						parsed[i].Status = "expired"
+					case days < tlsinfo.ExpiringThresholdDays:
+						parsed[i].Status = "expiring"
+					default:
+						parsed[i].Status = "ok"
+					}
+				}
+			}
+			out = parsed
+		}
+	}
+	s.certMetaMu.Lock()
+	if s.store.MutationGen() == gen {
+		s.certMeta = out
+		s.certMetaGen = gen
+		s.certMetaAt = now
+	}
+	s.certMetaMu.Unlock()
+	return cloneCertInfoSlice(out)
 }
 
 func (s *Server) saveCertMeta(list []model.CertInfo) error {
@@ -1444,6 +1486,14 @@ func (tr *terminalRegistry) list() []terminalSession {
 	return out
 }
 
+func (tr *terminalRegistry) setMode(id, mode string) {
+	tr.mu.Lock()
+	if s, ok := tr.sessions[id]; ok {
+		s.Mode = mode
+	}
+	tr.mu.Unlock()
+}
+
 func (tr *terminalRegistry) closeAll() {
 	tr.mu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(tr.sessions))
@@ -1619,8 +1669,7 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 		_ = ws.writeClose(1011, "shell start failed")
 		return
 	}
-	defer sh.Close()
-	ts.Mode = sh.Mode()
+	s.terminals.setMode(sid, sh.Mode())
 	started := time.Now()
 	_ = s.store.AppendAudit(model.AuditEvent{
 		Actor: actorOf(id), Source: "terminal", Action: "terminal.open", Target: sid, Status: "ok", Summary: "opened interactive session (" + sh.Mode() + ")",
@@ -1635,7 +1684,21 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 	_ = ws.writeText(ready)
 
 	doneCh := make(chan struct{})
+	pingStop := make(chan struct{})
+	var pingStopOnce sync.Once
+	stopPing := func() { pingStopOnce.Do(func() { close(pingStop) }) }
+	var wg sync.WaitGroup
+	defer func() {
+		stopPing()
+		cancel()
+		_ = sh.Close()
+		_ = ws.Close()
+		wg.Wait()
+	}()
+
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		defer close(doneCh)
 		buf := make([]byte, 4096)
 		for {
@@ -1653,7 +1716,9 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 
 	// Close the WebSocket immediately when the shell exits or context expires
 	// so ws.readMessage never hangs waiting for client input.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		select {
 		case <-doneCh:
 			_ = ws.writeClose(1000, "shell exited")
@@ -1664,8 +1729,9 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 		}
 	}()
 
-	pingStop := make(chan struct{})
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		tk := time.NewTicker(30 * time.Second)
 		defer tk.Stop()
 		for {
@@ -1680,7 +1746,6 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request, id aut
 			}
 		}
 	}()
-	defer close(pingStop)
 
 	for {
 		select {

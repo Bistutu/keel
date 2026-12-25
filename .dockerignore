@@ -7,8 +7,13 @@ dist
 release-dist
 docs
 site
-scripts/regression.sh
+scripts
+tests
 web/tests
+**/*_test.go
+Dockerfile
+docker-compose.yml
+Makefile
 *.log
 *.md
 !README.md

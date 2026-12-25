@@ -132,7 +132,7 @@ func safeS3DownloadFilename(key string) string {
 }
 
 func (s *Server) handleTestS3Connection(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	if err := s.backup.TestS3Connection(r.Context(), nil); err != nil {
+	if err := s.backup.TestS3Connection(r.Context(), s.s3HTTPClient.Load()); err != nil {
 		writeS3Err(w, err)
 		return
 	}
@@ -140,7 +140,7 @@ func (s *Server) handleTestS3Connection(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleListS3Objects(w http.ResponseWriter, r *http.Request, id auth.Identity) {
-	objs, err := s.backup.ListS3Archives(r.Context(), nil)
+	objs, err := s.backup.ListS3Archives(r.Context(), s.s3HTTPClient.Load())
 	if err != nil {
 		writeS3Err(w, err)
 		return
@@ -179,7 +179,7 @@ func (s *Server) handleUploadS3Archive(w http.ResponseWriter, r *http.Request, i
 		writeErr(w, http.StatusNotFound, "not_found", "backup archive not found")
 		return
 	}
-	obj, err := s.backup.UploadArchiveToS3(r.Context(), match.ID, nil)
+	obj, err := s.backup.UploadArchiveToS3(r.Context(), match.ID, s.s3HTTPClient.Load())
 	if err != nil {
 		writeS3Err(w, err)
 		return
@@ -198,7 +198,7 @@ func (s *Server) handlePruneS3Archives(w http.ResponseWriter, r *http.Request, i
 		writeErr(w, http.StatusBadRequest, "validation_failed", "keep cannot be negative")
 		return
 	}
-	deleted, err := s.backup.PruneS3Archives(r.Context(), req.Keep, nil)
+	deleted, err := s.backup.PruneS3Archives(r.Context(), req.Keep, s.s3HTTPClient.Load())
 	if err != nil {
 		writeS3Err(w, err)
 		return
@@ -223,7 +223,7 @@ func (s *Server) handleS3DownloadObject(w http.ResponseWriter, r *http.Request, 
 		writeErr(w, http.StatusBadRequest, "validation_failed", "query parameter \"key\" is required")
 		return
 	}
-	tmpPath, sizeBytes, _, cleanup, err := s.backup.DownloadS3ArchiveToFile(r.Context(), key, nil)
+	tmpPath, sizeBytes, _, cleanup, err := s.backup.DownloadS3ArchiveToFile(r.Context(), key, s.s3HTTPClient.Load())
 	if err != nil {
 		writeS3Err(w, err)
 		return
@@ -258,7 +258,7 @@ func (s *Server) handleS3DeleteObject(w http.ResponseWriter, r *http.Request, id
 		writeErr(w, http.StatusBadRequest, "validation_failed", "key is required")
 		return
 	}
-	if err := s.backup.DeleteS3Object(r.Context(), key, nil); err != nil {
+	if err := s.backup.DeleteS3Object(r.Context(), key, s.s3HTTPClient.Load()); err != nil {
 		writeS3Err(w, err)
 		return
 	}
@@ -291,7 +291,7 @@ func (s *Server) handleS3RestoreObject(w http.ResponseWriter, r *http.Request, i
 		writeErr(w, http.StatusBadRequest, "validation_failed", "confirm=true is required for non-dry-run restore")
 		return
 	}
-	res, err := s.backup.RestoreFromS3WithOptions(r.Context(), key, "", req.DryRun, actorOf(id), id.Kind, nil)
+	res, err := s.backup.RestoreFromS3WithOptions(r.Context(), key, "", req.DryRun, actorOf(id), id.Kind, s.s3HTTPClient.Load())
 	if err != nil {
 		if errors.Is(err, backup.ErrS3NotConfigured) || errors.Is(err, backup.ErrInvalidS3Key) {
 			writeErr(w, http.StatusBadRequest, "validation_failed", err.Error())

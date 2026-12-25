@@ -92,6 +92,10 @@ func listOSUpdatesAndStore(ctx context.Context, curPath string) model.OSUpdateIn
 		info.Manager = "dnf"
 		out := runBoundedText(ctx, 5*time.Second, "dnf", "check-update", "-q", "--cacheonly")
 		parseDnfUpdates(out, &info)
+	case hasBinary("yum"):
+		info.Manager = "yum"
+		out := runBoundedText(ctx, 5*time.Second, "yum", "check-update", "-q", "-C")
+		parseDnfUpdates(out, &info)
 	case hasBinary("apk"):
 		info.Manager = "apk"
 		out := runBoundedText(ctx, 5*time.Second, "apk", "list", "-u")

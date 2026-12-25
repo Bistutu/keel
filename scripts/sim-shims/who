@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="who"
+sim_fail_if "$TOOL" "list" "who: utmp unavailable (simulated)" "$@"
+printf 'admin    pts/0        2026-12-25 04:00 (203.0.113.5)\n'
+printf 'deploy   pts/1        2026-12-25 04:15 (198.51.100.8)\n'
+sim_done "$TOOL" 0 "$@"

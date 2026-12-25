@@ -1432,6 +1432,18 @@ export const dict = {
     'overview.pendingCount': '{n} 待审',
     'overview.editOne': '{n} 处改动',
     'overview.editMany': '{n} 处改动',
+
+    // Wave 2A/2B UX & Polish Keys
+    backendOfflineTitle: '无法连接到 Keel 服务',
+    backendOfflineDesc: '请检查 Keel 服务是否正在运行、网络或反向代理配置，然后重试。',
+    'common.moreActions': '更多操作',
+    'common.discardBtn': '放弃修改',
+    'fw.rollbackConfirm': '确认立即回滚到上一次生效的防火墙规则？',
+    'cron.runTriggered': '定时任务已执行完成',
+    'plan.rationaleLabel': '变更说明',
+    'plan.rationalePlaceholder': '简述此变更的目的或影响...',
+    'doctor.collapse': '收起',
+    'doctor.expand': '展开检查项',
   },
   en: {
     // Brand & Nav Groups
@@ -2863,6 +2875,18 @@ export const dict = {
     'overview.pendingCount': '{n} pending',
     'overview.editOne': '{n} edit',
     'overview.editMany': '{n} edits',
+
+    // Wave 2A/2B UX & Polish Keys
+    backendOfflineTitle: 'Unable to reach Keel server',
+    backendOfflineDesc: 'Check that the Keel service is running and reachable, then retry.',
+    'common.moreActions': 'More actions',
+    'common.discardBtn': 'Discard changes',
+    'fw.rollbackConfirm': 'Roll back immediately to the previous active firewall rules?',
+    'cron.runTriggered': 'Scheduled task executed',
+    'plan.rationaleLabel': 'Rationale',
+    'plan.rationalePlaceholder': 'Briefly explain the purpose or impact of this change...',
+    'doctor.collapse': 'Hide',
+    'doctor.expand': 'Show checks',
   },
 };
 

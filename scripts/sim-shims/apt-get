@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="apt-get"
+sim_fail_if "$TOOL" "upgrade" "E: Unable to lock directory (simulated)" "$@"
+printf 'NOTE: This is only a simulation!\n'
+printf 'Inst openssl [3.0.13-0ubuntu3.1] (3.0.13-0ubuntu3.4 Ubuntu:24.04/noble-security [amd64])\n'
+printf 'Inst curl [8.5.0-2ubuntu10.1] (8.5.0-2ubuntu10.4 Ubuntu:24.04/noble-updates [amd64])\n'
+printf 'Conf openssl (3.0.13-0ubuntu3.4 Ubuntu:24.04/noble-security [amd64])\n'
+printf 'Conf curl (8.5.0-2ubuntu10.4 Ubuntu:24.04/noble-updates [amd64])\n'
+sim_done "$TOOL" 0 "$@"

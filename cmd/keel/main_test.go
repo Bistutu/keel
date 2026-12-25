@@ -25,8 +25,40 @@ import (
 	"github.com/Bistutu/keel/internal/tlsinfo"
 )
 
+var (
+	sharedTestBin    string
+	sharedTestBinErr error
+)
+
+func TestMain(m *testing.M) {
+	tmpDir, err := os.MkdirTemp("", "keel-cli-testbin-*")
+	if err != nil {
+		sharedTestBinErr = err
+	} else {
+		defer os.RemoveAll(tmpDir)
+		binName := "keel"
+		if runtime.GOOS == "windows" {
+			binName = "keel.exe"
+		}
+		bin := filepath.Join(tmpDir, binName)
+		cmd := exec.Command("go", "build", "-ldflags=-X main.commit=testsha -X main.buildDate=2026-12-19", "-o", bin, ".")
+		if out, bErr := cmd.CombinedOutput(); bErr != nil {
+			sharedTestBinErr = os.NewSyscallError("go build: "+string(out), bErr)
+		} else {
+			sharedTestBin = bin
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func buildTestBinary(t *testing.T) string {
 	t.Helper()
+	if sharedTestBinErr != nil {
+		t.Fatalf("build keel binary failed: %v", sharedTestBinErr)
+	}
+	if sharedTestBin != "" {
+		return sharedTestBin
+	}
 	binName := "keel"
 	if runtime.GOOS == "windows" {
 		binName = "keel.exe"
@@ -88,6 +120,7 @@ func TestHealthURLAndHelpers(t *testing.T) {
 }
 
 func TestCLIWorkflowAndMCPStdio(t *testing.T) {
+	defer auth.SetPBKDF2IterationsForTest(1000)()
 	bin := buildTestBinary(t)
 	dataDir := filepath.Join(t.TempDir(), "data")
 

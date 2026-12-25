@@ -15,59 +15,111 @@ import {
   formatTime,
   cronHumanize,
   badgeForStatus,
+  prefersReducedMotion,
 } from '../core/dom.js';
 import { syncTabParam } from '../core/router.js';
 import { renderDiff, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
-import { cardHead, emptyState } from '../core/widgets.js';
+import { cardHead, emptyState, createOverflowMenu } from '../core/widgets.js';
+
+function playTabEnter(node) {
+  if (!node || prefersReducedMotion()) return;
+  node.classList.remove('view-enter');
+  void node.offsetWidth;
+  node.classList.add('view-enter');
+  node.addEventListener('animationend', () => node.classList.remove('view-enter'), { once: true });
+}
 
 export async function mount(el, ctx) {
   const t = ctx.t;
   const validTabs = ['cron', 'backups', 'revisions'];
   let tab = validTabs.includes(ctx.route.params?.tab) ? ctx.route.params.tab : 'cron';
+  let tabGen = 0;
 
-  const switchTab = (nextTab) => {
-    tab = validTabs.includes(nextTab) ? nextTab : 'cron';
-    syncTabParam(tab);
-    render();
-  };
+  const tabDefs = [
+    { id: 'cron', label: t('tabCron'), icon: 'automation' },
+    { id: 'backups', label: t('tabBackups'), icon: 'backups' },
+    { id: 'revisions', label: t('tabRevisions'), icon: 'gitBranch' },
+  ];
 
-  const render = async () => {
-    const headerCTA = tab === 'cron'
+  el.innerHTML = `
+    <header class="page-header">
+      <div>
+        <h1 class="page-title">${esc(t('nav_automation'))}</h1>
+        <p class="page-subtitle">${esc(t('pageSub_automation'))}</p>
+      </div>
+      <div class="page-actions" id="auto-header-actions"></div>
+    </header>
+    <div class="tabs-underline" id="auto-tabs" role="tablist">
+      ${tabDefs.map((d) => `<button type="button" class="tab-btn${d.id === tab ? ' active' : ''}" data-tab="${esc(d.id)}" role="tab" aria-selected="${d.id === tab ? 'true' : 'false'}">${icon(d.icon, 14)}<span>${esc(d.label)}</span></button>`).join('')}
+    </div>
+    <div id="auto-body"></div>
+  `;
+
+  const headerActions = el.querySelector('#auto-header-actions');
+  const tabsEl = el.querySelector('#auto-tabs');
+  const body = el.querySelector('#auto-body');
+  const headerHandlers = { newCron: null, runBackup: null };
+
+  headerActions?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.id === 'cr-new-hdr') headerHandlers.newCron?.();
+    else if (btn.id === 'bk-run-hdr') headerHandlers.runBackup?.(btn);
+  });
+
+  const syncHeaderAndTabs = () => {
+    tabsEl?.querySelectorAll('.tab-btn').forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    if (!headerActions) return;
+    headerActions.innerHTML = tab === 'cron'
       ? `<button type="button" class="btn btn-primary btn-sm" id="cr-new-hdr">${icon('plus', 13)}<span>${esc(t('common.create'))}</span></button>`
       : tab === 'backups'
         ? `<button type="button" class="btn btn-primary btn-sm" id="bk-run-hdr">${icon('play', 13)}<span>${esc(t('runNow'))}</span></button>`
         : '';
-
-    const tabDefs = [
-      { id: 'cron', label: t('tabCron'), icon: 'automation' },
-      { id: 'backups', label: t('tabBackups'), icon: 'backups' },
-      { id: 'revisions', label: t('tabRevisions'), icon: 'gitBranch' },
-    ];
-
-    el.innerHTML = `
-      <header class="page-header">
-        <div>
-          <h1 class="page-title">${esc(t('nav_automation'))}</h1>
-          <p class="page-subtitle">${esc(t('pageSub_automation'))}</p>
-        </div>
-        <div class="page-actions">${headerCTA}</div>
-      </header>
-      <div class="tabs tabs-underline" id="auto-tabs" role="tablist">
-        ${tabDefs.map((d) => `<button type="button" class="tab-btn${d.id === tab ? ' active' : ''}" data-tab="${esc(d.id)}" role="tab" aria-selected="${d.id === tab ? 'true' : 'false'}">${icon(d.icon, 14)}<span>${esc(d.label)}</span></button>`).join('')}
-      </div>
-      <div id="auto-body"></div>
-    `;
-    el.querySelectorAll('#auto-tabs .tab-btn').forEach((b) =>
-      b.addEventListener('click', () => switchTab(b.dataset.tab))
-    );
-    const body = el.querySelector('#auto-body');
-    if (tab === 'backups') await renderBackups(body, ctx, render, el);
-    else if (tab === 'revisions') await renderRevisions(body, ctx, render);
-    else await renderCron(body, ctx, render, el);
   };
 
-  await render();
+  let activeMenus = [];
+  const clearMenus = () => {
+    for (const m of activeMenus) m.destroy?.();
+    activeMenus = [];
+  };
+  const trackMenu = (m) => {
+    activeMenus.push(m);
+    return m;
+  };
+  ctx.scope.onCleanup(clearMenus);
+
+  const renderTab = async ({ animate = false } = {}) => {
+    const myGen = ++tabGen;
+    const isStale = () => myGen !== tabGen || ctx.scope.signal.aborted;
+    clearMenus();
+    headerHandlers.newCron = null;
+    headerHandlers.runBackup = null;
+    syncHeaderAndTabs();
+
+    const reload = () => renderTab({ animate: false });
+    if (tab === 'backups') await renderBackups(body, ctx, reload, headerHandlers, isStale, trackMenu);
+    else if (tab === 'revisions') await renderRevisions(body, ctx, reload, isStale);
+    else await renderCron(body, ctx, reload, headerHandlers, isStale, trackMenu);
+
+    if (!isStale() && animate) playTabEnter(body);
+  };
+
+  tabsEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.tab-btn[data-tab]');
+    if (!btn) return;
+    const nextTab = validTabs.includes(btn.dataset.tab) ? btn.dataset.tab : 'cron';
+    if (nextTab === tab) return;
+    tab = nextTab;
+    syncTabParam(tab);
+    renderTab({ animate: true });
+  });
+
+  await renderTab({ animate: false });
 }
 
 // Keep legacy canonical array exported for web/tests/ui-helpers.test.mjs contract check.
@@ -173,9 +225,10 @@ function taskTypeBadge(task, t) {
   return `<span class="badge${tone ? ` ${tone}` : ''}" title="${esc(task?.task_type || tt)}">${esc(uiTaskLabel(tt, t))}</span>`;
 }
 
-async function renderCron(body, ctx, reload, pageEl) {
+async function renderCron(body, ctx, reload, headerHandlers, isStale = () => false, trackMenu = (m) => m) {
   const t = ctx.t;
   const tasks = asArray(await keelAPI.schedules(ctx.scope.signal));
+  if (isStale()) return;
 
   const openScheduleModal = async (existing = null) => {
     const isEdit = Boolean(existing?.id);
@@ -349,10 +402,9 @@ async function renderCron(body, ctx, reload, pageEl) {
   };
 
   body.innerHTML = `<div class="card">
-    ${cardHead({
-      title: t('tabCron'),
-      actionsHTML: `<span class="text-xs subtle">${esc(t('common.totalItems', { total: tasks.length }))}</span>`,
-    })}
+    <div class="card-head">
+      <span class="text-xs subtle">${esc(t('common.totalItems', { total: tasks.length }))}</span>
+    </div>
     <div class="table-wrap is-cards">
       <table class="responsive-table">
         <thead><tr>
@@ -374,7 +426,7 @@ async function renderCron(body, ctx, reload, pageEl) {
                 })}</td></tr>`
               : tasks
                   .map(
-                    (tk) => `<tr>
+                    (tk, idx) => `<tr>
                       <td class="col-primary fw-500">${esc(tk.name)}${tk.enabled === false ? ` ${badgeForStatus('disabled')}` : ''}</td>
                       <td data-label="${esc(t('cronColType'))}">${taskTypeBadge(tk, t)}</td>
                       <td data-label="${esc(t('cronColSchedule'))}"><div class="mono text-xs">${esc(tk.cron_expr)}</div><div class="text-xs subtle">${esc(cronHumanize(tk.cron_expr, ctx.lang()))}</div></td>
@@ -384,8 +436,7 @@ async function renderCron(body, ctx, reload, pageEl) {
                       <td class="col-actions"><div class="table-actions">
                         <button type="button" class="btn btn-sm" data-cr-run="${esc(tk.id)}">${esc(t('runNow'))}</button>
                         <button type="button" class="btn btn-sm" data-cr-edit="${esc(tk.id)}">${esc(t('common.edit'))}</button>
-                        <button type="button" class="btn btn-sm btn-ghost" data-cr-hist="${esc(tk.id)}" data-cr-name="${esc(tk.name)}">${esc(t('cronHistory'))}</button>
-                        <button type="button" class="btn btn-sm btn-danger" data-cr-del="${esc(tk.id)}" data-cr-name="${esc(tk.name)}">${esc(t('common.delete'))}</button>
+                        <span data-cr-more="${idx}"></span>
                       </div></td>
                     </tr>`
                   )
@@ -396,7 +447,7 @@ async function renderCron(body, ctx, reload, pageEl) {
     </div>
   </div>`;
 
-  pageEl?.querySelector('#cr-new-hdr')?.addEventListener('click', () => { openScheduleModal(null); });
+  if (headerHandlers) headerHandlers.newCron = () => { openScheduleModal(null); };
   body.querySelector('#cr-empty-add')?.addEventListener('click', () => { openScheduleModal(null); });
   body.querySelectorAll('[data-cr-edit]').forEach((b) =>
     b.addEventListener('click', () => {
@@ -410,52 +461,73 @@ async function renderCron(body, ctx, reload, pageEl) {
       withBusy(b, async () => {
         try {
           const res = await keelAPI.runSchedule(b.dataset.crRun);
-          toast(res?.output || t('common.connected'), 'ok');
+          toast(res?.output || t('cron.runTriggered'), 'ok');
           reload();
         } catch (err) { toast(err.message, 'error'); }
       })
     )
   );
 
-  body.querySelectorAll('[data-cr-hist]').forEach((b) =>
-    b.addEventListener('click', () =>
-      withBusy(b, async () => {
-        try {
-          const runs = asArray(await keelAPI.scheduleRuns(b.dataset.crHist, 30));
-          openDrawer({
-            title: `${t('cronHistory')}: ${b.dataset.crName}`,
-            size: 'lg',
-            bodyHTML:
-              runs.length === 0
-                ? emptyState({ iconName: 'automation', title: t('common.noData') })
-                : `<div class="stack-v">${runs
-                    .map(
-                      (r) => `<div class="card"><div class="card-head"><div class="row">${badgeForStatus(r.status || (r.exit_code === 0 ? 'ok' : 'error'))}<span class="num text-xs">${esc(formatTime(r.started_at || r.timestamp, ctx.lang()))}</span><span class="badge mono">${esc(r.duration_ms || 0)}ms</span></div></div><div class="card-body"><pre class="code-block">${esc(r.output || r.stdout || r.stderr || '-')}</pre></div></div>`
-                    )
-                    .join('')}</div>`,
-          });
-        } catch (err) { toast(err.message, 'error'); }
-      })
-    )
-  );
+  const openScheduleHistory = (taskID, taskName, busyEl) =>
+    withBusy(busyEl, async () => {
+      try {
+        const runs = asArray(await keelAPI.scheduleRuns(taskID, 30));
+        openDrawer({
+          title: `${t('cronHistory')}: ${taskName}`,
+          size: 'lg',
+          bodyHTML:
+            runs.length === 0
+              ? emptyState({ iconName: 'automation', title: t('common.noData') })
+              : `<div class="stack-v">${runs
+                  .map(
+                    (r) => `<div class="card"><div class="card-head"><div class="row">${badgeForStatus(r.status || (r.exit_code === 0 ? 'ok' : 'error'))}<span class="num text-xs">${esc(formatTime(r.started_at || r.timestamp, ctx.lang()))}</span><span class="badge mono">${esc(r.duration_ms || 0)}ms</span></div></div><div class="card-body"><pre class="code-block">${esc(r.output || r.stdout || r.stderr || '-')}</pre></div></div>`
+                  )
+                  .join('')}</div>`,
+        });
+      } catch (err) { toast(err.message, 'error'); }
+    });
 
-  body.querySelectorAll('[data-cr-del]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      const ok = await confirmDialog({
-        title: t('confirmDeleteTitle', { name: b.dataset.crName }),
-        message: t('confirmDeleteIrreversible'),
-        danger: true,
-      });
-      if (!ok) return;
-      withBusy(b, async () => {
-        try {
-          await keelAPI.deleteSchedule(b.dataset.crDel);
-          toast(t('common.deleted'), 'ok');
-          reload();
-        } catch (err) { toast(err.message, 'error'); }
-      });
-    })
-  );
+  const deleteScheduleTask = async (taskID, taskName, busyEl) => {
+    const ok = await confirmDialog({
+      title: t('confirmDeleteTitle', { name: taskName }),
+      message: t('confirmDeleteIrreversible'),
+      danger: true,
+    });
+    if (!ok) return;
+    withBusy(busyEl, async () => {
+      try {
+        await keelAPI.deleteSchedule(taskID);
+        toast(t('common.deleted'), 'ok');
+        reload();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  };
+
+  tasks.forEach((tk, idx) => {
+    const slot = body.querySelector(`[data-cr-more="${idx}"]`);
+    if (!slot) return;
+    const menu = createOverflowMenu(
+      [
+        {
+          label: t('cronHistory'),
+          icon: 'activity',
+          dataset: { crHist: tk.id, crName: tk.name },
+          onClick: () => openScheduleHistory(tk.id, tk.name, menu.querySelector('.overflow-trigger')),
+        },
+        { divider: true },
+        {
+          label: t('common.delete'),
+          icon: 'trash',
+          danger: true,
+          dataset: { crDel: tk.id, crName: tk.name },
+          onClick: () => deleteScheduleTask(tk.id, tk.name, menu.querySelector('.overflow-trigger')),
+        },
+      ],
+      { label: t('common.moreActions'), align: 'right' }
+    );
+    trackMenu(menu);
+    slot.replaceWith(menu);
+  });
 }
 
 function renderS3ObjectsTable(objects, lang, t) {
@@ -511,7 +583,7 @@ function buildPolicyRowHTML(p, idx, t) {
   </div>`;
 }
 
-async function renderBackups(body, ctx, reload, pageEl) {
+async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => false, trackMenu = (m) => m) {
   const t = ctx.t;
   const [archivesResp, policiesResp, s3Resp, settingsResp] = await Promise.all([
     keelAPI.backupArchives(ctx.scope.signal),
@@ -519,6 +591,7 @@ async function renderBackups(body, ctx, reload, pageEl) {
     api('/api/v1/backups/s3', { signal: ctx.scope.signal }).catch(() => ({ config: {}, has_secret: false })),
     keelAPI.settings(ctx.scope.signal).catch(() => ({})),
   ]);
+  if (isStale()) return;
   const archives = asArray(archivesResp);
   const policies = asArray(policiesResp);
   const s3Cfg = s3Resp?.config || {};
@@ -528,6 +601,7 @@ async function renderBackups(body, ctx, reload, pageEl) {
   let s3Objects = [];
   if (s3Ready) {
     const objResp = await api('/api/v1/backups/s3/objects', { signal: ctx.scope.signal }).catch(() => ({ objects: [] }));
+    if (isStale()) return;
     s3Objects = asArray(objResp?.objects);
   }
 
@@ -560,21 +634,23 @@ async function renderBackups(body, ctx, reload, pageEl) {
           <tbody>
             ${
               archives.length === 0
-                ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'backups', title: t('backupEmpty') })}</td></tr>`
+                ? `<tr><td colspan="6" class="empty-cell">${emptyState({
+                    iconName: 'backups',
+                    title: t('backupEmpty'),
+                    actionHTML: `<button type="button" class="btn btn-primary btn-sm" id="bk-empty-run">${icon('play', 13)}<span>${esc(t('runNow'))}</span></button>`,
+                  })}</td></tr>`
                 : archives
                     .map(
-                      (a) => `<tr>
+                      (a, idx) => `<tr>
                         <td class="col-primary mono text-xs">${esc(a.filename)}</td>
                         <td class="num text-xs nowrap" data-label="${esc(t('common.size'))}">${esc(formatBytes(a.size_bytes))}</td>
                         <td data-label="${esc(t('common.type'))}">${a.encrypted ? '<span class="badge ok">AES-256-GCM</span>' : `<span class="badge">${esc(t('common.none'))}</span>`}</td>
                         <td class="mono text-xs" data-label="SHA-256">${esc(String(a.sha256 || '').slice(0, 12))}</td>
                         <td class="num text-xs nowrap" data-label="${esc(t('common.time'))}">${esc(formatTime(a.created_at, ctx.lang()))}</td>
                         <td class="col-actions"><div class="table-actions">
-                          <button type="button" class="btn btn-sm" data-s3-upload="${esc(a.filename)}"${s3Ready ? '' : ` disabled title="${esc(t('s3.disabledHint'))}"`}>${esc(t('s3.upload'))}</button>
-                          <button type="button" class="btn btn-sm" data-verify="${esc(a.id)}">${esc(t('common.verify'))}</button>
-                          <button type="button" class="btn btn-sm" data-restore="${esc(a.id)}">${esc(t('s3.restore'))}</button>
                           <button type="button" class="btn btn-sm" data-dl-bk="${esc(a.id)}" data-bk-name="${esc(a.filename)}">${esc(t('common.download'))}</button>
-                          <button type="button" class="btn btn-sm btn-danger" data-del-bk="${esc(a.id)}" data-bk-name="${esc(a.filename)}">${esc(t('common.delete'))}</button>
+                          <button type="button" class="btn btn-sm" data-restore="${esc(a.id)}">${esc(t('s3.restore'))}</button>
+                          <span data-bk-more="${idx}"></span>
                         </div></td>
                       </tr>`
                     )
@@ -779,18 +855,6 @@ async function renderBackups(body, ctx, reload, pageEl) {
     });
   });
 
-  body.querySelectorAll('[data-s3-upload]').forEach((b) =>
-    b.addEventListener('click', () =>
-      withBusy(b, async () => {
-        try {
-          await api('/api/v1/backups/s3/upload', { method: 'POST', body: { name: b.dataset.s3Upload } });
-          toast(t('s3.uploaded', { name: b.dataset.s3Upload }), 'ok');
-          await refreshS3Objects();
-        } catch (err) { toast(err.message, 'error'); }
-      })
-    )
-  );
-
   const runBackupNow = (btn) =>
     withBusy(btn, async () => {
       try {
@@ -799,7 +863,8 @@ async function renderBackups(body, ctx, reload, pageEl) {
         reload();
       } catch (err) { toast(err.message, 'error'); }
     });
-  pageEl?.querySelector('#bk-run-hdr')?.addEventListener('click', (e) => runBackupNow(e.currentTarget));
+  if (headerHandlers) headerHandlers.runBackup = (btn) => runBackupNow(btn);
+  body.querySelector('#bk-empty-run')?.addEventListener('click', (e) => runBackupNow(e.currentTarget));
 
   body.querySelectorAll('[data-dl-bk]').forEach((b) =>
     b.addEventListener('click', () =>
@@ -810,17 +875,6 @@ async function renderBackups(body, ctx, reload, pageEl) {
             b.dataset.bkName || 'backup.tar.gz',
             { signal: ctx.scope.signal }
           );
-        } catch (err) { toast(err.message, 'error'); }
-      })
-    )
-  );
-
-  body.querySelectorAll('[data-verify]').forEach((b) =>
-    b.addEventListener('click', () =>
-      withBusy(b, async () => {
-        try {
-          const res = await keelAPI.verifyBackup(b.dataset.verify, body.querySelector('#bk-pass').value);
-          toast(res.message, res.valid ? 'ok' : 'error');
         } catch (err) { toast(err.message, 'error'); }
       })
     )
@@ -851,26 +905,89 @@ async function renderBackups(body, ctx, reload, pageEl) {
     )
   );
 
-  body.querySelectorAll('[data-del-bk]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      const ok = await confirmDialog({
-        title: t('confirmDeleteTitle', { name: b.dataset.bkName }),
-        message: t('confirmDeleteIrreversible'),
-        danger: true,
-      });
-      if (!ok) return;
-      withBusy(b, async () => {
-        try {
-          await keelAPI.deleteBackup(b.dataset.delBk);
-          toast(t('common.deleted'), 'ok');
-          reload();
-        } catch (err) { toast(err.message, 'error'); }
-      });
-    })
-  );
+  const verifyArchive = (archiveID, busyEl) =>
+    withBusy(busyEl, async () => {
+      try {
+        const res = await keelAPI.verifyBackup(archiveID, body.querySelector('#bk-pass').value);
+        toast(res.message, res.valid ? 'ok' : 'error');
+      } catch (err) { toast(err.message, 'error'); }
+    });
+
+  const uploadArchiveS3 = (filename, busyEl) =>
+    withBusy(busyEl, async () => {
+      try {
+        await api('/api/v1/backups/s3/upload', { method: 'POST', body: { name: filename } });
+        toast(t('s3.uploaded', { name: filename }), 'ok');
+        await refreshS3Objects();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+
+  const deleteArchive = async (archiveID, filename, busyEl) => {
+    const ok = await confirmDialog({
+      title: t('confirmDeleteTitle', { name: filename }),
+      message: t('confirmDeleteIrreversible'),
+      danger: true,
+    });
+    if (!ok) return;
+    withBusy(busyEl, async () => {
+      try {
+        await keelAPI.deleteBackup(archiveID);
+        toast(t('common.deleted'), 'ok');
+        reload();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  };
+
+  archives.forEach((a, idx) => {
+    const slot = body.querySelector(`[data-bk-more="${idx}"]`);
+    if (!slot) return;
+    const menu = createOverflowMenu(
+      [
+        {
+          label: t('common.verify'),
+          icon: 'checkCircle',
+          dataset: { verify: a.id },
+          onClick: () => verifyArchive(a.id, menu.querySelector('.overflow-trigger')),
+        },
+        {
+          label: t('s3.upload'),
+          icon: 'upload',
+          disabled: !s3Ready,
+          title: s3Ready ? '' : t('s3.disabledHint'),
+          dataset: { s3Upload: a.filename },
+          onClick: () => uploadArchiveS3(a.filename, menu.querySelector('.overflow-trigger')),
+        },
+        { divider: true },
+        {
+          label: t('common.delete'),
+          icon: 'trash',
+          danger: true,
+          dataset: { delBk: a.id, bkName: a.filename },
+          onClick: () => deleteArchive(a.id, a.filename, menu.querySelector('.overflow-trigger')),
+        },
+      ],
+      { label: t('common.moreActions'), align: 'right' }
+    );
+    trackMenu(menu);
+    slot.replaceWith(menu);
+  });
 
   body.querySelector('#bk-pol-edit')?.addEventListener('click', () => {
     const draft = policies.map((p) => ({ ...p }));
+    let rawDirty = false;
+
+    const collectPolicies = (listEl) =>
+      [...listEl.querySelectorAll('[data-pol-row]')].map((row) => ({
+        id: draft[Number(row.dataset.polRow)]?.id || '',
+        name: row.querySelector('[data-pol-k="name"]').value.trim(),
+        target: row.querySelector('[data-pol-k="target"]').value.trim() || 'all',
+        schedule_cron: row.querySelector('[data-pol-k="schedule_cron"]').value.trim(),
+        retention_count: Number(row.querySelector('[data-pol-k="retention_count"]').value) || 7,
+        include_paths: row.querySelector('[data-pol-k="include_paths"]').value.split(',').map((s) => s.trim()).filter(Boolean),
+        encrypt: Boolean(row.querySelector('[data-pol-k="encrypt"]').checked),
+        enabled: Boolean(row.querySelector('[data-pol-k="enabled"]').checked),
+      }));
+
     formModal({
       title: t('backupPoliciesTitle', { n: draft.length }),
       drawer: true,
@@ -890,51 +1007,59 @@ async function renderBackups(body, ctx, reload, pageEl) {
       onOpen: ({ form }) => {
         const listEl = form.querySelector('#pol-list');
         const jsonEl = form.querySelector('#pol-json');
-        const collectRows = () => [...listEl.querySelectorAll('[data-pol-row]')].map((row) => ({
-          id: draft[Number(row.dataset.polRow)]?.id || '',
-          name: row.querySelector('[data-pol-k="name"]').value.trim(),
-          target: row.querySelector('[data-pol-k="target"]').value.trim() || 'all',
-          schedule_cron: row.querySelector('[data-pol-k="schedule_cron"]').value.trim(),
-          retention_count: Number(row.querySelector('[data-pol-k="retention_count"]').value) || 7,
-          include_paths: row.querySelector('[data-pol-k="include_paths"]').value.split(',').map((s) => s.trim()).filter(Boolean),
-          encrypt: Boolean(row.querySelector('[data-pol-k="encrypt"]').checked),
-          enabled: Boolean(row.querySelector('[data-pol-k="enabled"]').checked),
-        }));
-        const bindRemoves = () => {
-          listEl.querySelectorAll('[data-pol-rm]').forEach((rb) =>
-            rb.addEventListener('click', () => {
-              rb.closest('[data-pol-row]')?.remove();
-              if (jsonEl) jsonEl.value = JSON.stringify(collectRows(), null, 2);
-            })
-          );
+        const rawDetails = form.querySelector('details');
+
+        const syncJsonFromForm = () => {
+          if (jsonEl) jsonEl.value = JSON.stringify(collectPolicies(listEl), null, 2);
+          rawDirty = false;
         };
-        bindRemoves();
+
+        listEl?.addEventListener('click', (e) => {
+          const rmBtn = e.target.closest('[data-pol-rm]');
+          if (!rmBtn) return;
+          rmBtn.closest('[data-pol-row]')?.remove();
+          syncJsonFromForm();
+        });
+        listEl?.addEventListener('input', syncJsonFromForm);
+        listEl?.addEventListener('change', syncJsonFromForm);
+
+        jsonEl?.addEventListener('input', () => {
+          rawDirty = true;
+        });
+        rawDetails?.addEventListener('toggle', () => {
+          if (rawDetails.open && !rawDirty && jsonEl) {
+            jsonEl.value = JSON.stringify(collectPolicies(listEl), null, 2);
+          }
+        });
+
         form.querySelector('#pol-add')?.addEventListener('click', () => {
           const next = { name: '', target: 'all', schedule_cron: '0 3 * * *', include_paths: ['sites', 'stacks', 'services'], retention_count: 7, encrypt: false, enabled: true };
           const idx = draft.length;
           draft.push(next);
-          listEl.insertAdjacentHTML('beforeend', buildPolicyRowHTML(next, idx, t));
-          bindRemoves();
-          if (jsonEl) jsonEl.value = JSON.stringify(collectRows(), null, 2);
+          const tpl = document.createElement('template');
+          tpl.innerHTML = buildPolicyRowHTML(next, idx, t);
+          listEl.appendChild(tpl.content);
+          syncJsonFromForm();
         });
       },
-      onSubmit: async ({ form }) => {
+      onSubmit: async ({ form, setFieldError }) => {
         const listEl = form.querySelector('#pol-list');
-        const rawDetails = form.querySelector('details');
+        const jsonEl = form.querySelector('#pol-json');
         let payload;
-        if (rawDetails?.open) {
-          payload = JSON.parse(form.querySelector('#pol-json').value);
+        if (rawDirty) {
+          try {
+            const parsed = JSON.parse(jsonEl.value);
+            if (!Array.isArray(parsed)) {
+              setFieldError(jsonEl, t('common.error'));
+              return false;
+            }
+            payload = parsed;
+          } catch (err) {
+            setFieldError(jsonEl, err?.message || t('common.error'));
+            return false;
+          }
         } else {
-          payload = [...listEl.querySelectorAll('[data-pol-row]')].map((row) => ({
-            id: draft[Number(row.dataset.polRow)]?.id || '',
-            name: row.querySelector('[data-pol-k="name"]').value.trim(),
-            target: row.querySelector('[data-pol-k="target"]').value.trim() || 'all',
-            schedule_cron: row.querySelector('[data-pol-k="schedule_cron"]').value.trim(),
-            retention_count: Number(row.querySelector('[data-pol-k="retention_count"]').value) || 7,
-            include_paths: row.querySelector('[data-pol-k="include_paths"]').value.split(',').map((s) => s.trim()).filter(Boolean),
-            encrypt: Boolean(row.querySelector('[data-pol-k="encrypt"]').checked),
-            enabled: Boolean(row.querySelector('[data-pol-k="enabled"]').checked),
-          }));
+          payload = collectPolicies(listEl);
         }
         await keelAPI.saveBackupPolicies(payload);
         toast(t('common.saved'), 'ok');
@@ -945,10 +1070,11 @@ async function renderBackups(body, ctx, reload, pageEl) {
   });
 }
 
-async function renderRevisions(body, ctx, reload) {
+async function renderRevisions(body, ctx, reload, isStale = () => false) {
   const t = ctx.t;
   const target = ctx.route.params?.target || '';
   const list = asArray(await keelAPI.revisions(target, 60, ctx.scope.signal));
+  if (isStale()) return;
 
   body.innerHTML = `<div class="card">
     ${cardHead({

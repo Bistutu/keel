@@ -1,10 +1,10 @@
 // View 1: Overview — De-boxed tabbed hub (Overview | Processes | Service Map | Probes)
-// with in-place SVG chart updates, host readiness checklist, and full uptime probe management.
+// with in-place SVG chart updates, compact host readiness strip, and full uptime probe management.
 
 import { keelAPI, api } from '../api.js';
 import { tp } from '../i18n.js';
 import { createViewScope } from '../core/store.js';
-import { OVERVIEW_TABS, syncTabParam } from '../core/router.js';
+import { OVERVIEW_TABS, syncTabParam, parseRoute } from '../core/router.js';
 import {
   esc,
   asArray,
@@ -14,11 +14,11 @@ import {
   formatTime,
   badgeForStatus,
   withBusy,
-  copyBtn,
   openDrawer,
   formModal,
   confirmDialog,
   toast,
+  prefersReducedMotion,
 } from '../core/dom.js';
 import { icon } from '../icons.js';
 import {
@@ -28,7 +28,13 @@ import {
   mountAreaChart,
   renderTimeRangeSelector,
 } from '../core/charts.js';
-import { cardHead, attentionText, emptyState } from '../core/widgets.js';
+import {
+  cardHead,
+  attentionText,
+  emptyState,
+  createOverflowMenu,
+  mountDoctorStrip,
+} from '../core/widgets.js';
 
 const LIVE_KEY = 'keel_live_interval';
 const INTERVAL_OPTS = [
@@ -37,27 +43,6 @@ const INTERVAL_OPTS = [
   { val: '10000', label: '10s' },
   { val: '0', labelKey: 'liveIntervalOff' },
 ];
-
-const DOCTOR_LABEL_MAP = {
-  proxy: 'doctor.check_proxy',
-  certbot: 'doctor.check_certbot',
-  docker: 'doctor.check_docker',
-  docker_compose: 'doctor.check_docker_compose',
-  git: 'doctor.check_git',
-  systemctl: 'doctor.check_systemctl',
-  firewall: 'doctor.check_firewall',
-  'fail2ban-client': 'doctor.check_fail2ban',
-  fail2ban: 'doctor.check_fail2ban',
-  db_clis: 'doctor.check_db_cli',
-  db_cli: 'doctor.check_db_cli',
-  allow_shell: 'doctor.check_allow_shell',
-  backup_passphrase_set: 'doctor.check_backup_passphrase',
-  backup_passphrase: 'doctor.check_backup_passphrase',
-  alert_channel_count: 'doctor.check_alert_channels',
-  alert_channels: 'doctor.check_alert_channels',
-  s3_enabled: 'doctor.check_s3',
-  s3: 'doctor.check_s3',
-};
 
 const TAB_LABEL_KEYS = {
   overview: 'overviewTabOverview',
@@ -107,15 +92,22 @@ export async function mount(el, ctx) {
   let lastSnapMs = 0;
   let lastHist = [];
   let lastMetrics = { cpu: '', mem: '', disk: '', ss: '' };
+  let lastCapsHTML = '';
+  let lastAttHTML = '';
+  let lastTopoHTML = '';
+  let lastAuditHTML = '';
   let chartSync = null;
   let chartHandles = [];
   let chartsMounted = false;
   let overviewPoller = null;
   let probesPoller = null;
+  let ageTimer = null;
   let childScope = null;
   let doctorData = null;
   let doctorExpanded = false;
   let probeList = [];
+  let probeMenus = [];
+  let autoProbeHandled = false;
 
   const disposeChild = () => {
     if (childScope) {
@@ -128,7 +120,19 @@ export async function mount(el, ctx) {
     chartsMounted = false;
     chartSync = null;
   };
+  const clearProbeMenus = () => {
+    while (probeMenus.length) {
+      try { probeMenus.pop()?.destroy?.(); } catch { /* ignore */ }
+    }
+  };
+  const stopAgeTimer = () => {
+    if (ageTimer !== null) {
+      clearInterval(ageTimer);
+      ageTimer = null;
+    }
+  };
   const stopPollers = () => {
+    stopAgeTimer();
     if (overviewPoller) { overviewPoller.stop(); overviewPoller = null; }
     if (probesPoller) { probesPoller.stop(); probesPoller = null; }
   };
@@ -136,10 +140,12 @@ export async function mount(el, ctx) {
   ctx.scope.onCleanup(() => {
     stopPollers();
     clearCharts();
+    clearProbeMenus();
     disposeChild();
   });
 
   const updateAge = () => {
+    if (activeTab !== 'overview') return;
     if (typeof document !== 'undefined' && document.hidden) return;
     const ageEl = el.querySelector('#ov-age');
     const sec = Math.max(0, Math.floor((Date.now() - lastUpdatedMs) / 1000));
@@ -147,19 +153,30 @@ export async function mount(el, ctx) {
     const staleBanner = el.querySelector('#ov-stale-msg');
     if (staleBanner) staleBanner.textContent = `${t('common.disconnected')} · ${t('common.staleData', { age: t('liveUpdated', { n: sec }) })}`;
   };
-  const ageTimer = setInterval(updateAge, 1000);
+  const startAgeTimer = () => {
+    stopAgeTimer();
+    if (ctx.scope.signal.aborted) return;
+    if (activeTab === 'overview') {
+      ageTimer = setInterval(updateAge, 1000);
+    }
+  };
   if (typeof document !== 'undefined') ctx.scope.addListener(document, 'visibilitychange', updateAge);
-  ctx.scope.onCleanup(() => clearInterval(ageTimer));
 
   const bindGo = (scopeEl) => {
     scopeEl.querySelectorAll('[data-go]').forEach((b) =>
       b.addEventListener('click', () => {
-        const raw = b.dataset.go;
-        const [v, q] = String(raw || '').split('?');
-        const params = q ? Object.fromEntries(new URLSearchParams(q)) : {};
-        ctx.navigate(v.replace(/^#\/?/, ''), { params });
+        const parsed = parseRoute(b.dataset.go || '#/overview');
+        ctx.navigate(parsed.view, { id: parsed.id, params: parsed.params });
       })
     );
+  };
+
+  const playTabEnter = (body) => {
+    if (!body || prefersReducedMotion()) return;
+    body.classList.remove('view-enter');
+    void body.offsetWidth;
+    body.classList.add('view-enter');
+    body.addEventListener('animationend', () => body.classList.remove('view-enter'), { once: true });
   };
 
   const tickValue = (valEl, nextText, key) => {
@@ -181,6 +198,7 @@ export async function mount(el, ctx) {
 
   const restartOverviewPoller = () => {
     if (overviewPoller) { overviewPoller.stop(); overviewPoller = null; }
+    if (ctx.scope.signal.aborted) return;
     if (activeTab === 'overview' && intervalMs > 0) {
       overviewPoller = ctx.scope.poll((signal) => {
         if (ctx.isEventsLive?.()) {
@@ -193,7 +211,7 @@ export async function mount(el, ctx) {
   };
 
   const applyLiveMetric = (m) => {
-    if (!m || activeTab !== 'overview') return;
+    if (!m || activeTab !== 'overview' || intervalMs === 0) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     const measuredWidths = chartsMounted && chartHandles.length > 0 && (range === '1m' || range === '10m')
       ? chartHandles.map((h) => (typeof h.measure === 'function' ? h.measure() : null))
@@ -274,6 +292,7 @@ export async function mount(el, ctx) {
 
   const restartProbesPoller = () => {
     if (probesPoller) { probesPoller.stop(); probesPoller = null; }
+    if (ctx.scope.signal.aborted) return;
     if (activeTab === 'probes') {
       probesPoller = ctx.scope.poll((signal) => loadProbes(signal), 10000);
     }
@@ -281,17 +300,17 @@ export async function mount(el, ctx) {
 
   const renderHeaderShell = () => {
     el.innerHTML = `
-      <div class="page-header">
+      <header class="page-header">
         <div>
-          <h2 class="page-title">${esc(t('nav_overview'))}</h2>
-          <div class="page-subtitle">${esc(t('pageSub_overview'))}</div>
+          <h1 class="page-title">${esc(t('nav_overview'))}</h1>
+          <p class="page-subtitle">${esc(t('pageSub_overview'))}</p>
         </div>
         <div class="page-actions">
           <button type="button" class="btn btn-primary btn-sm" data-go="sites?action=new">${icon('plus', 13)}<span>${esc(t('quickNewSite'))}</span></button>
           <button type="button" class="btn btn-sm" data-go="apps">${icon('apps', 13)}<span>${esc(t('quickAppStore'))}</span></button>
           <button type="button" class="btn btn-sm" data-go="plans?tab=mcp">${icon('plans', 13)}<span>${esc(t('quickMCP'))}</span></button>
         </div>
-      </div>
+      </header>
 
       <div class="tabs-underline" role="tablist" id="ov-tabs">
         ${OVERVIEW_TABS.map(
@@ -319,58 +338,23 @@ export async function mount(el, ctx) {
     });
     stopPollers();
     clearCharts();
+    clearProbeMenus();
     disposeChild();
-    await mountActiveTab();
+    await mountActiveTab({ animate: true });
   };
 
-  const renderDoctorCard = () => {
-    const host = el.querySelector('#ov-doctor-body');
-    const summaryEl = el.querySelector('#ov-doctor-summary');
-    const toggleBtn = el.querySelector('#ov-doctor-toggle');
-    if (!host) return;
-    const checks = asArray(doctorData?.checks);
-    if (checks.length === 0) {
-      if (summaryEl) summaryEl.textContent = t('doctor.empty');
-      host.innerHTML = `<div class="subtle text-sm">${esc(t('doctor.empty'))}</div>`;
-      return;
-    }
-    const ready = Number(doctorData.ready_count) || checks.filter((c) => c.status === 'ok').length;
-    const total = Number(doctorData.total_count) || checks.length;
-    const allOk = ready === total;
-    if (summaryEl) {
-      summaryEl.textContent = `${t('doctor.readySummary', { ready, total })} · ${t(allOk ? 'doctor.allReady' : 'doctor.needsAttention')}`;
-    }
-    if (toggleBtn) toggleBtn.hidden = false;
-
-    const visibleChecks = doctorExpanded ? checks : checks.filter((c) => c.status !== 'ok');
-    if (allOk && !doctorExpanded) {
-      host.innerHTML = `<div class="row text-sm"><span class="badge ok">${esc(t('doctor.checkOk'))}</span><span class="muted">${esc(t('doctor.allReady'))}</span></div>`;
-      return;
-    }
-
-    host.replaceChildren();
-    const listWrap = document.createElement('div');
-    listWrap.className = 'stack-v';
-    for (const c of visibleChecks) {
-      const row = document.createElement('div');
-      row.className = 'attention-item';
-      const labelKey = DOCTOR_LABEL_MAP[c.name] || '';
-      const checkLabel = labelKey ? t(labelKey) : c.name;
-      const dotCls = c.status === 'ok' ? 'ok' : c.status === 'error' ? 'danger' : 'warn';
-      const badgeText = c.status === 'ok' ? t('doctor.checkOk') : c.status === 'error' ? t('doctor.checkError') : t('doctor.checkWarn');
-      row.innerHTML = `<div class="attention-left">
-        <span class="dot ${dotCls}"></span>
-        <div>
-          <div class="attention-title">${esc(checkLabel)} <span class="badge ${dotCls}">${esc(badgeText)}</span></div>
-          <div class="attention-detail mono text-xs">${esc(c.detail || '')}</div>
-        </div>
-      </div>`;
-      if (c.install_hint) {
-        row.appendChild(copyBtn(() => c.install_hint, t('doctor.copyHint')));
-      }
-      listWrap.appendChild(row);
-    }
-    host.appendChild(listWrap);
+  const renderDoctorSlot = () => {
+    const slot = el.querySelector('#ov-doctor-slot');
+    if (!slot) return;
+    mountDoctorStrip(slot, doctorData, {
+      t,
+      expanded: doctorExpanded,
+      onToggle: (next) => {
+        doctorExpanded = Boolean(next);
+        renderDoctorSlot();
+      },
+      onRecheck: (btn) => withBusy(btn, () => loadDoctor(ctx.scope.signal, true)),
+    });
   };
 
   const loadDoctor = async (signal, fresh = false) => {
@@ -381,10 +365,14 @@ export async function mount(el, ctx) {
     } catch {
       doctorData = null;
     }
-    if (!signal?.aborted) renderDoctorCard();
+    if (!signal?.aborted && activeTab === 'overview') renderDoctorSlot();
   };
 
   const buildOverviewTab = (body) => {
+    lastCapsHTML = '';
+    lastAttHTML = '';
+    lastTopoHTML = '';
+    lastAuditHTML = '';
     body.innerHTML = `
       <div class="auth-warning" id="ov-stale-banner" role="alert" hidden>
         ${icon('alertTriangle', 15)}
@@ -396,7 +384,7 @@ export async function mount(el, ctx) {
       <div class="card">
         <div class="card-head">
           <div>
-            <h3 class="card-title">${esc(t('attentionTitle'))}</h3>
+            <h2 class="card-title">${esc(t('attentionTitle'))}</h2>
             <div class="card-sub" id="ov-node-sub">-</div>
           </div>
           <span class="row gap-xs" id="ov-caps"></span>
@@ -450,19 +438,7 @@ export async function mount(el, ctx) {
         </div>
       </div>
 
-      <div class="card" id="ov-doctor-card">
-        <div class="card-head">
-          <div>
-            <h3 class="card-title">${esc(t('doctor.title'))}</h3>
-            <div class="card-sub" id="ov-doctor-summary">${esc(t('loading'))}</div>
-          </div>
-          <div class="row">
-            <button type="button" class="btn btn-sm btn-ghost" id="ov-doctor-toggle" hidden>${esc(t('common.details'))}</button>
-            <button type="button" class="btn btn-sm" id="ov-doctor-recheck">${icon('refresh', 13)}<span>${esc(t('doctor.runCheck'))}</span></button>
-          </div>
-        </div>
-        <div class="card-body" id="ov-doctor-body"></div>
-      </div>
+      <div id="ov-doctor-slot"></div>
 
       <div class="grid-2">
         <div class="card">
@@ -492,14 +468,8 @@ export async function mount(el, ctx) {
     body.querySelector('#ov-refresh')?.addEventListener('click', (e) =>
       withBusy(e.currentTarget, () => loadOverview(ctx.scope.signal))
     );
-    body.querySelector('#ov-doctor-toggle')?.addEventListener('click', () => {
-      doctorExpanded = !doctorExpanded;
-      renderDoctorCard();
-    });
-    body.querySelector('#ov-doctor-recheck')?.addEventListener('click', (e) =>
-      withBusy(e.currentTarget, () => loadDoctor(ctx.scope.signal, true))
-    );
     body.querySelector('#ov-interval')?.addEventListener('change', (e) => {
+      const wasPaused = intervalMs === 0;
       intervalMs = Number(e.target.value) || 0;
       try { localStorage.setItem(LIVE_KEY, String(intervalMs)); } catch { /* ignore */ }
       const pill = el.querySelector('#ov-live-pill');
@@ -509,6 +479,9 @@ export async function mount(el, ctx) {
       if (dot) dot.className = `dot ${intervalMs === 0 ? '' : 'ok pulse'}`;
       if (txt) txt.textContent = t(intervalMs === 0 ? 'livePaused' : 'liveLabel');
       restartOverviewPoller();
+      if (wasPaused && intervalMs > 0) {
+        void loadOverview(ctx.scope.signal);
+      }
     });
 
     const bindRanges = () => {
@@ -558,7 +531,7 @@ export async function mount(el, ctx) {
     const audit = asArray(overview.recent_audit || snap?.recent_audit);
     const topo = snap?.topology || {};
     const measuredWidths = chartsMounted && chartHandles.length > 0
-      ? chartHandles.map((h) => (typeof h.measure === 'function' ? h.measure() : null))
+      ? chartHandles.map((ch) => (typeof ch.measure === 'function' ? ch.measure() : null))
       : null;
 
     lastSnapMs = Date.now();
@@ -592,12 +565,15 @@ export async function mount(el, ctx) {
       ]
         .map(([k, v, ok]) => `<span class="badge${ok ? ' ok' : ''}">${esc(k)}: ${esc(v)}</span>`)
         .join(' ');
-      capsEl.innerHTML = capChips;
+      if (capChips !== lastCapsHTML) {
+        lastCapsHTML = capChips;
+        capsEl.innerHTML = capChips;
+      }
     }
 
     const attEl = el.querySelector('#ov-attention');
     if (attEl) {
-      attEl.innerHTML =
+      const attHTML =
         att.length === 0
           ? `<div class="attention-item"><div class="attention-left"><span class="dot ok"></span><div><div class="attention-title">${esc(t('healthyTitle'))}</div><div class="attention-detail">${esc(t('healthyDesc'))}</div></div></div></div>`
           : att
@@ -615,7 +591,11 @@ export async function mount(el, ctx) {
                 </div>`;
               })
               .join('');
-      bindGo(attEl);
+      if (attHTML !== lastAttHTML) {
+        lastAttHTML = attHTML;
+        attEl.innerHTML = attHTML;
+        bindGo(attEl);
+      }
     }
 
     el.querySelector('#ov-cpu-cores').textContent = `${h.cpu_cores || 0}c`;
@@ -713,7 +693,7 @@ export async function mount(el, ctx) {
     const topoEl = el.querySelector('#ov-topo');
     if (topoEl) {
       const tNodes = asArray(topo.nodes);
-      topoEl.innerHTML =
+      const topoHTML =
         tNodes.length === 0
           ? `<div class="subtle text-sm">${esc(t('topologyEmpty'))}</div>`
           : `<div class="topo-row">${tNodes
@@ -726,12 +706,16 @@ export async function mount(el, ctx) {
                 </button>`
               )
               .join('')}</div>`;
-      bindGo(topoEl);
+      if (topoHTML !== lastTopoHTML) {
+        lastTopoHTML = topoHTML;
+        topoEl.innerHTML = topoHTML;
+        bindGo(topoEl);
+      }
     }
 
     const auditEl = el.querySelector('#ov-audit');
     if (auditEl) {
-      auditEl.innerHTML =
+      const auditHTML =
         audit.length === 0
           ? `<tr><td colspan="3" class="empty-cell"><div class="empty">${esc(t('auditEmpty'))}</div></td></tr>`
           : audit
@@ -744,6 +728,10 @@ export async function mount(el, ctx) {
                 </tr>`
               )
               .join('');
+      if (auditHTML !== lastAuditHTML) {
+        lastAuditHTML = auditHTML;
+        auditEl.innerHTML = auditHTML;
+      }
     }
   };
 
@@ -781,11 +769,55 @@ export async function mount(el, ctx) {
       withBusy(e.currentTarget, () => loadProbes(ctx.scope.signal))
     );
     body.querySelector('#ov-probes-add')?.addEventListener('click', () => openProbeFormModal(null));
+    body.querySelector('#ov-probes-body')?.addEventListener('click', (e) => {
+      if (e.target.closest('#pr-empty-add')) {
+        openProbeFormModal(null);
+        return;
+      }
+      const runBtn = e.target.closest('[data-pr-run]');
+      if (runBtn) {
+        withBusy(runBtn, async () => {
+          try {
+            const res = await api(`/api/v1/probes/${encodeURIComponent(runBtn.dataset.prRun)}/run`, {
+              method: 'POST',
+              signal: ctx.scope.signal,
+            });
+            const lat = res?.latest;
+            if (lat?.ok) toast(`${t('status.up')} (${lat.latency_ms} ms)`, 'ok');
+            else toast(`${t('status.down')}: ${lat?.error || t('status.failed')}`, 'error');
+            await loadProbes(ctx.scope.signal);
+          } catch (err) { toast(err.message, 'error'); }
+        });
+        return;
+      }
+      const histBtn = e.target.closest('[data-pr-hist]');
+      if (histBtn) {
+        openProbeHistoryDrawer(histBtn.dataset.prHist, histBtn.dataset.prName);
+      }
+    });
+  };
+
+  const deleteProbe = async (id, name) => {
+    const ok = await confirmDialog({
+      title: t('confirmDeleteTitle', { name }),
+      message: t('probes.deleteConfirm', { name }),
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api(`/api/v1/probes/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        signal: ctx.scope.signal,
+      });
+      toast(t('probes.deleted'), 'ok');
+      await loadProbes(ctx.scope.signal);
+    } catch (err) { toast(err.message, 'error'); }
   };
 
   const renderProbes = (list, errMsg = '') => {
     const tbody = el.querySelector('#ov-probes-body');
     if (!tbody) return;
+    clearProbeMenus();
     probeList = list;
     if (errMsg) {
       tbody.innerHTML = `<tr><td colspan="7" class="empty-cell"><div class="empty">${esc(errMsg)}</div></td></tr>`;
@@ -798,12 +830,11 @@ export async function mount(el, ctx) {
         ctaLabel: t('probes.emptyAction'),
         ctaAttr: 'id="pr-empty-add"',
       })}</td></tr>`;
-      tbody.querySelector('#pr-empty-add')?.addEventListener('click', () => openProbeFormModal(null));
       return;
     }
 
     tbody.innerHTML = list
-      .map((st) => {
+      .map((st, idx) => {
         const tgt = st.target || {};
         const lat = st.latest || null;
         const state = st.state || 'unknown';
@@ -821,64 +852,41 @@ export async function mount(el, ctx) {
           <td class="col-actions"><div class="table-actions">
             <button type="button" class="btn btn-sm" data-pr-run="${esc(tgt.id)}">${esc(t('probes.run'))}</button>
             <button type="button" class="btn btn-sm btn-ghost" data-pr-hist="${esc(tgt.id)}" data-pr-name="${esc(tgt.name || tgt.id)}">${esc(t('probes.history'))}</button>
-            <button type="button" class="btn btn-sm btn-ghost" data-pr-edit="${esc(tgt.id)}">${esc(t('common.edit'))}</button>
-            <button type="button" class="btn btn-sm btn-ghost" data-pr-alert="${esc(tgt.id)}" title="${esc(t('probes.alertOnDown'))}">${icon('bell', 13)}</button>
-            <button type="button" class="btn btn-sm danger-soft-btn" data-pr-del="${esc(tgt.id)}" data-pr-name="${esc(tgt.name || tgt.id)}">${esc(t('common.delete'))}</button>
+            <span data-pr-menu="${idx}"></span>
           </div></td>
         </tr>`;
       })
       .join('');
 
-    tbody.querySelectorAll('[data-pr-run]').forEach((b) =>
-      b.addEventListener('click', () =>
-        withBusy(b, async () => {
-          try {
-            const res = await api(`/api/v1/probes/${encodeURIComponent(b.dataset.prRun)}/run`, {
-              method: 'POST',
-              signal: ctx.scope.signal,
-            });
-            const lat = res?.latest;
-            if (lat?.ok) toast(`${t('status.up')} (${lat.latency_ms} ms)`, 'ok');
-            else toast(`${t('status.down')}: ${lat?.error || t('status.failed')}`, 'error');
-            await loadProbes(ctx.scope.signal);
-          } catch (err) { toast(err.message, 'error'); }
-        })
-      )
-    );
-    tbody.querySelectorAll('[data-pr-hist]').forEach((b) =>
-      b.addEventListener('click', () => openProbeHistoryDrawer(b.dataset.prHist, b.dataset.prName))
-    );
-    tbody.querySelectorAll('[data-pr-edit]').forEach((b) =>
-      b.addEventListener('click', () => {
-        const match = probeList.find((x) => x?.target?.id === b.dataset.prEdit);
-        if (match?.target) openProbeFormModal(match.target);
-      })
-    );
-    tbody.querySelectorAll('[data-pr-alert]').forEach((b) =>
-      b.addEventListener('click', () => {
-        ctx.navigate('alerts', { params: { tab: 'rules', type: 'probe_down', target: b.dataset.prAlert } });
-      })
-    );
-    tbody.querySelectorAll('[data-pr-del]').forEach((b) =>
-      b.addEventListener('click', async () => {
-        const ok = await confirmDialog({
-          title: t('confirmDeleteTitle', { name: b.dataset.prName }),
-          message: t('probes.deleteConfirm', { name: b.dataset.prName }),
-          danger: true,
-        });
-        if (!ok) return;
-        withBusy(b, async () => {
-          try {
-            await api(`/api/v1/probes/${encodeURIComponent(b.dataset.prDel)}`, {
-              method: 'DELETE',
-              signal: ctx.scope.signal,
-            });
-            toast(t('probes.deleted'), 'ok');
-            await loadProbes(ctx.scope.signal);
-          } catch (err) { toast(err.message, 'error'); }
-        });
-      })
-    );
+    list.forEach((st, idx) => {
+      const tgt = st.target || {};
+      const slot = tbody.querySelector(`[data-pr-menu="${idx}"]`);
+      if (!slot || !tgt.id) return;
+      const menu = createOverflowMenu(
+        [
+          {
+            label: t('common.edit'),
+            icon: 'edit',
+            onClick: () => openProbeFormModal(tgt),
+          },
+          {
+            label: t('probes.alertOnDown'),
+            icon: 'bell',
+            onClick: () => ctx.navigate('alerts', { params: { tab: 'rules', type: 'probe_down', target: tgt.id } }),
+          },
+          { divider: true },
+          {
+            label: t('common.delete'),
+            icon: 'trash',
+            danger: true,
+            onClick: () => deleteProbe(tgt.id, tgt.name || tgt.id),
+          },
+        ],
+        { label: t('common.moreActions') }
+      );
+      probeMenus.push(menu);
+      slot.replaceChildren(menu);
+    });
   };
 
   const loadProbes = async (signal) => {
@@ -912,6 +920,7 @@ export async function mount(el, ctx) {
       compact: false,
       formatValue: (v) => `${Math.round(Number(v) || 0)} ms`,
     };
+    let chartCleanup = null;
     openDrawer({
       title: `${name} · ${t('probes.history')}`,
       size: 'md',
@@ -944,7 +953,13 @@ export async function mount(el, ctx) {
           </div>`,
       onMount: (root) => {
         const wrap = root.querySelector('#pr-hist-chart');
-        if (wrap) mountAreaChart(wrap, chartCfg);
+        if (wrap) chartCleanup = mountAreaChart(wrap, chartCfg);
+      },
+      onClose: () => {
+        if (typeof chartCleanup === 'function') {
+          chartCleanup();
+          chartCleanup = null;
+        }
       },
     });
   };
@@ -1032,23 +1047,44 @@ export async function mount(el, ctx) {
     });
   };
 
-  const mountActiveTab = async () => {
+  const mountActiveTab = async ({ animate = false } = {}) => {
+    if (ctx.scope.signal.aborted) return;
     const body = el.querySelector('#ov-tab-body');
     if (!body) return;
     if (activeTab === 'overview') {
       buildOverviewTab(body);
+      if (animate) playTabEnter(body);
       await loadOverview(ctx.scope.signal);
+      if (ctx.scope.signal.aborted || activeTab !== 'overview') return;
       void loadDoctor(ctx.scope.signal);
+      startAgeTimer();
       restartOverviewPoller();
       return;
     }
     if (activeTab === 'probes') {
       buildProbesTab(body);
+      if (animate) playTabEnter(body);
       await loadProbes(ctx.scope.signal);
+      if (ctx.scope.signal.aborted || activeTab !== 'probes') return;
       restartProbesPoller();
+      if (!autoProbeHandled && ctx.route.params?.action === 'new') {
+        autoProbeHandled = true;
+        const prefill = {
+          name: ctx.route.params?.name || '',
+          url_or_addr: ctx.route.params?.url || '',
+          type: ctx.route.params?.type === 'tcp' ? 'tcp' : 'http',
+          enabled: true,
+        };
+        syncTabParam('', { key: 'action' });
+        syncTabParam('', { key: 'name' });
+        syncTabParam('', { key: 'url' });
+        syncTabParam('', { key: 'type' });
+        openProbeFormModal(prefill);
+      }
       return;
     }
     if (activeTab === 'processes' || activeTab === 'topology') {
+      const targetTab = activeTab;
       childScope = createViewScope();
       const childCtx = {
         ...ctx,
@@ -1056,9 +1092,11 @@ export async function mount(el, ctx) {
         scope: childScope,
         refresh: () => mountActiveTab(),
       };
-      const mod = activeTab === 'processes' ? await import('./processes.js') : await import('./topology.js');
-      if (childScope.signal.aborted) return;
+      const mod = targetTab === 'processes' ? await import('./processes.js') : await import('./topology.js');
+      if (ctx.scope.signal.aborted || !childScope || childScope.signal.aborted || activeTab !== targetTab) return;
       await mod.mount(body, childCtx);
+      if (ctx.scope.signal.aborted || activeTab !== targetTab) return;
+      if (animate) playTabEnter(body);
     }
   };
 

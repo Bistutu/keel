@@ -1,6 +1,6 @@
 # Configuration Reference
 
-Complete reference for Keel `v1.1.2` CLI subcommands, flags, environment variables, `--data` storage layout, driver auto-detection, and reverse-proxy deployment configs. Every entry below is verified against `cmd/keel/main.go`, `internal/store/store.go`, `internal/proxy/proxy.go`, `internal/firewall/firewall.go`, and `internal/dbmgr/dbmgr.go`.
+Complete reference for Keel `v1.3.0` CLI subcommands, flags, environment variables, `--data` storage layout, driver auto-detection, and reverse-proxy deployment configs. Every entry below is verified against `cmd/keel/main.go`, `internal/store/store.go`, `internal/proxy/proxy.go`, `internal/firewall/firewall.go`, and `internal/dbmgr/dbmgr.go`.
 
 ## CLI Subcommands & Flags
 
@@ -83,7 +83,7 @@ Downloads the matching binary and `SHA256SUMS.txt` over TLS 1.2+, verifies SHA-2
 
 | Flag | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `--version` | `string` | `latest` | Release tag (e.g. `latest` or `v1.1.2`) |
+| `--version` | `string` | `latest` | Release tag (e.g. `latest` or `v1.3.0`; leading `v` optional) |
 | `--install-dir` | `string` | `/usr/local/bin` | Directory containing the `keel` binary |
 | `--repo` | `string` | `Bistutu/keel` | GitHub `owner/repo` |
 | `--dry-run` | `bool` | `false` | Print planned download, checksum, and swap steps without modifying disk |
@@ -132,7 +132,7 @@ Subcommands: `create`, `list`, `revoke <id>`. Outputs JSON (`create` prints both
 | Command | Flags | Default | Env Fallback | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `keel seed` | `--data` | `./data` | `KEEL_DATA_DIR` | Populates demo sites, Compose stack, `systemd` spec, simulated drift on `sites/docs.json`, and a pending AI Change Plan |
-| `keel version` (`--version`, `-v`) | `--verbose`, `--json` | `false` | — | Prints version (`1.1.2`); `--verbose` adds commit and build date; `--json` adds Go version, OS, and arch |
+| `keel version` (`--version`, `-v`) | `--verbose`, `--json` | `false` | — | Prints version (`1.3.0`); `--verbose` adds commit and build date; `--json` adds Go version, OS, and arch |
 
 ## Environment Variables
 

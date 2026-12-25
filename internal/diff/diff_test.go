@@ -184,3 +184,84 @@ func BenchmarkDiffModes(b *testing.B) {
 		})
 	}
 }
+
+func TestUnifiedGoldenMatrix(t *testing.T) {
+	smA, smB := makeDiffPair("small_mid", 10000)
+	tbA, tbB := makeDiffPair("top_and_bottom", 10000)
+	scA, scB := makeDiffPair("scattered_10pct", 2000)
+	sc10A, sc10B := makeDiffPair("scattered_10pct", 10000)
+	frA, frB := makeDiffPair("full_rewrite", 2500)
+
+	var reA, reB []string
+	for i := 0; i < 1200; i++ {
+		if i%20 == 0 {
+			reA = append(reA, "DUP_LINE")
+			reB = append(reB, "DUP_LINE")
+		} else {
+			reA = append(reA, fmt.Sprintf("uniq-%04d", i))
+			reB = append(reB, fmt.Sprintf("uniq-%04d", i))
+		}
+	}
+	for i := 100; i < 200; i++ {
+		reB[i], reB[i+500] = reB[i+500], reB[i]
+	}
+	reAStr, reBStr := strings.Join(reA, "\n")+"\n", strings.Join(reB, "\n")+"\n"
+
+	cases := []struct {
+		name      string
+		a, b      string
+		ctx, capB int
+		wantLen   int
+		wantTrunc bool
+		wantAdd   int
+		wantRem   int
+		wantSHA   string
+	}{
+		{name: "trailing_nl_only", a: "a\nb\n", b: "a\nb", ctx: 3, wantLen: 0, wantTrunc: false, wantAdd: 0, wantRem: 0, wantSHA: "e3b0c44298fc1c14"},
+		{name: "add_empty_tail", a: "a\nb\n", b: "a\nb\n\n", ctx: 3, wantLen: 50, wantTrunc: false, wantAdd: 1, wantRem: 0, wantSHA: "ed53cc3d47029582"},
+		{name: "del_empty_tail", a: "a\nb\n\n", b: "a\nb\n", ctx: 0, wantLen: 44, wantTrunc: false, wantAdd: 0, wantRem: 1, wantSHA: "d2831f2be6d6d828"},
+		{name: "empty_line_change", a: "a\n\n", b: "a\nx\n", ctx: 0, wantLen: 47, wantTrunc: false, wantAdd: 1, wantRem: 1, wantSHA: "618365364592bab5"},
+		{name: "single_nl_vs_empty", a: "\n", b: "", ctx: 3, wantLen: 45, wantTrunc: false, wantAdd: 0, wantRem: 1, wantSHA: "550ac4813f8dd92c"},
+		{name: "empty_vs_single_nl", a: "", b: "\n", ctx: 3, wantLen: 45, wantTrunc: false, wantAdd: 1, wantRem: 0, wantSHA: "262d1363b1c2485e"},
+		{name: "insert_at_start_ctx0", a: "L6\nL7\nL8\n", b: "new\nL6\nL7\nL8\n", ctx: 0, wantLen: 47, wantTrunc: false, wantAdd: 1, wantRem: 0, wantSHA: "d0a7af5d7dae772f"},
+		{name: "insert_at_start_ctx1", a: "L6\nL7\nL8\n", b: "new\nL6\nL7\nL8\n", ctx: 1, wantLen: 51, wantTrunc: false, wantAdd: 1, wantRem: 0, wantSHA: "927e51f4828821e6"},
+		{name: "insert_at_end_ctx0", a: "a\nb\n", b: "a\nb\nc\n", ctx: 0, wantLen: 45, wantTrunc: false, wantAdd: 1, wantRem: 0, wantSHA: "db284f4a64b35fc9"},
+		{name: "insert_at_end_ctx3", a: "a\nb\n", b: "a\nb\nc\n", ctx: 3, wantLen: 51, wantTrunc: false, wantAdd: 1, wantRem: 0, wantSHA: "3d0f2aada1b3b272"},
+		{name: "partial_line_match", a: "L1\nL2\nprefix_old_suffix\nL4\nL5\n", b: "L1\nL2\nprefix_new_suffix\nL4\nL5\n", ctx: 1, wantLen: 88, wantTrunc: false, wantAdd: 1, wantRem: 1, wantSHA: "c2d984f9160d8681"},
+		{name: "crlf_mid", a: "a\r\nb\r\nc\r\nd\r\n", b: "a\r\nb\r\nC\r\nd\r\n", ctx: 1, wantLen: 54, wantTrunc: false, wantAdd: 1, wantRem: 1, wantSHA: "3f9aee5e026cd662"},
+		{name: "cr_only", a: "a\rb\rc", b: "a\rB\rc", ctx: 1, wantLen: 54, wantTrunc: false, wantAdd: 1, wantRem: 1, wantSHA: "aae0ef11fd4f4924"},
+		{name: "crlf_vs_lf", a: "a\r\nb\n", b: "a\nb\n", ctx: 1, wantLen: 0, wantTrunc: false, wantAdd: 0, wantRem: 0, wantSHA: "e3b0c44298fc1c14"},
+		{name: "small_mid_10k_ctx3", a: smA, b: smB, ctx: 3, wantLen: 654, wantTrunc: false, wantAdd: 1, wantRem: 1, wantSHA: "6316831d32dc9128"},
+		{name: "small_mid_10k_ctx0", a: smA, b: smB, ctx: 0, wantLen: 204, wantTrunc: false, wantAdd: 1, wantRem: 1, wantSHA: "6f195c71af8925ba"},
+		{name: "top_and_bottom_10k", a: tbA, b: tbB, ctx: 3, wantLen: 1276, wantTrunc: false, wantAdd: 2, wantRem: 2, wantSHA: "ebb6529379cf3eff"},
+		{name: "scattered_2k_ctx1", a: scA, b: scB, ctx: 1, wantLen: 64729, wantTrunc: false, wantAdd: 200, wantRem: 200, wantSHA: "111a28cc48148df3"},
+		{name: "scattered_10k_ctx3", a: sc10A, b: sc10B, ctx: 3, wantLen: 624573, wantTrunc: false, wantAdd: 1000, wantRem: 1000, wantSHA: "dfd2d0310c2c885b"},
+		{name: "full_rewrite_2500", a: frA, b: frB, ctx: 3, wantLen: 59579, wantTrunc: true, wantAdd: 500, wantRem: 500, wantSHA: "84deac68f9cd128a"},
+		{name: "patience_reordered_dups", a: reAStr, b: reBStr, ctx: 2, wantLen: 4418, wantTrunc: false, wantAdd: 190, wantRem: 190, wantSHA: "d8e064601b8d71e5"},
+		{name: "byte_cap_64", a: scA, b: scB, ctx: 3, capB: 64, wantLen: 150, wantTrunc: true, wantAdd: 0, wantRem: 1, wantSHA: "47626f45ef148fe8"},
+		{name: "byte_cap_512", a: scA, b: scB, ctx: 3, capB: 512, wantLen: 619, wantTrunc: true, wantAdd: 1, wantRem: 1, wantSHA: "d74591cec72fa6be"},
+	}
+
+	for _, c := range cases {
+		out, trunc := UnifiedLimited("f.conf", c.a, c.b, c.ctx, c.capB)
+		add, rem := SummarizeStats(out)
+		sha := SHA256Hex(out)[:16]
+		if len(out) != c.wantLen || trunc != c.wantTrunc || add != c.wantAdd || rem != c.wantRem || sha != c.wantSHA {
+			t.Fatalf("%s mismatch: got len=%d trunc=%v add=%d rem=%d sha=%s; want len=%d trunc=%v add=%d rem=%d sha=%s",
+				c.name, len(out), trunc, add, rem, sha, c.wantLen, c.wantTrunc, c.wantAdd, c.wantRem, c.wantSHA)
+		}
+	}
+}
+
+func BenchmarkSummarizeStats(b *testing.B) {
+	before, after := makeDiffPair("scattered_10pct", 10000)
+	unified := Unified("nginx.conf", before, after, 3)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		add, rem := SummarizeStats(unified)
+		if add != 1000 || rem != 1000 {
+			b.Fatalf("unexpected stats (+%d -%d)", add, rem)
+		}
+	}
+}

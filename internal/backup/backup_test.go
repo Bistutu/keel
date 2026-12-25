@@ -508,3 +508,252 @@ func TestChunkBufferReuseAndSinglePassRestoreIntegrity(t *testing.T) {
 		t.Fatalf("live file modified on rejected tar-slip archive: %q", got)
 	}
 }
+
+func TestBitmaskCronNextRunEdgeCasesAndImpossibleDates(t *testing.T) {
+	cases := []struct {
+		name    string
+		expr    string
+		from    time.Time
+		want    time.Time
+		wantErr bool
+	}{
+		{
+			name: "standard_daily",
+			expr: "30 3 * * *",
+			from: time.Date(2026, 12, 19, 2, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 12, 19, 3, 30, 0, 0, time.UTC),
+		},
+		{
+			name: "minute_wrap_to_next_day",
+			expr: "30 23 * * *",
+			from: time.Date(2026, 12, 19, 23, 45, 0, 0, time.UTC),
+			want: time.Date(2026, 12, 20, 23, 30, 0, 0, time.UTC),
+		},
+		{
+			name: "year_rollover",
+			expr: "* * * * *",
+			from: time.Date(2026, 12, 31, 23, 59, 30, 0, time.UTC),
+			want: time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name: "sunday_as_7",
+			expr: "0 12 * * 7",
+			from: time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC),  // Saturday
+			want: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC), // Sunday
+		},
+		{
+			name: "step_and_range_list",
+			expr: "5-15/5,45 2,14 * * 1-5",
+			from: time.Date(2026, 12, 20, 23, 0, 0, 0, time.UTC), // Sunday
+			want: time.Date(2026, 12, 21, 2, 5, 0, 0, time.UTC),  // Monday
+		},
+		{
+			name: "leap_day_within_year",
+			expr: "0 0 29 2 *",
+			from: time.Date(2027, 3, 1, 0, 0, 0, 0, time.UTC),
+			want: time.Date(2028, 2, 29, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:    "leap_day_outside_year",
+			expr:    "0 0 29 2 *",
+			from:    time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC),
+			wantErr: true,
+		},
+		{
+			name:    "impossible_feb_31",
+			expr:    "0 0 31 2 *",
+			from:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			wantErr: true,
+		},
+		{
+			name:    "impossible_apr_31",
+			expr:    "0 0 31 4,6,9,11 *",
+			from:    time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			wantErr: true,
+		},
+		{
+			name: "sparse_dom_and_dow_and_month",
+			expr: "15 4 25 12 5", // Dec 25, 2026 is a Friday (dow=5)
+			from: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			want: time.Date(2026, 12, 25, 4, 15, 0, 0, time.UTC),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NextRun(tc.expr, tc.from)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("NextRun(%q) expected error, got %v", tc.expr, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NextRun(%q) unexpected error: %v", tc.expr, err)
+			}
+			if !got.Equal(tc.want) {
+				t.Fatalf("NextRun(%q) = %v, want %v", tc.expr, got, tc.want)
+			}
+			if !CronMatches(tc.expr, got) {
+				t.Fatalf("CronMatches(%q, %v) returned false", tc.expr, got)
+			}
+		})
+	}
+
+	// Invalid syntax edge cases must still be rejected.
+	for _, bad := range []string{"", "* * * *", "* * * * * *", "1, * * * *", ",1 * * * *", "*/0 * * * *", "5-2 * * * *", "0 0 0 * *", "0 0 * 13 *", "0 0 * * 8"} {
+		if err := ValidateCron(bad); err == nil {
+			t.Errorf("ValidateCron(%q) expected error", bad)
+		}
+	}
+}
+
+func TestRunDueJobsAsyncNonBlockingAndInFlightGuard(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+	defer m.Close()
+
+	slowStarted := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	fastDone := make(chan struct{}, 2)
+	slowCalls := make(chan struct{}, 4)
+
+	m.SetTaskHooks(TaskHooks{
+		DBDumper: func(ctx context.Context, connID, dbName string) (string, error) {
+			if connID == "slow" {
+				slowCalls <- struct{}{}
+				select {
+				case <-slowStarted:
+				default:
+					close(slowStarted)
+				}
+				select {
+				case <-releaseSlow:
+				case <-ctx.Done():
+				}
+				return "slow ok", nil
+			}
+			fastDone <- struct{}{}
+			return "fast ok", nil
+		},
+	})
+
+	if _, _, err := m.SaveSchedule(model.ScheduleTask{
+		ID: "sched-slow", Name: "Slow DB", TaskType: TaskTypeBackupDB, CronExpr: "* * * * *",
+		TaskParams: map[string]string{"conn_id": "slow", "db": "app"}, Enabled: true,
+	}, "admin", "unit"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.SaveSchedule(model.ScheduleTask{
+		ID: "sched-fast", Name: "Fast DB", TaskType: TaskTypeBackupDB, CronExpr: "* * * * *",
+		TaskParams: map[string]string{"conn_id": "fast", "db": "app"}, Enabled: true,
+	}, "admin", "unit"); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	start := time.Now()
+	m.runDueJobs(now)
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("runDueJobs blocked for %v instead of dispatching asynchronously", time.Since(start))
+	}
+
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow schedule to start")
+	}
+	select {
+	case <-fastDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fast schedule was stalled by slow schedule")
+	}
+
+	// Wait for the first fast schedule goroutine to finish persisting state/audit and clear its in-flight guard.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		busy := m.inFlight["schedule:sched-fast"]
+		m.mu.Unlock()
+		if !busy {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Second tick while slow schedule is still in-flight must NOT start a duplicate slow run,
+	// while the completed fast schedule runs again immediately.
+	m.runDueJobs(now.Add(time.Minute))
+	select {
+	case <-fastDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second fast schedule tick failed to run")
+	}
+	close(releaseSlow)
+	m.Close()
+
+	if len(slowCalls) != 1 {
+		t.Fatalf("expected in-flight guard to allow exactly 1 concurrent slow call, got %d", len(slowCalls))
+	}
+}
+
+func TestShellTaskOutputBoundedAndSetEncIterationsForTest(t *testing.T) {
+	// Verify SetEncIterationsForTest overrides and cleanly restores production default 120,000.
+	if got := encIterCount(); got != 120_000 {
+		t.Fatalf("expected production default encIterCount=120000, got %d", got)
+	}
+	restore := SetEncIterationsForTest(1000)
+	if got := encIterCount(); got != 1000 {
+		t.Fatalf("expected encIterCount=1000 while overridden, got %d", got)
+	}
+	restore()
+	if got := encIterCount(); got != 120_000 {
+		t.Fatalf("expected encIterCount restored to 120000, got %d", got)
+	}
+
+	// Verify limitedOutputBuffer caps memory strictly at maxShellOutputBytes (1 MiB).
+	lb := &limitedOutputBuffer{max: maxShellOutputBytes}
+	chunk := bytes.Repeat([]byte("A"), 64*1024)
+	for i := 0; i < 32; i++ { // 2 MiB written
+		n, err := lb.Write(chunk)
+		if err != nil || n != len(chunk) {
+			t.Fatalf("limitedOutputBuffer.Write failed: n=%d err=%v", n, err)
+		}
+	}
+	if len(lb.Bytes()) != maxShellOutputBytes || !lb.truncated {
+		t.Fatalf("expected buffer capped at %d bytes (truncated=true), got len=%d truncated=%v",
+			maxShellOutputBytes, len(lb.Bytes()), lb.truncated)
+	}
+}
+
+func BenchmarkNextRun(b *testing.B) {
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	b.Run("Standard", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := NextRun("30 3 * * *", base); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Sparse", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := NextRun("15 4 25 12 5", base); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Impossible_Feb31", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, err := NextRun("0 0 31 2 *", base); err == nil {
+				b.Fatal("expected error for impossible date 0 0 31 2 *")
+			}
+		}
+	})
+}

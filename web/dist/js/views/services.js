@@ -1,10 +1,20 @@
 // View 8: Native Services (systemd) — Lifecycle actions, Go/Node/Python templates, Diff & journal viewer.
 
 import { keelAPI } from '../api.js';
-import { esc, asArray, openDrawer, confirmDialog, toast, withBusy, badgeForStatus } from '../core/dom.js';
+import {
+  esc,
+  asArray,
+  openDrawer,
+  formModal,
+  confirmDialog,
+  toast,
+  withBusy,
+  setFieldError,
+  badgeForStatus,
+} from '../core/dom.js';
 import { renderDiff, renderCommands, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
-import { emptyState } from '../core/widgets.js';
+import { emptyState, createOverflowMenu } from '../core/widgets.js';
 
 function isServiceActive(svc) {
   const st = String(svc?.status || '').toLowerCase();
@@ -16,15 +26,18 @@ function isServiceActive(svc) {
 export async function mount(el, ctx) {
   const t = ctx.t;
   const services = asArray(await keelAPI.services(ctx.scope.signal));
+  if (ctx.scope.signal.aborted) return;
 
   el.innerHTML = `
     <div class="stack-v">
       <div class="page-header">
         <div>
-          <h2 class="page-title">${esc(t('servicesTitle'))}</h2>
-          <p class="page-sub">${esc(t('pageSub_services'))}</p>
+          <h1 class="page-title">${esc(t('servicesTitle'))}</h1>
+          <p class="page-subtitle">${esc(t('pageSub_services'))}</p>
         </div>
-        ${services.length > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="btn-new-svc">${icon('plus', 13)}<span>${esc(t('create'))}</span></button>` : ''}
+        <div class="page-actions">
+          ${services.length > 0 ? `<button type="button" class="btn btn-primary btn-sm" id="btn-new-svc">${icon('plus', 13)}<span>${esc(t('create'))}</span></button>` : ''}
+        </div>
       </div>
       <div class="card">
         <div class="table-wrap is-cards">
@@ -41,21 +54,19 @@ export async function mount(el, ctx) {
                 services.length === 0
                   ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'services', title: t('servicesEmpty'), ctaLabel: t('create'), ctaAttr: 'id="empty-new-svc"' })}</td></tr>`
                   : services
-                      .map((s) => {
+                      .map((s, idx) => {
                         const active = isServiceActive(s);
                         const statusKey = s.status || (s.enabled ? 'enabled' : 'inactive');
                         return `<tr>
                           <td class="col-primary mono bold">${esc(s.name)}</td>
                           <td data-label="${esc(t('colStatus'))}">${badgeForStatus(statusKey)}${s.pid ? ` <span class="badge mono num">PID ${esc(s.pid)}</span>` : ''}${s.boot_enabled ? ` <span class="badge info">${esc(t('svcEnable'))}</span>` : ''}</td>
-                          <td class="mono text-xs truncate max-w-220" data-label="ExecStart" title="${esc(s.exec_start)}">${esc(s.exec_start)}</td>
+                          <td class="mono text-xs truncate max-w-220 col-full" data-label="ExecStart" title="${esc(s.exec_start)}">${esc(s.exec_start)}</td>
                           <td data-label="${esc(t('svcRestart'))}"><span class="badge mono">${esc(s.restart_policy || 'on-failure')}</span></td>
                           <td class="col-actions"><div class="table-actions">
-                            <button type="button" class="btn btn-sm${active ? '' : ' btn-primary'}" data-sact="start" data-sname="${esc(s.name)}"${active ? ' disabled' : ''}>${esc(t('svcStart'))}</button>
-                            <button type="button" class="btn btn-sm" data-sact="restart" data-sname="${esc(s.name)}"${active ? '' : ' disabled'}>${esc(t('svcRestart'))}</button>
-                            <button type="button" class="btn btn-sm" data-sact="stop" data-sname="${esc(s.name)}"${active ? '' : ' disabled'}>${esc(t('svcStop'))}</button>
+                            <button type="button" class="btn btn-sm${active ? '' : ' btn-primary'}" data-sact="${active ? 'stop' : 'start'}" data-sname="${esc(s.name)}">${esc(t(active ? 'svcStop' : 'svcStart'))}</button>
                             <button type="button" class="btn btn-sm btn-ghost" data-slog="${esc(s.name)}">${esc(t('svcJournal'))}</button>
                             <button type="button" class="btn btn-sm" data-edit-svc="${esc(s.name)}">${esc(t('edit'))}</button>
-                            <button type="button" class="btn btn-sm btn-danger" data-del-svc="${esc(s.name)}">${esc(t('delete'))}</button>
+                            <span data-svc-menu="${idx}"></span>
                           </div></td>
                         </tr>`;
                       })
@@ -68,11 +79,71 @@ export async function mount(el, ctx) {
     </div>
   `;
 
+  const runServiceAction = (name, act, busyTarget) =>
+    withBusy(busyTarget, async () => {
+      try {
+        const res = await keelAPI.serviceAction(name, act);
+        openDrawer({
+          title: `${name} (${act})`,
+          bodyHTML: `<div class="stack-v">${res.command ? renderCommands([res.command]) : ''}<pre class="code-block">${esc(res.output || t('status.ok'))}</pre></div>`,
+        });
+        ctx.refresh();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+
+  const deleteService = async (name, busyTarget) => {
+    const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name }), message: t('confirmDeleteReversible'), danger: true });
+    if (!ok) return;
+    withBusy(busyTarget, async () => {
+      try { await keelAPI.deleteService(name); toast(t('common.deleted'), 'ok'); ctx.refresh(); }
+      catch (err) { toast(err.message, 'error'); }
+    });
+  };
+
+  services.forEach((s, idx) => {
+    const slot = el.querySelector(`[data-svc-menu="${idx}"]`);
+    if (!slot) return;
+    let menuWrap = null;
+    const getTrigger = () => menuWrap?.querySelector('.overflow-trigger') || null;
+    const items = [
+      { icon: 'refresh', label: t('svcRestart'), onClick: () => runServiceAction(s.name, 'restart', getTrigger()) },
+      { divider: true },
+      { icon: 'trash', label: t('delete'), danger: true, onClick: () => deleteService(s.name, getTrigger()) },
+    ];
+    menuWrap = createOverflowMenu(items, { label: t('common.moreActions'), scope: ctx.scope });
+    slot.replaceWith(menuWrap);
+  });
+
   const openEditor = (existing) => {
     const s = existing || { name: '', exec_start: '/usr/local/bin/myapp', working_dir: '/srv/app', user: 'www-data', restart_policy: 'on-failure', enabled: true };
-    openDrawer({
+    const read = (form) => ({
+      name: form.querySelector('#sv-name').value.trim(),
+      user: form.querySelector('#sv-user').value.trim(),
+      exec_start: form.querySelector('#sv-exec').value.trim(),
+      working_dir: form.querySelector('#sv-dir').value.trim(),
+      restart_policy: form.querySelector('#sv-restart').value,
+      enabled: true,
+    });
+    const validate = (form, payload, setErr) => {
+      let ok = true;
+      if (!payload.name) {
+        setErr(form.querySelector('#sv-name'), t('common.required'));
+        ok = false;
+      }
+      if (!payload.exec_start) {
+        setErr(form.querySelector('#sv-exec'), t('common.required'));
+        ok = false;
+      }
+      return ok;
+    };
+
+    formModal({
       title: existing ? `${t('edit')}: ${s.name}` : t('servicesTitle'),
       size: 'lg',
+      drawer: true,
+      submitLabel: t('save'),
+      cancelLabel: t('cancel'),
+      initialFocus: existing ? '#sv-exec' : '#sv-name',
       bodyHTML: `
         <div class="row mb-md">
           <button type="button" class="btn btn-sm" id="tpl-go">${esc('Go')}</button>
@@ -90,39 +161,48 @@ export async function mount(el, ctx) {
         </div>
         <div id="sv-prev" class="mt-md"></div>
       `,
-      footerHTML: `<button type="button" class="btn" id="sv-prev-btn">${esc(t('previewDiff'))}</button><button type="button" class="btn btn-primary" id="sv-save-btn">${esc(t('save'))}</button>`,
-      onMount: (root, close) => {
-        root.querySelector('#tpl-go')?.addEventListener('click', () => { root.querySelector('#sv-exec').value = '/srv/app/server --addr 127.0.0.1:8080'; });
-        root.querySelector('#tpl-node')?.addEventListener('click', () => { root.querySelector('#sv-exec').value = '/usr/bin/node /srv/app/index.js'; });
-        root.querySelector('#tpl-py')?.addEventListener('click', () => { root.querySelector('#sv-exec').value = '/srv/app/.venv/bin/python -m uvicorn main:app --port 8000'; });
-        const read = () => ({
-          name: root.querySelector('#sv-name').value.trim(),
-          user: root.querySelector('#sv-user').value.trim(),
-          exec_start: root.querySelector('#sv-exec').value.trim(),
-          working_dir: root.querySelector('#sv-dir').value.trim(),
-          restart_policy: root.querySelector('#sv-restart').value,
-          enabled: true,
+      onOpen: ({ form, setFieldError: setErr }) => {
+        const execEl = form.querySelector('#sv-exec');
+        form.querySelector('#tpl-go')?.addEventListener('click', () => {
+          if (execEl) { execEl.value = '/srv/app/server --addr 127.0.0.1:8080'; setFieldError(execEl, ''); }
         });
-        root.querySelector('#sv-prev-btn')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            try {
-              const p = await keelAPI.previewService(read(), existing ? 'update' : 'create');
-              const box = root.querySelector('#sv-prev');
-              box.innerHTML = `<div class="stack-v">${renderDiff(p.diff)}<pre class="code-block">${esc(p.rendered_config || '')}</pre>${renderCommands(p.equivalent_commands, '', { dryRun: p.dry_run })}</div>`;
-              bindDiffControls(box);
-            } catch (err) { toast(err.message, 'error'); }
-          })
-        );
-        root.querySelector('#sv-save-btn')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            try {
-              await keelAPI.saveService(read(), Boolean(existing));
-              toast(t('common.saved'), 'ok');
-              close();
-              ctx.refresh();
-            } catch (err) { toast(err.message, 'error'); }
-          })
-        );
+        form.querySelector('#tpl-node')?.addEventListener('click', () => {
+          if (execEl) { execEl.value = '/usr/bin/node /srv/app/index.js'; setFieldError(execEl, ''); }
+        });
+        form.querySelector('#tpl-py')?.addEventListener('click', () => {
+          if (execEl) { execEl.value = '/srv/app/.venv/bin/python -m uvicorn main:app --port 8000'; setFieldError(execEl, ''); }
+        });
+
+        const foot = form.querySelector('.form-modal-actions');
+        const submitBtn = foot?.querySelector('[data-fm-submit]');
+        if (foot && submitBtn) {
+          const prevBtn = document.createElement('button');
+          prevBtn.type = 'button';
+          prevBtn.className = 'btn';
+          prevBtn.id = 'sv-prev-btn';
+          prevBtn.textContent = t('previewDiff');
+          foot.insertBefore(prevBtn, submitBtn);
+          prevBtn.addEventListener('click', () => {
+            const payload = read(form);
+            if (!validate(form, payload, setErr)) return;
+            withBusy(prevBtn, async () => {
+              try {
+                const p = await keelAPI.previewService(payload, existing ? 'update' : 'create');
+                const box = form.querySelector('#sv-prev');
+                box.innerHTML = `<div class="stack-v">${renderDiff(p.diff)}<pre class="code-block">${esc(p.rendered_config || '')}</pre>${renderCommands(p.equivalent_commands, '', { dryRun: p.dry_run })}</div>`;
+                bindDiffControls(box);
+              } catch (err) { toast(err.message, 'error'); }
+            });
+          });
+        }
+      },
+      onSubmit: async ({ form, setFieldError: setErr }) => {
+        const payload = read(form);
+        if (!validate(form, payload, setErr)) return false;
+        await keelAPI.saveService(payload, Boolean(existing));
+        toast(t('common.saved'), 'ok');
+        ctx.refresh();
+        return true;
       },
     });
   };
@@ -136,25 +216,6 @@ export async function mount(el, ctx) {
     b.addEventListener('click', () => ctx.navigate('logs', { params: { source: `service:${b.dataset.slog}` } }))
   );
   el.querySelectorAll('[data-sact]').forEach((b) =>
-    b.addEventListener('click', () =>
-      withBusy(b, async () => {
-        try {
-          const res = await keelAPI.serviceAction(b.dataset.sname, b.dataset.sact);
-          openDrawer({ title: `${b.dataset.sname} (${b.dataset.sact})`, bodyHTML: `<div class="stack-v">${res.command ? renderCommands([res.command]) : ''}<pre class="code-block">${esc(res.output || 'OK')}</pre></div>` });
-          ctx.refresh();
-        } catch (err) { toast(err.message, 'error'); }
-      })
-    )
-  );
-  el.querySelectorAll('[data-del-svc]').forEach((b) =>
-    b.addEventListener('click', async () => {
-      const name = b.dataset.delSvc;
-      const ok = await confirmDialog({ title: t('confirmDeleteTitle', { name }), message: t('confirmDeleteReversible'), danger: true });
-      if (!ok) return;
-      withBusy(b, async () => {
-        try { await keelAPI.deleteService(name); toast(t('common.deleted'), 'ok'); ctx.refresh(); }
-        catch (err) { toast(err.message, 'error'); }
-      });
-    })
+    b.addEventListener('click', () => runServiceAction(b.dataset.sname, b.dataset.sact, b))
   );
 }

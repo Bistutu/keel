@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="pg_dump"
+sim_fail_if "$TOOL" "dump" "pg_dump: error: connection failed (simulated)" "$@"
+printf -- '-- PostgreSQL database dump (testsim)\n'
+printf 'CREATE TABLE public.users (id integer PRIMARY KEY, name text);\n'
+printf "INSERT INTO public.users VALUES (1, 'alice'), (2, 'bob');\n"
+sim_done "$TOOL" 0 "$@"

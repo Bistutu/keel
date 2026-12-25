@@ -18,7 +18,7 @@
 
 </div>
 
-Keel **v1.1.2** 打包为单个静态 Go 二进制（`CGO_ENABLED=0`），**零第三方 Go 依赖**，**零运行时 npm 依赖**。运行控制面本身不需要额外安装 Postgres、Redis、Python 或其他后台守护进程。所有站点、Compose 应用、`systemd` 服务、防火墙规则和计划任务均以人类可读的标准文件落盘——**随时停用或卸载 Keel，线上服务照常运行**。
+Keel **v1.3.0** 打包为单个静态 Go 二进制（`CGO_ENABLED=0`），**零第三方 Go 依赖**，**零运行时 npm 依赖**。运行控制面本身不需要额外安装 Postgres、Redis、Python 或其他后台守护进程。所有站点、Compose 应用、`systemd` 服务、防火墙规则和计划任务均以人类可读的标准文件落盘——**随时停用或卸载 Keel，线上服务照常运行**。
 
 <div align="center">
 <table>
@@ -37,7 +37,7 @@ Keel **v1.1.2** 打包为单个静态 Go 二进制（`CGO_ENABLED=0`），**零�
 
 ## 为什么选择 Keel？
 
-| 维度 | 传统面板 / 重型 PaaS | **Keel v1.1.2** |
+| 维度 | 传统面板 / 重型 PaaS | **Keel v1.3.0** |
 | :--- | :--- | :--- |
 | **配置真相源** | 黑盒内部数据库，难迁移 | **纯标准文件** + 可选本地 Git 同步 |
 | **SSH 手改兼容** | 下次保存静默覆盖 | **SHA-256 漂移检测**，一键采纳或回滚 |
@@ -52,16 +52,16 @@ Keel **v1.1.2** 打包为单个静态 Go 二进制（`CGO_ENABLED=0`），**零�
 - **零锁定，纯文件驱动**：反向代理配置（`Caddyfile` / Nginx server 块）、Docker Compose、`systemd` 单元、防火墙规则与定时任务都保存为标准文件，随时可用 SSH 直接查看、修改或纳入本地 Git 版本管理。
 - **变更可预览、可回滚**：所有受管配置在应用前都会执行语法校验（`caddy validate`、`nginx -t`、`nft -c`、`sshd -t -f`）、生成统一 Diff、保存内容寻址快照并原子写入；在 SSH 中手动改过的文件会通过 SHA-256 漂移检测提示，由你决定采纳还是回滚。
 - **防失联安全机制**：防火墙修改强制校验受保护端口（默认 `[22, 8090]`），通过 `keel_docker_guard` 防止容器端口绕过宿主机规则，并在生效后启动持久化的 60 秒 Deadman 定时器——未确认即自动恢复上一版本。
-- **为 AI Agent 设计的受控协作**：内置双传输 MCP 服务（`keel mcp` stdio 与 `POST /mcp` HTTP），提供 **20 个分组工具**、**6 个资源**、**4 个 URI 模板**与 **6 个 Prompt**。默认以 `propose_only` 接入，密钥读取（`read_sensitive`）与提案权限相互隔离；高风险操作需显式确认，多步变更失败时按严格 LIFO 顺序自动补偿回滚。
+- **为 AI Agent 设计的受控协作**：内置双传输 MCP 服务（`keel mcp` stdio 与 `POST /mcp` HTTP），提供 **20 个分组工具**、**13 个静态资源**、**6 个 URI 模板**与 **6 个 Prompt**。默认以 `propose_only` 接入，密钥读取（`read_sensitive`）与提案权限相互隔离；高风险操作需显式确认，多步变更失败时按严格 LIFO 顺序自动补偿回滚。
 - **覆盖上线到日常运维的完整工作流**：
-  - **站点与 HTTPS**：支持 Caddy/Nginx 反向代理、多上游负载均衡、重定向、IP 黑白名单、`basic_auth`、gzip、限流、访问日志统计，以及 Let's Encrypt v2 ACME 签发与续签（`http-01` / `dns-01`，默认先走 staging 环境防止误触限流）。
-  - **容器、应用与系统服务**：Docker Compose 编排、容器/镜像/卷/网络/`df`/`prune` 管理、`docker run` 转 Compose 工具、原生 `systemd` 服务管理，以及 **24 款离线内置应用模板**（覆盖 10 个分类）。
-  - **数据库管理**：支持 MySQL、MariaDB、PostgreSQL、Redis 与 SQLite，密码隔离存入保险库，查询工作台默认只读，支持库级账号创建与 `0600` gzip + SHA-256 导出备份。
-  - **安全加固与权限**：`sshd_config` Diff/备份/`sshd -t`、`authorized_keys` 管理、Fail2ban 状态与解封、活跃会话、`/etc/hosts` 编辑、多用户 RBAC（`admin`/`operator`/`viewer`）、TOTP 双因素认证及敏感接口 `sessionOnly` 隔离。
-  - **备份、计划任务与监控**：6 类内置定时任务（`shell`、`backup_site`、`backup_db`、`url_curl`、`clean_logs`、`renew_ssl`），流式分块加密备份 `KEELENC2`（兼容读取 `KEELENC1`）与两阶段安全恢复，主机监控与 **8** 类告警规则（Webhook / Slack / Discord / Telegram），隔离文件管理器（回收站、批量操作、安全解压）、白名单诊断控制台、受控 WebSocket 终端与实时 SSE 日志流。
+  - **站点与 HTTPS**：支持 Caddy/Nginx 反向代理、多上游负载均衡、重定向、IP 黑白名单、`basic_auth`、gzip、Nginx 真实限流、访问日志统计，以及 Let's Encrypt v2 ACME 签发与自动续签（`http-01` / `dns-01` 支持 Cloudflare、阿里云 DNS、DNSPod，默认先走 staging 环境防止误触限流）。
+  - **容器、应用与系统服务**：直连 `/var/run/docker.sock` HTTP/1.1（自动回退 CLI）、Docker Compose 编排、容器/镜像/卷/网络/`df`/`prune` 管理、`docker run` 转 Compose 工具、原生 `systemd` 服务管理，以及 **24 款离线内置应用模板**（覆盖 10 个分类）。
+  - **数据库管理**：支持 MySQL、MariaDB、PostgreSQL、Redis 与 SQLite，密码隔离存入保险库，查询工作台默认只读，支持库级账号创建与流式 `0600` gzip + SHA-256 导出备份。
+  - **安全加固与权限**：`sshd_config` Diff/备份/`sshd -t`、`authorized_keys` 管理、Fail2ban 状态与解封、活跃会话、`/etc/hosts` 编辑、多用户 RBAC（`admin`/`operator`/`viewer`）、TOTP 双因素认证、防篡改 SHA-256 审计哈希链及敏感接口 `sessionOnly` 隔离。
+  - **备份、计划任务与监控**：6 类内置定时任务（`shell`、`backup_site_config`、`backup_db`、`url_curl`、`clean_keel_logs`、`renew_ssl`），流式分块加密备份 `KEELENC2`（兼容读取 `KEELENC1`）、S3 异地灾备与两阶段安全恢复，主机监控、主动 HTTP/TCP 拨测与 **9** 类告警规则、**9** 种通知通道（Webhook / Slack / Discord / Telegram / 钉钉 / 飞书 / 企业微信 / Bark / Ntfy），隔离文件管理器（回收站、批量操作、安全解压）、白名单诊断控制台、受控 `xterm.js` WebSocket 终端与实时 SSE 日志流。
 - **诚实的驱动探测**：当宿主机未安装 `caddy`、`nginx`、`docker`、`nft`、`ufw`、`iptables`、`systemctl` 或数据库客户端时，Keel 会明确返回 `dry_run: true`，绝不伪造成功。
 
-完整技术规格（内置资源体积、`KEELENC2` 二进制格式、SSRF 防护与代码模块分布）请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+完整技术规格（内置资源体积、`KEELENC2` 二进制格式、SSRF 防护、本地仿真测试框架与代码模块分布）请参阅 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
 
 ## 快速开始
 
@@ -104,27 +104,29 @@ keel serve --data ./data --addr 127.0.0.1:8090
 }
 ```
 
-HTTP Bearer 令牌配置及全部 **20 个工具**、**6 个资源**、**4 个 URI 模板**与 **6 个 Prompt** 说明见 [docs/MCP.md](./docs/MCP.md)。
+HTTP Bearer 令牌配置及全部 **20 个工具**、**13 个静态资源**、**6 个 URI 模板**与 **6 个 Prompt** 说明见 [docs/MCP.md](./docs/MCP.md)。
 
 ### Docker
 
 ```bash
-# 默认 Alpine 运行镜像（含 ca-certificates、tzdata、git；非 root UID 10001）
-docker build -t keel:local .
-docker run -d --name keel -p 127.0.0.1:8090:8090 -v keel-data:/data keel:local
+# 直接拉取多架构 GHCR 镜像（linux/amd64、linux/arm64、linux/arm/v7；非 root UID 10001）
+docker run -d --name keel -p 127.0.0.1:8090:8090 -v keel-data:/data ghcr.io/bistutu/keel:latest
 
-# 精简 scratch 镜像
+# 或从源码本地构建（默认 Alpine，亦支持非 root scratch 精简镜像）
+docker build -t keel:local .
 docker build --target runtime-minimal -t keel:minimal .
 ```
 
-推荐参考加固版 [docker-compose.yml](./docker-compose.yml)（`read_only: true`、`cap_drop: [ALL]`、默认仅映射回环地址）。
+推荐参考加固版 [docker-compose.yml](./docker-compose.yml)（`read_only: true`、`cap_drop: [ALL]`、回环映射、日志轮转及可选 `--profile docker-proxy`）。
 
 ### 一键安装脚本（Linux / macOS）
 
 ```bash
 sh scripts/install.sh --dry-run
 sh scripts/install.sh --service systemd --profile safe --dry-run
-sh scripts/install.sh --uninstall   # 保留受管数据与正在运行的服务
+sudo sh scripts/install.sh --upgrade --service systemd --profile safe   # 自动重启、健康检查与失败回滚
+sudo sh scripts/install.sh --rollback                                   # 一键回滚至 keel.prev
+sh scripts/install.sh --uninstall                                       # 保留受管数据与正在运行的服务
 ```
 
 更多安装方式与反向代理配置请查看 [docs/GETTING_STARTED.md](./docs/GETTING_STARTED.md) 和 [docs/CONFIGURATION.md](./docs/CONFIGURATION.md)。
@@ -145,6 +147,7 @@ keel revisions      [--data ./data] [--target ...]
 keel rollback       <revision-id> [--data ./data]
 keel drift          [--data ./data]
 keel backup         [--data ./data] [--policy pol-default] [--passphrase-env KEEL_BACKUP_KEY]
+keel audit          verify [--data ./data] [--full] [--json]
 keel token          create|list|revoke [--data ./data] [--name n] [--scope s] [--ttl 0] [id]
 keel seed           [--data ./data]
 keel version        [--verbose|--json]
@@ -153,12 +156,13 @@ keel version        [--verbose|--json]
 ## 测试与回归
 
 ```bash
-# 一键回归（零依赖检查、CSP/链接校验、gofmt、go vet、-race 测试、前端单测、install.sh 演练、跨平台构建）
+# 一键回归（零依赖检查、CSP/链接/文档同步校验、gofmt、go vet、-race 测试、前端单测、install.sh 演练、跨平台构建）
 ./scripts/regression.sh
 ```
 
-- **Go 包**：共 `22` 个包（`cmd/keel`、`web` 与 `20` 个 `internal/*` 包），全部通过 `-race` 测试且零第三方依赖。
+- **Go 包**：共 `24` 个包（`cmd/keel`、`web` 与 `22` 个 `internal/*` 包，含本地仿真框架 `internal/testsim`），全部通过 `-race` 测试且零第三方依赖。
 - **前端测试**：`node --test --test-concurrency=1 web/tests/*.test.mjs`
+- **仿真与浏览器 E2E**：`make test-sim`、`make test-e2e`
 - **基准测试**：`make bench`
 
 ## 文档索引
@@ -170,7 +174,7 @@ keel version        [--verbose|--json]
 - [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) — CLI 参数、环境变量、数据目录与反向代理配置
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Config-as-Source 架构、变更流水线、`KEELENC2` 与技术规格
 - [docs/API.md](./docs/API.md) — 完整 REST / SSE / WebSocket API 参考
-- [docs/MCP.md](./docs/MCP.md) — MCP 接入、20 个工具、6 个资源、4 个模板与 6 个 Prompt
+- [docs/MCP.md](./docs/MCP.md) — MCP 接入、20 个工具、13 个静态资源、6 个模板与 6 个 Prompt
 - [docs/SECURITY.md](./docs/SECURITY.md) — 安全模型、`sessionOnly` 边界、SSRF 防护与威胁模型
 - [docs/OPERATIONS.md](./docs/OPERATIONS.md) — `systemd`、升级、加密备份、漂移与告警运维手册
 - [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) — 故障排查与常见问题

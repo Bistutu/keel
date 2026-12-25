@@ -122,6 +122,33 @@ func TestAnalyzeAccessLogFileSecurityAndTail(t *testing.T) {
 	}
 }
 
+func TestAnalyzeAccessLogCardinalityCap(t *testing.T) {
+	// Emit >maxAccessLogCardinality unique paths and IPs to prove memory stays bounded
+	// while total request counters remain exact.
+	total := maxAccessLogCardinality + 500
+	var b bytes.Buffer
+	b.Grow(total * 96)
+	for i := 0; i < total; i++ {
+		fmt.Fprintf(&b, `{"ts":1734696001,"status":200,"size":10,"request":{"client_ip":"10.%d.%d.%d","method":"GET","uri":"/scan/%d"}}`+"\n",
+			(i>>16)&0xff, (i>>8)&0xff, i&0xff, i)
+	}
+	// Repeat the first entry 5 extra times so it clearly wins TopPaths/TopIPs.
+	for i := 0; i < 5; i++ {
+		b.WriteString(`{"ts":1734696001,"status":200,"size":10,"request":{"client_ip":"10.0.0.0","method":"GET","uri":"/scan/0"}}` + "\n")
+	}
+
+	stats := AnalyzeAccessLogReader(&b, 100)
+	if stats.TotalRequests != int64(total+5) {
+		t.Fatalf("TotalRequests = %d, want %d", stats.TotalRequests, total+5)
+	}
+	if len(stats.TopPaths) != 100 || stats.TopPaths[0].Key != "/scan/0" || stats.TopPaths[0].Count != 6 {
+		t.Fatalf("unexpected TopPaths under cardinality cap: len=%d top0=%+v", len(stats.TopPaths), stats.TopPaths[0])
+	}
+	if len(stats.TopIPs) != 100 || stats.TopIPs[0].Key != "10.0.0.0" || stats.TopIPs[0].Count != 6 {
+		t.Fatalf("unexpected TopIPs under cardinality cap: len=%d top0=%+v", len(stats.TopIPs), stats.TopIPs[0])
+	}
+}
+
 func buildNginxLog20MB() []byte {
 	var b bytes.Buffer
 	b.Grow(20<<20 + 4096)

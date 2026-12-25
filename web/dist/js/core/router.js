@@ -10,7 +10,7 @@ export const NAV_GROUPS = [
 
 export const OVERVIEW_TABS = ['overview', 'processes', 'topology', 'probes'];
 
-// Keep processes and topology directly routable until Wave 2 mounts them as overview tabs.
+// Legacy standalone views preserved in VALID_VIEWS for compatibility; canonicalized via ROUTE_ALIASES to Overview tabs.
 export const LEGACY_VIEWS = ['processes', 'topology'];
 
 export const VALID_VIEWS = new Set([
@@ -19,6 +19,8 @@ export const VALID_VIEWS = new Set([
 ]);
 
 export const ROUTE_ALIASES = {
+  processes: { view: 'overview', params: { tab: 'processes' } },
+  topology: { view: 'overview', params: { tab: 'topology' } },
   stacks: { view: 'containers', params: { tab: 'stacks' } },
   docker: { view: 'containers', params: { tab: 'containers' } },
   certs: { view: 'sites', params: { tab: 'certs' } },
@@ -58,6 +60,57 @@ function safeDecode(seg) {
   }
 }
 
+function cleanParams(params = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(params || {})) {
+    if (k && k.length <= 40 && v !== undefined && v !== null && v !== '') {
+      out[k] = String(v);
+    }
+  }
+  return out;
+}
+
+function resolveCanonical(rawView, rawParams = {}) {
+  const first = String(rawView || '').trim().toLowerCase();
+  const params = cleanParams(rawParams);
+  const alias = ROUTE_ALIASES[first];
+  if (alias) {
+    const merged = cleanParams({ ...alias.params, ...params });
+    // Map legacy #/ops?tab=files|console|cron straight to dedicated views.
+    if (first === 'ops' && params.tab === 'files') {
+      delete merged.tab;
+      return { view: 'files', params: merged };
+    }
+    if (first === 'ops' && params.tab === 'console') {
+      delete merged.tab;
+      return { view: 'terminal', params: merged };
+    }
+    if (first === 'ops' && params.tab === 'cron') {
+      return { view: 'automation', params: { ...merged, tab: 'cron' } };
+    }
+    return { view: alias.view, params: merged };
+  }
+  if (VALID_VIEWS.has(first)) {
+    return { view: first, params };
+  }
+  return { view: 'overview', params: {} };
+}
+
+function formatCanonicalHash(view, id = '', params = {}) {
+  let path = `#/${view}`;
+  if (id && id !== '.' && id !== '..' && SAFE_SEGMENT.test(String(id))) {
+    path += `/${encodeURIComponent(String(id))}`;
+  }
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v !== undefined && v !== null && v !== '') {
+      sp.set(k, String(v));
+    }
+  }
+  const qs = sp.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
 export function parseRoute(hashInput) {
   const raw = String(hashInput || '').replace(/^#\/?/, '').trim();
   if (!raw) {
@@ -80,49 +133,34 @@ export function parseRoute(hashInput) {
     }
   }
 
-  if (VALID_VIEWS.has(first)) {
-    return { view: first, id, params, raw: buildHash(first, id, params) };
+  if (!ROUTE_ALIASES[first] && !VALID_VIEWS.has(first)) {
+    return { view: 'overview', id: '', params: {}, raw: '#/overview' };
   }
 
-  const alias = ROUTE_ALIASES[first];
-  if (alias) {
-    const merged = { ...alias.params, ...params };
-    // Map legacy #/ops?tab=files|console|cron straight to new dedicated views.
-    if (first === 'ops' && params.tab === 'files') {
-      delete merged.tab;
-      return { view: 'files', id, params: merged, raw: buildHash('files', id, merged) };
-    }
-    if (first === 'ops' && params.tab === 'console') {
-      delete merged.tab;
-      return { view: 'terminal', id, params: merged, raw: buildHash('terminal', id, merged) };
-    }
-    if (first === 'ops' && params.tab === 'cron') {
-      return { view: 'automation', id, params: { ...merged, tab: 'cron' }, raw: buildHash('automation', id, { ...merged, tab: 'cron' }) };
-    }
-    return { view: alias.view, id, params: merged, raw: buildHash(alias.view, id, merged) };
-  }
-
-  return { view: 'overview', id: '', params: {}, raw: '#/overview' };
+  const resolved = resolveCanonical(first, params);
+  return {
+    view: resolved.view,
+    id,
+    params: resolved.params,
+    raw: formatCanonicalHash(resolved.view, id, resolved.params),
+  };
 }
 
 export function buildHash(view, id = '', params = {}) {
-  const safeView = VALID_VIEWS.has(view) ? view : 'overview';
-  let path = `#/${safeView}`;
-  if (id && id !== '.' && id !== '..' && SAFE_SEGMENT.test(String(id))) {
-    path += `/${encodeURIComponent(String(id))}`;
+  const rawView = String(view || '').trim();
+  if (rawView.startsWith('#') || rawView.includes('?') || rawView.includes('/')) {
+    const parsed = parseRoute(rawView);
+    const mergedParams = cleanParams({ ...parsed.params, ...params });
+    return formatCanonicalHash(parsed.view, id || parsed.id, mergedParams);
   }
-  const sp = new URLSearchParams();
-  for (const [k, v] of Object.entries(params || {})) {
-    if (v !== undefined && v !== null && v !== '') {
-      sp.set(k, String(v));
-    }
-  }
-  const qs = sp.toString();
-  return qs ? `${path}?${qs}` : path;
+  const resolved = resolveCanonical(rawView, params);
+  const safeID = ROUTE_ALIASES[rawView.toLowerCase()] || VALID_VIEWS.has(rawView.toLowerCase()) ? id : '';
+  return formatCanonicalHash(resolved.view, safeID, resolved.params);
 }
 
 export function matchRoute(hashInput, targetView) {
-  return parseRoute(hashInput).view === targetView;
+  const canonicalTarget = resolveCanonical(targetView).view;
+  return parseRoute(hashInput).view === canonicalTarget;
 }
 
 /**
@@ -149,32 +187,61 @@ export function syncTabParam(tab, { key = 'tab', getWindow = () => (typeof windo
 
 export function createRouter({ onChange, shouldBlock = null, getWindow = () => window } = {}) {
   let current = parseRoute(getWindow()?.location?.hash || '');
+  let guardGen = 0;
 
   const syncCurrent = (next) => {
     current = next;
   };
 
-  const allowTransition = (next, prev) => {
-    if (typeof shouldBlock !== 'function') return true;
+  const checkBlock = (next, prev) => {
+    if (typeof shouldBlock !== 'function') return false;
     try {
-      return !shouldBlock(next, prev);
+      return shouldBlock(next, prev);
     } catch {
-      return true;
+      return false;
     }
+  };
+
+  const commit = (parsed, { replace = false, updateHash = true } = {}) => {
+    const win = getWindow();
+    current = parsed;
+    if (win && updateHash) {
+      if (replace && win.history && typeof win.history.replaceState === 'function') {
+        win.history.replaceState(null, '', parsed.raw);
+      } else if (win.location.hash !== parsed.raw) {
+        win.location.hash = parsed.raw;
+      }
+    }
+    if (typeof onChange === 'function') onChange(parsed);
+    return parsed;
   };
 
   const handleHashChange = () => {
     const win = getWindow();
     const next = parseRoute(win?.location?.hash || '');
     if (next.raw === current.raw) return;
-    if (!allowTransition(next, current)) {
+    const blocked = checkBlock(next, current);
+    if (blocked && typeof blocked.then === 'function') {
+      const prev = current;
+      const myGen = ++guardGen;
+      if (win && win.history && typeof win.history.replaceState === 'function') {
+        win.history.replaceState(null, '', prev.raw);
+      }
+      Promise.resolve(blocked)
+        .then((isBlocked) => {
+          if (myGen !== guardGen || isBlocked) return;
+          commit(next, { replace: true, updateHash: true });
+        })
+        .catch(() => { /* keep previous route on guard error */ });
+      return;
+    }
+    if (blocked) {
       if (win && win.history && typeof win.history.replaceState === 'function') {
         win.history.replaceState(null, '', current.raw);
       }
       return;
     }
-    current = next;
-    if (typeof onChange === 'function') onChange(next);
+    commit(next, { updateHash: false });
   };
 
   function start() {
@@ -192,20 +259,21 @@ export function createRouter({ onChange, shouldBlock = null, getWindow = () => w
   function navigate(view, { id = '', params = {}, replace = false, force = false } = {}) {
     const hash = buildHash(view, id, params);
     const parsed = parseRoute(hash);
-    if (!force && parsed.raw !== current.raw && !allowTransition(parsed, current)) {
-      return current;
-    }
-    const win = getWindow();
-    current = parsed;
-    if (win) {
-      if (replace && win.history && typeof win.history.replaceState === 'function') {
-        win.history.replaceState(null, '', hash);
-      } else if (win.location.hash !== hash) {
-        win.location.hash = hash;
+    if (!force && parsed.raw !== current.raw) {
+      const blocked = checkBlock(parsed, current);
+      if (blocked && typeof blocked.then === 'function') {
+        const myGen = ++guardGen;
+        return Promise.resolve(blocked)
+          .then((isBlocked) => {
+            if (myGen !== guardGen || isBlocked) return current;
+            return commit(parsed, { replace, updateHash: true });
+          })
+          .catch(() => current);
       }
+      if (blocked) return current;
     }
-    if (typeof onChange === 'function') onChange(parsed);
-    return parsed;
+    guardGen += 1;
+    return commit(parsed, { replace, updateHash: true });
   }
 
   return {

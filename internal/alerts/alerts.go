@@ -24,12 +24,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	maxEventsFileBytes = 2 * 1024 * 1024
-	maxResponseBody    = 4096
+	maxEventsFileBytes  = 2 * 1024 * 1024
+	maxResponseBody     = 4096
+	recentEventsRingCap = 128
 )
 
 // Supported rule types.
@@ -158,14 +160,19 @@ type Event struct {
 
 // Engine evaluates alert rules, persists state/history, and dispatches alerts.
 type Engine struct {
-	mu       sync.RWMutex
-	dir      string
-	client   *http.Client
-	secrets  SecretResolver
-	now      func() time.Time
-	rules    []Rule
-	channels []Channel
-	states   map[string]RuleState
+	mu           sync.RWMutex
+	dir          string
+	client       *http.Client
+	secrets      SecretResolver
+	now          func() time.Time
+	rules        []Rule
+	channels     []Channel
+	states       map[string]RuleState
+	eventsGen    atomic.Uint64
+	recentRing   [recentEventsRingCap]Event
+	recentHead   int
+	recentCount  int
+	recentHasAll bool
 }
 
 // New creates an Engine backed by <DataDir>/alerts/.
@@ -201,6 +208,12 @@ func New(opts Options) (*Engine, error) {
 	return e, nil
 }
 
+// EventsGen returns a monotonically increasing generation counter bumped whenever
+// alert events are appended or modified.
+func (e *Engine) EventsGen() uint64 {
+	return e.eventsGen.Load()
+}
+
 func (e *Engine) rulesPath() string    { return filepath.Join(e.dir, "rules.json") }
 func (e *Engine) channelsPath() string { return filepath.Join(e.dir, "channels.json") }
 func (e *Engine) statePath() string    { return filepath.Join(e.dir, "state.json") }
@@ -219,6 +232,7 @@ func (e *Engine) loadLocked() {
 	if e.states == nil {
 		e.states = make(map[string]RuleState)
 	}
+	e.loadRecentEventsLocked()
 }
 
 func writeAtomic(path string, data []byte) error {
@@ -397,14 +411,69 @@ func (e *Engine) State() map[string]RuleState {
 	return cp
 }
 
-// ListEvents returns the most recent alert events (newest first) using a tail-seek
-// fast path under RLock instead of scanning the entire events.jsonl from byte 0.
+func cloneEvent(ev Event) Event {
+	if len(ev.ChannelResults) > 0 {
+		ev.ChannelResults = append([]DeliveryResult(nil), ev.ChannelResults...)
+	}
+	return ev
+}
+
+func (e *Engine) pushRecentLocked(ev Event) {
+	if e.recentCount == recentEventsRingCap {
+		e.recentHasAll = false
+	}
+	e.recentRing[e.recentHead] = cloneEvent(ev)
+	e.recentHead = (e.recentHead + 1) % recentEventsRingCap
+	if e.recentCount < recentEventsRingCap {
+		e.recentCount++
+	}
+}
+
+func (e *Engine) loadRecentEventsLocked() {
+	e.recentHead = 0
+	e.recentCount = 0
+	e.recentHasAll = true
+	evs := e.readEventsTailLocked(recentEventsRingCap + 1)
+	if len(evs) > recentEventsRingCap {
+		evs = evs[:recentEventsRingCap]
+		e.recentHasAll = false
+	}
+	for i := len(evs) - 1; i >= 0; i-- {
+		e.recentRing[e.recentHead] = cloneEvent(evs[i])
+		e.recentHead = (e.recentHead + 1) % recentEventsRingCap
+		e.recentCount++
+	}
+}
+
+// ListEvents returns the most recent alert events (newest first). Recent reads
+// satisfied by the 128-entry in-memory ring buffer perform zero disk I/O; larger
+// requests fall back to tail-seeking events.jsonl under RLock.
 func (e *Engine) ListEvents(limit int) []Event {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	if limit <= e.recentCount || e.recentHasAll {
+		n := e.recentCount
+		if limit < n {
+			n = limit
+		}
+		out := make([]Event, n)
+		idx := e.recentHead
+		for i := 0; i < n; i++ {
+			idx--
+			if idx < 0 {
+				idx = recentEventsRingCap - 1
+			}
+			out[i] = cloneEvent(e.recentRing[idx])
+		}
+		return out
+	}
+	return e.readEventsTailLocked(limit)
+}
+
+func (e *Engine) readEventsTailLocked(limit int) []Event {
 	f, err := os.Open(e.eventsPath())
 	if err != nil {
 		return []Event{}
@@ -857,14 +926,23 @@ func (e *Engine) appendEvent(ev Event) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if fi, err := os.Stat(e.eventsPath()); err == nil && fi.Size() >= maxEventsFileBytes {
-		_ = os.Rename(e.eventsPath(), e.eventsPath()+".1")
+		if os.Rename(e.eventsPath(), e.eventsPath()+".1") == nil {
+			e.recentHead = 0
+			e.recentCount = 0
+			e.recentHasAll = true
+		}
 	}
 	f, err := os.OpenFile(e.eventsPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
-	defer f.Close()
-	_, _ = f.Write(append(b, '\n'))
+	_, wErr := f.Write(append(b, '\n'))
+	_ = f.Close()
+	if wErr != nil {
+		return
+	}
+	e.pushRecentLocked(ev)
+	e.eventsGen.Add(1)
 }
 
 func (e *Engine) hasSecret(key string) bool {

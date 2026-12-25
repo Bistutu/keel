@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,43 +47,121 @@ type dockerSockClient struct {
 // docker CLI fallback.
 func (m *Manager) SetDockerSocketPath(sockPath string) {
 	m.mu.Lock()
+	if m.dockerSock != nil && m.dockerSock.client != nil {
+		m.dockerSock.client.CloseIdleConnections()
+	}
 	m.dockerSockOverride = strings.TrimSpace(sockPath)
 	m.dockerSockSet = true
 	m.dockerSock = nil
+	m.resolvedSockValid = false
+	m.resolvedSockPath = ""
 	m.dockerChecked = time.Time{}
 	m.dockerAvail = false
 	m.composeEngine = ""
 	m.mu.Unlock()
+	m.invalidateContainerCache()
+}
+
+// candidateDockerSockets returns well-known Docker & Podman Unix socket paths
+// in priority order across Linux (rootful/rootless Docker & Podman) and macOS
+// (Docker Desktop, Colima, OrbStack).
+func candidateDockerSockets(xdgRuntimeDir, homeDir string) []string {
+	cands := make([]string, 0, 7)
+	cands = append(cands, defaultDockerSocketPath)
+	if xdg := strings.TrimSpace(xdgRuntimeDir); xdg != "" {
+		cands = append(cands,
+			filepath.Join(xdg, "docker.sock"),
+			filepath.Join(xdg, "podman", "podman.sock"),
+		)
+	}
+	cands = append(cands, "/run/podman/podman.sock")
+	if home := strings.TrimSpace(homeDir); home != "" {
+		cands = append(cands,
+			filepath.Join(home, ".docker", "run", "docker.sock"),
+			filepath.Join(home, ".colima", "default", "docker.sock"),
+			filepath.Join(home, ".orbstack", "run", "docker.sock"),
+		)
+	}
+	return cands
+}
+
+func isUnixSocket(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.Mode()&os.ModeSocket != 0
 }
 
 // resolveDockerSocket returns the Unix socket path to use for direct Engine API
-// requests, or "" when Keel should fall back to the docker CLI.
+// requests, or "" when Keel should fall back to the docker/podman CLI.
+// Results are cached under m.mu keyed by PATH/DOCKER_HOST/XDG_RUNTIME_DIR/HOME
+// so hot socket calls never repeat exec.LookPath or os.Stat scans.
 func (m *Manager) resolveDockerSocket() string {
-	m.mu.Lock()
-	overrideSet := m.dockerSockSet
-	overridePath := m.dockerSockOverride
-	m.mu.Unlock()
+	curPath := os.Getenv("PATH")
+	curHost := strings.TrimSpace(os.Getenv("DOCKER_HOST"))
+	curXDG := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
+	curHome := strings.TrimSpace(os.Getenv("HOME"))
+	now := time.Now()
 
-	if overrideSet {
+	m.mu.Lock()
+	if m.dockerSockSet {
+		overridePath := m.dockerSockOverride
+		m.mu.Unlock()
 		return overridePath
 	}
-	if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); dh != "" {
-		if strings.HasPrefix(dh, "unix://") {
-			return strings.TrimPrefix(dh, "unix://")
+	if m.resolvedSockValid &&
+		m.resolvedSockEnvPath == curPath &&
+		m.resolvedSockEnvHost == curHost &&
+		m.resolvedSockEnvXDG == curXDG &&
+		m.resolvedSockEnvHome == curHome &&
+		now.Sub(m.resolvedSockAt) < capabilityCacheTTL {
+		p := m.resolvedSockPath
+		m.mu.Unlock()
+		return p
+	}
+	m.mu.Unlock()
+
+	resolved := m.discoverDockerSocket(curPath, curHost, curXDG, curHome)
+
+	m.mu.Lock()
+	if !m.dockerSockSet {
+		m.resolvedSockPath = resolved
+		m.resolvedSockAt = time.Now()
+		m.resolvedSockEnvPath = curPath
+		m.resolvedSockEnvHost = curHost
+		m.resolvedSockEnvXDG = curXDG
+		m.resolvedSockEnvHome = curHome
+		m.resolvedSockValid = true
+	}
+	m.mu.Unlock()
+	return resolved
+}
+
+func (m *Manager) discoverDockerSocket(curPath, curHost, curXDG, curHome string) string {
+	if curHost != "" {
+		if strings.HasPrefix(curHost, "unix://") {
+			return strings.TrimPrefix(curHost, "unix://")
 		}
-		// Non-unix DOCKER_HOST (e.g. tcp:// or ssh://) falls back to docker CLI.
+		// Non-unix DOCKER_HOST (e.g. tcp:// or ssh://) falls back to CLI.
 		return ""
 	}
-	// If PATH overrides docker with a custom binary (e.g. fake CLI in tests),
-	// or PATH contains no standard system dirs and no docker binary, use CLI mode.
+	// If PATH overrides docker/podman with a custom binary (e.g. fake CLI in tests),
+	// or PATH contains no standard system dirs and no container binary, use CLI mode.
 	if p, err := exec.LookPath("docker"); err == nil {
 		if !isStandardBinPath(p) {
 			return ""
 		}
-	} else if !pathHasStandardDir(os.Getenv("PATH")) {
+	} else if p2, err2 := exec.LookPath("podman"); err2 == nil {
+		if !isStandardBinPath(p2) {
+			return ""
+		}
+	} else if !pathHasStandardDir(curPath) {
 		return ""
 	}
-	return defaultDockerSocketPath
+	for _, cand := range candidateDockerSockets(curXDG, curHome) {
+		if isUnixSocket(cand) {
+			return cand
+		}
+	}
+	return ""
 }
 
 func isStandardBinPath(p string) bool {
@@ -113,6 +194,9 @@ func (m *Manager) getDockerSockClient(sockPath string) *http.Client {
 	if m.dockerSock != nil && m.dockerSock.path == sockPath {
 		return m.dockerSock.client
 	}
+	if m.dockerSock != nil && m.dockerSock.client != nil {
+		m.dockerSock.client.CloseIdleConnections()
+	}
 	dialer := &net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		Proxy: nil,
@@ -133,13 +217,6 @@ func (m *Manager) dockerSockGET(ctx context.Context, timeout time.Duration, apiP
 	sockPath := m.resolveDockerSocket()
 	if sockPath == "" {
 		return nil, 0, errDockerSockDisabled
-	}
-	fi, err := os.Stat(sockPath)
-	if err != nil {
-		return nil, 0, err
-	}
-	if fi.Mode()&os.ModeSocket == 0 {
-		return nil, 0, fmt.Errorf("docker socket path %q is not a unix socket", sockPath)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -175,11 +252,117 @@ func (m *Manager) dockerSockPing(ctx context.Context) (bool, bool) {
 	if sockPath == "" {
 		return false, false
 	}
+	if !isUnixSocket(sockPath) {
+		return false, false
+	}
 	_, status, err := m.dockerSockGET(ctx, 2*time.Second, "/_ping")
 	if err != nil || status != http.StatusOK {
 		return false, false
 	}
 	return true, true
+}
+
+func (m *Manager) dockerSockInfo(ctx context.Context) (map[string]any, error) {
+	body, status, err := m.dockerSockGET(ctx, 4*time.Second, "/info")
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("docker socket /info returned HTTP %d", status)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"available":      true,
+		"compose_engine": m.ComposeEngine(),
+		"server_version": parsed["ServerVersion"],
+		"os":             parsed["OperatingSystem"],
+		"architecture":   parsed["Architecture"],
+		"ncpu":           parsed["NCPU"],
+		"mem_total":      parsed["MemTotal"],
+		"containers":     parsed["Containers"],
+		"running":        parsed["ContainersRunning"],
+		"stopped":        parsed["ContainersStopped"],
+		"images":         parsed["Images"],
+	}, nil
+}
+
+func (m *Manager) dockerSockContainerInspect(ctx context.Context, id string) (string, error) {
+	body, status, err := m.dockerSockGET(ctx, 5*time.Second, "/containers/"+url.PathEscape(id)+"/json")
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("docker socket inspect returned HTTP %d", status)
+	}
+	if len(body) > maxInspectBytes {
+		body = body[:maxInspectBytes]
+	}
+	// Wrap single object into a 1-element array to match `docker inspect` JSON shape
+	// so redactDockerInspectEnv and callers get identical output across socket and CLI.
+	wrapped := make([]byte, 0, len(body)+2)
+	wrapped = append(wrapped, '[')
+	wrapped = append(wrapped, body...)
+	wrapped = append(wrapped, ']')
+	return redactDockerInspectEnv(string(wrapped)), nil
+}
+
+func (m *Manager) dockerSockContainerLogs(ctx context.Context, id string, lines int, since string) (string, error) {
+	q := url.Values{}
+	q.Set("stdout", "1")
+	q.Set("stderr", "1")
+	q.Set("timestamps", "1")
+	q.Set("tail", strconv.Itoa(lines))
+	if since != "" {
+		if ts, ok := parseSinceCursor(since); ok {
+			q.Set("since", strconv.FormatInt(ts.Unix(), 10))
+		} else if _, err := strconv.ParseInt(since, 10, 64); err == nil {
+			q.Set("since", since)
+		} else {
+			// Relative durations like "5m" aren't accepted by Engine API `since` (expects unix epoch);
+			// fall back to CLI cleanly.
+			return "", errors.New("relative since cursor requires docker CLI")
+		}
+	}
+	body, status, err := m.dockerSockGET(ctx, 5*time.Second, "/containers/"+url.PathEscape(id)+"/logs?"+q.Encode())
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("docker socket logs returned HTTP %d", status)
+	}
+	out := demuxDockerLogs(body)
+	if len(out) > maxExecOutputBytes {
+		out = out[:maxExecOutputBytes] + "\n... [output truncated]"
+	}
+	return out, nil
+}
+
+// demuxDockerLogs strips Docker's 8-byte non-TTY multiplexed stream headers
+// ([streamType, 0, 0, 0, bigEndianLen]) while leaving TTY raw streams intact.
+func demuxDockerLogs(raw []byte) string {
+	if len(raw) < 8 || raw[0] > 2 || raw[1] != 0 || raw[2] != 0 || raw[3] != 0 {
+		return string(raw)
+	}
+	var sb strings.Builder
+	sb.Grow(len(raw))
+	pos := 0
+	for pos < len(raw) {
+		if pos+8 > len(raw) || raw[pos] > 2 || raw[pos+1] != 0 || raw[pos+2] != 0 || raw[pos+3] != 0 {
+			// Not a clean multiplexed stream (e.g. TTY raw output); return raw bytes.
+			return string(raw)
+		}
+		frameLen := int(binary.BigEndian.Uint32(raw[pos+4 : pos+8]))
+		pos += 8
+		if frameLen < 0 || pos+frameLen > len(raw) {
+			return string(raw)
+		}
+		sb.Write(raw[pos : pos+frameLen])
+		pos += frameLen
+	}
+	return sb.String()
 }
 
 func (m *Manager) dockerSockListContainers(ctx context.Context, all bool) ([]model.DockerContainer, error) {

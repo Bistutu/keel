@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="sshd"
+TEST_MODE=0
+CFG=""
+PREV=""
+for arg in "$@"; do
+  [ "$arg" = "-t" ] && TEST_MODE=1
+  if [ "$PREV" = "-f" ]; then CFG="$arg"; fi
+  PREV="$arg"
+done
+
+if [ "$TEST_MODE" -eq 1 ]; then
+  sim_fail_if "$TOOL" "test" "sshd: configuration syntax error (simulated)" "$@"
+  sim_fail_if "$TOOL" "validate" "sshd: configuration syntax error (simulated)" "$@"
+  if [ -n "$CFG" ]; then
+    if [ ! -f "$CFG" ]; then
+      printf '%s: No such file or directory\n' "$CFG" >&2
+      sim_done "$TOOL" 1 "$@"
+    fi
+    if grep -Eq 'SYNTAX_ERROR|InvalidDirective' "$CFG" 2>/dev/null; then
+      printf '%s line 1: Bad configuration option\n' "$CFG" >&2
+      sim_done "$TOOL" 1 "$@"
+    fi
+  fi
+  sim_done "$TOOL" 0 "$@"
+fi
+sim_fail_if "$TOOL" "run" "sshd: simulated failure" "$@"
+sim_done "$TOOL" 0 "$@"

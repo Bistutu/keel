@@ -11,6 +11,7 @@ Uses Python 3 stdlib only. Output is deterministic (no timestamps).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html as html_lib
 import json
 import pathlib
@@ -401,9 +402,65 @@ def js_safe_json(obj: object) -> str:
     return s
 
 
+def validate_doc_coverage(specs: list[dict[str, str]]) -> list[str]:
+    """Detect docs/*.md files that exist on disk but are missing from DOC_SPECS."""
+    warnings: list[str] = []
+    docs_dir = ROOT / "docs"
+    if not docs_dir.is_dir():
+        return warnings
+    registered = {spec["sourcePath"] for spec in specs}
+    for md_file in sorted(docs_dir.glob("*.md")):
+        rel = md_file.relative_to(ROOT).as_posix()
+        if rel not in registered:
+            warnings.append(f"orphaned doc file not listed in DOC_SPECS: {rel}")
+    return warnings
+
+
+def validate_asset_parity() -> list[str]:
+    """Verify docs/assets and site/assets contain identical files and byte contents."""
+    warnings: list[str] = []
+    docs_assets = ROOT / "docs" / "assets"
+    site_assets = ROOT / "site" / "assets"
+    if not docs_assets.is_dir():
+        warnings.append("missing directory: docs/assets")
+        return warnings
+    if not site_assets.is_dir():
+        warnings.append("missing directory: site/assets")
+        return warnings
+
+    def collect(base: pathlib.Path) -> dict[str, pathlib.Path]:
+        found: dict[str, pathlib.Path] = {}
+        for p in sorted(base.rglob("*")):
+            if p.is_file() and not p.name.startswith("."):
+                found[p.relative_to(base).as_posix()] = p
+        return found
+
+    doc_map = collect(docs_assets)
+    site_map = collect(site_assets)
+
+    for rel, src_path in doc_map.items():
+        dst_path = site_map.get(rel)
+        if dst_path is None:
+            warnings.append(f"asset missing in site/assets: {rel}")
+            continue
+        src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()
+        dst_hash = hashlib.sha256(dst_path.read_bytes()).hexdigest()
+        if src_hash != dst_hash:
+            warnings.append(f"asset content mismatch between docs/assets/{rel} and site/assets/{rel}")
+
+    for rel in site_map:
+        if rel not in doc_map:
+            warnings.append(f"extra asset in site/assets not present in docs/assets: {rel}")
+
+    return warnings
+
+
 def build_bundle() -> tuple[str, list[dict[str, object]], list[str]]:
     docs: list[dict[str, object]] = []
     warnings: list[str] = []
+
+    warnings.extend(validate_doc_coverage(DOC_SPECS))
+    warnings.extend(validate_asset_parity())
 
     for spec in DOC_SPECS:
         src_rel = spec["sourcePath"]

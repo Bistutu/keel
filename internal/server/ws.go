@@ -35,11 +35,12 @@ var (
 // wsConn is a minimal, pure-stdlib RFC 6455 server WebSocket connection.
 // It enforces client masking, rejects RSV bits and oversized frames, and serializes writes.
 type wsConn struct {
-	conn net.Conn
-	br   *bufio.Reader
-	wmu  sync.Mutex
-	cmu  sync.Mutex
-	done bool
+	conn      net.Conn
+	br        *bufio.Reader
+	wmu       sync.Mutex
+	closeSent bool
+	cmu       sync.Mutex
+	done      bool
 }
 
 func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (*wsConn, error) {
@@ -212,6 +213,12 @@ func (c *wsConn) writeClose(code uint16, reason string) error {
 func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.closeSent {
+		return errWSClosed
+	}
+	if opcode == wsOpClose {
+		c.closeSent = true
+	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 
 	n := len(payload)
@@ -230,14 +237,22 @@ func (c *wsConn) writeFrame(opcode byte, payload []byte) error {
 		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
 		hlen = 10
 	}
+	if n == 0 {
+		_, err := c.conn.Write(hdr[:hlen])
+		return err
+	}
+	if n <= 4096 {
+		var stack [4096 + 10]byte
+		copy(stack[:hlen], hdr[:hlen])
+		copy(stack[hlen:hlen+n], payload)
+		_, err := c.conn.Write(stack[:hlen+n])
+		return err
+	}
 	if _, err := c.conn.Write(hdr[:hlen]); err != nil {
 		return err
 	}
-	if n > 0 {
-		_, err := c.conn.Write(payload)
-		return err
-	}
-	return nil
+	_, err := c.conn.Write(payload)
+	return err
 }
 
 func (c *wsConn) Close() error {

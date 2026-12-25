@@ -43,10 +43,11 @@ func BuildWithOptions(
 	}
 	certMap := indexCertsByHost(opts.Certs)
 	containersByProject := indexContainersByProject(opts.Containers)
+	containersByPort := indexContainersByPort(opts.Containers)
 
-	nodeSeen := make(map[string]bool)
-	nodes := make([]model.TopologyNode, 0)
-	edges := make([]model.TopologyEdge, 0)
+	nodeSeen := make(map[string]bool, len(sites)*2+len(stacks)+len(services)+1)
+	nodes := make([]model.TopologyNode, 0, len(sites)*2+len(stacks)+len(services)+1)
+	edges := make([]model.TopologyEdge, 0, len(sites)*3)
 	addNode := func(n model.TopologyNode) {
 		if nodeSeen[n.ID] {
 			return
@@ -150,24 +151,21 @@ func BuildWithOptions(
 			})
 			edges = append(edges, model.TopologyEdge{From: proxyID, To: upID, Label: s.Name, OK: upStatus == "ok"})
 
-			// Link upstream port to matching Docker container/stack when observable.
+			// O(1) lookup linking upstream port to matching Docker container/stack when observable.
 			if portNum > 0 {
-				for _, c := range opts.Containers {
-					if containerPublishesPort(c, portNum) {
-						targetID := "container:" + c.ID
-						if c.Project != "" {
-							targetID = "stack:" + strings.TrimPrefix(c.Project, "keel-")
-						}
-						edges = append(edges, model.TopologyEdge{
-							From:  upID,
-							To:    targetID,
-							Label: fmt.Sprintf(":%d", portNum),
-							OK:    strings.EqualFold(c.State, "running"),
-						})
-						if s.Enabled && !strings.EqualFold(c.State, "running") {
-							stackDown++
-						}
-						break
+				if c, ok := containersByPort[portNum]; ok {
+					targetID := "container:" + c.ID
+					if c.Project != "" {
+						targetID = "stack:" + strings.TrimPrefix(c.Project, "keel-")
+					}
+					edges = append(edges, model.TopologyEdge{
+						From:  upID,
+						To:    targetID,
+						Label: ":" + strconv.Itoa(portNum),
+						OK:    strings.EqualFold(c.State, "running"),
+					})
+					if s.Enabled && !strings.EqualFold(c.State, "running") {
+						stackDown++
 					}
 				}
 			}
@@ -228,7 +226,7 @@ func BuildWithOptions(
 			Label:  st.Name,
 			Sub:    sub,
 			Status: stStatus,
-			Route:  "docker",
+			Route:  "containers",
 		})
 	}
 
@@ -314,14 +312,43 @@ func indexContainersByProject(ctrs []model.DockerContainer) map[string][]model.D
 	return out
 }
 
-func containerPublishesPort(c model.DockerContainer, port int) bool {
-	needle := fmt.Sprintf(":%d->", port)
-	for _, p := range c.Ports {
-		if strings.Contains(p, needle) {
-			return true
+func indexContainersByPort(ctrs []model.DockerContainer) map[int]model.DockerContainer {
+	if len(ctrs) == 0 {
+		return nil
+	}
+	out := make(map[int]model.DockerContainer, len(ctrs))
+	for _, c := range ctrs {
+		for _, p := range c.Ports {
+			arrow := strings.Index(p, "->")
+			if arrow <= 0 {
+				continue
+			}
+			left := p[:arrow]
+			colon := strings.LastIndexByte(left, ':')
+			if colon < 0 || colon+1 >= len(left) {
+				continue
+			}
+			portSpec := left[colon+1:]
+			if dash := strings.IndexByte(portSpec, '-'); dash > 0 {
+				startPort, err1 := strconv.Atoi(portSpec[:dash])
+				endPort, err2 := strconv.Atoi(portSpec[dash+1:])
+				if err1 == nil && err2 == nil && startPort > 0 && endPort >= startPort && endPort-startPort <= 64 {
+					for port := startPort; port <= endPort; port++ {
+						if _, exists := out[port]; !exists {
+							out[port] = c
+						}
+					}
+				}
+				continue
+			}
+			if port, err := strconv.Atoi(portSpec); err == nil && port > 0 {
+				if _, exists := out[port]; !exists {
+					out[port] = c
+				}
+			}
 		}
 	}
-	return false
+	return out
 }
 
 func tlsLabel(s model.Site) string {

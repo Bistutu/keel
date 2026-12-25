@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Bistutu/keel/internal/diff"
@@ -29,14 +30,31 @@ const (
 	maxExecOutputBytes = 256 * 1024
 	maxInspectBytes    = 128 * 1024
 	systemdDir         = "/etc/systemd/system"
+	containerCacheTTL  = 2 * time.Second
 )
 
 var (
+	systemdRunDir = "/run/systemd/system"
+
 	dockerIDRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 	imageRefRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$`)
 	psSafeFlag  = regexp.MustCompile(`^-[a-zA-Z]+$`)
 	dateFmtFlag = regexp.MustCompile(`^\+[a-zA-Z0-9%:_./T-]{1,40}$`)
 )
+
+// IsSystemdLive reports whether systemd is both installed (`systemctl` on PATH)
+// and actively running as PID 1 (`/run/systemd/system` directory present).
+func IsSystemdLive() bool {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return false
+	}
+	return isSystemdBooted()
+}
+
+func isSystemdBooted() bool {
+	fi, err := os.Stat(systemdRunDir)
+	return err == nil && fi.IsDir()
+}
 
 type ActionResult struct {
 	OK      bool   `json:"ok"`
@@ -119,24 +137,50 @@ const capabilityCacheTTL = 5 * time.Minute
 
 type lookPathEntry struct {
 	found     bool
+	path      string
 	checkedAt time.Time
+}
+
+type containerFlight struct {
+	done chan struct{}
+	list []model.DockerContainer
+	err  error
 }
 
 // Manager handles Docker Compose stacks, Docker Explorer APIs, native systemd
 // services, log tailing, and safe diagnostic command execution.
 type Manager struct {
-	store              *store.Store
-	mu                 sync.Mutex
-	dockerProbeMu      sync.Mutex
-	cachedPath         string
-	cachedDockerHost   string
-	dockerChecked      time.Time
-	dockerAvail        bool
-	composeEngine      string
-	lookPathCache      map[string]lookPathEntry
-	dockerSockOverride string
-	dockerSockSet      bool
-	dockerSock         *dockerSockClient
+	store               *store.Store
+	mu                  sync.Mutex
+	dockerProbeMu       sync.Mutex
+	cachedPath          string
+	cachedDockerHost    string
+	dockerChecked       time.Time
+	dockerAvail         bool
+	composeEngine       string
+	lookPathCache       map[string]lookPathEntry
+	dockerSockOverride  string
+	dockerSockSet       bool
+	dockerSock          *dockerSockClient
+	resolvedSockValid   bool
+	resolvedSockPath    string
+	resolvedSockAt      time.Time
+	resolvedSockEnvPath string
+	resolvedSockEnvHost string
+	resolvedSockEnvXDG  string
+	resolvedSockEnvHome string
+
+	ctrMu       sync.RWMutex
+	ctrAll      []model.DockerContainer
+	ctrAllAt    time.Time
+	ctrAllValid bool
+	ctrAllSock  string
+	ctrAllPath  string
+	ctrAllHost  string
+	ctrFlightMu sync.Mutex
+	ctrFlight   *containerFlight
+
+	dockerGen atomic.Uint64
 }
 
 func New(st *store.Store) *Manager {
@@ -146,7 +190,33 @@ func New(st *store.Store) *Manager {
 	}
 }
 
-// InvalidateCapabilityCache clears cached Docker, Compose, and PATH binary lookups.
+// Close releases idle Unix-socket HTTP transport connections held by Manager.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	if m.dockerSock != nil && m.dockerSock.client != nil {
+		m.dockerSock.client.CloseIdleConnections()
+	}
+	m.dockerSock = nil
+	m.mu.Unlock()
+	return nil
+}
+
+// DockerGen returns a monotonically increasing counter bumped whenever
+// container/stack/image/volume/network mutations or cache refreshes occur.
+func (m *Manager) DockerGen() uint64 {
+	return m.dockerGen.Load()
+}
+
+func (m *Manager) invalidateContainerCache() {
+	m.ctrMu.Lock()
+	m.ctrAllValid = false
+	m.ctrAll = nil
+	m.ctrAllAt = time.Time{}
+	m.ctrMu.Unlock()
+	m.dockerGen.Add(1)
+}
+
+// InvalidateCapabilityCache clears cached Docker, Compose, socket, and PATH binary lookups.
 func (m *Manager) InvalidateCapabilityCache() {
 	m.mu.Lock()
 	m.cachedPath = ""
@@ -154,11 +224,14 @@ func (m *Manager) InvalidateCapabilityCache() {
 	m.dockerChecked = time.Time{}
 	m.dockerAvail = false
 	m.composeEngine = ""
+	m.resolvedSockValid = false
+	m.resolvedSockPath = ""
 	m.lookPathCache = make(map[string]lookPathEntry)
 	m.mu.Unlock()
+	m.invalidateContainerCache()
 }
 
-func (m *Manager) hasBinary(name string) bool {
+func (m *Manager) lookPathCached(name string) (string, bool) {
 	curPath := os.Getenv("PATH")
 	now := time.Now()
 	m.mu.Lock()
@@ -167,15 +240,17 @@ func (m *Manager) hasBinary(name string) bool {
 		m.dockerChecked = time.Time{}
 		m.dockerAvail = false
 		m.composeEngine = ""
+		m.resolvedSockValid = false
+		m.resolvedSockPath = ""
 		m.lookPathCache = make(map[string]lookPathEntry)
 	}
 	if ent, ok := m.lookPathCache[name]; ok && now.Sub(ent.checkedAt) < capabilityCacheTTL {
 		m.mu.Unlock()
-		return ent.found
+		return ent.path, ent.found
 	}
 	m.mu.Unlock()
 
-	_, err := exec.LookPath(name)
+	p, err := exec.LookPath(name)
 	found := err == nil
 
 	m.mu.Lock()
@@ -183,10 +258,29 @@ func (m *Manager) hasBinary(name string) bool {
 		if m.lookPathCache == nil {
 			m.lookPathCache = make(map[string]lookPathEntry)
 		}
-		m.lookPathCache[name] = lookPathEntry{found: found, checkedAt: time.Now()}
+		m.lookPathCache[name] = lookPathEntry{found: found, path: p, checkedAt: time.Now()}
 	}
 	m.mu.Unlock()
+	return p, found
+}
+
+func (m *Manager) hasBinary(name string) bool {
+	_, found := m.lookPathCached(name)
 	return found
+}
+
+// hasLiveSystemd returns true when systemctl is present AND either systemd is
+// actively booted (/run/systemd/system) or an explicit non-standard test/shim
+// systemctl binary is injected on PATH.
+func (m *Manager) hasLiveSystemd() bool {
+	p, found := m.lookPathCached("systemctl")
+	if !found {
+		return false
+	}
+	if !isStandardBinPath(p) {
+		return true
+	}
+	return isSystemdBooted()
 }
 
 func (m *Manager) DockerAvailable() bool {
@@ -215,17 +309,25 @@ func (m *Manager) DockerAvailable() bool {
 
 	avail := false
 	eng := ""
-	_, lookErr := exec.LookPath("docker")
+	dockerPath, lookErr := exec.LookPath("docker")
 	dockerFound := lookErr == nil
 	// Prefer direct /_ping over Unix socket (zero execve).
 	if pingOK, handled := m.dockerSockPing(context.Background()); handled {
 		avail = pingOK
-		if avail && dockerFound {
+		if avail {
 			eng = detectComposeEngine()
 		}
 	} else if dockerFound {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		err := exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run()
+		cancel()
+		if err == nil {
+			avail = true
+			eng = detectComposeEngine()
+		}
+	} else if _, podErr := exec.LookPath("podman"); podErr == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := exec.CommandContext(ctx, "podman", "info", "--format", "{{.Version.Version}}").Run()
 		cancel()
 		if err == nil {
 			avail = true
@@ -244,12 +346,12 @@ func (m *Manager) DockerAvailable() bool {
 	if m.lookPathCache == nil {
 		m.lookPathCache = make(map[string]lookPathEntry)
 	}
-	m.lookPathCache["docker"] = lookPathEntry{found: dockerFound, checkedAt: m.dockerChecked}
+	m.lookPathCache["docker"] = lookPathEntry{found: dockerFound, path: dockerPath, checkedAt: m.dockerChecked}
 	m.mu.Unlock()
 	return avail
 }
 
-// ComposeEngine returns "docker compose" (v2), "docker-compose" (v1), or "".
+// ComposeEngine returns "docker compose", "docker-compose", "podman compose", "podman-compose", or "".
 func (m *Manager) ComposeEngine() string {
 	if !m.DockerAvailable() {
 		return ""
@@ -260,26 +362,45 @@ func (m *Manager) ComposeEngine() string {
 }
 
 func detectComposeEngine() string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if exec.CommandContext(ctx, "docker", "compose", "version").Run() == nil {
-		return "docker compose"
+	if _, err := exec.LookPath("docker"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ok := exec.CommandContext(ctx, "docker", "compose", "version").Run() == nil
+		cancel()
+		if ok {
+			return "docker compose"
+		}
 	}
 	if _, err := exec.LookPath("docker-compose"); err == nil {
 		return "docker-compose"
+	}
+	if _, err := exec.LookPath("podman"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ok := exec.CommandContext(ctx, "podman", "compose", "version").Run() == nil
+		cancel()
+		if ok {
+			return "podman compose"
+		}
+	}
+	if _, err := exec.LookPath("podman-compose"); err == nil {
+		return "podman-compose"
 	}
 	return ""
 }
 
 func (m *Manager) composeCmd(ctx context.Context, args ...string) (string, []string, error) {
 	eng := m.ComposeEngine()
-	if eng == "docker-compose" {
+	switch eng {
+	case "docker-compose":
 		return "docker-compose", args, nil
-	}
-	if eng == "docker compose" {
+	case "docker compose":
 		return "docker", append([]string{"compose"}, args...), nil
+	case "podman compose":
+		return "podman", append([]string{"compose"}, args...), nil
+	case "podman-compose":
+		return "podman-compose", args, nil
+	default:
+		return "", nil, ErrDockerUnavailable
 	}
-	return "", nil, ErrDockerUnavailable
 }
 
 func runCmdBounded(ctx context.Context, timeout time.Duration, dir string, maxBytes int, name string, args ...string) (string, int, bool, error) {
@@ -567,6 +688,7 @@ func (m *Manager) SaveStack(s model.Stack, author, source string) (model.Stack, 
 		}
 	}
 	s.Status = "declared"
+	m.invalidateContainerCache()
 	return s, rev, nil
 }
 
@@ -589,6 +711,7 @@ func (m *Manager) DeleteStack(name, author, source string) (model.Revision, erro
 		Author:  author,
 		Source:  source,
 	})
+	m.invalidateContainerCache()
 	return rev, nil
 }
 
@@ -596,7 +719,11 @@ func (m *Manager) AdoptStack(name, author, source string) (model.Revision, error
 	if err := model.ValidateName(name); err != nil {
 		return model.Revision{}, err
 	}
-	return m.store.AdoptDrift("stacks/"+name+"/compose.yaml", author, source)
+	rev, err := m.store.AdoptDrift("stacks/"+name+"/compose.yaml", author, source)
+	if err == nil {
+		m.invalidateContainerCache()
+	}
+	return rev, err
 }
 
 func (m *Manager) RunStackAction(ctx context.Context, name, action string) (ActionResult, error) {
@@ -640,6 +767,9 @@ func (m *Manager) RunStackAction(ctx context.Context, name, action string) (Acti
 	}
 	cmdStr = bin + " " + strings.Join(args, " ")
 	out, _, _, runErr := runCmdBounded(ctx, 90*time.Second, filepath.Dir(absCompose), maxExecOutputBytes, bin, args...)
+	if action != "validate" {
+		m.invalidateContainerCache()
+	}
 	return ActionResult{
 		OK:      runErr == nil,
 		Command: cmdStr,
@@ -647,11 +777,188 @@ func (m *Manager) RunStackAction(ctx context.Context, name, action string) (Acti
 	}, nil
 }
 
-// queryAllStackStatuses uses direct Unix-socket /containers/json?all=1 (0 execve),
-// falling back to one batched `docker ps` CLI call if the socket is unavailable.
+func cloneContainers(src []model.DockerContainer, onlyRunning bool) []model.DockerContainer {
+	out := make([]model.DockerContainer, 0, len(src))
+	for _, c := range src {
+		if onlyRunning && !strings.EqualFold(c.State, "running") {
+			continue
+		}
+		cp := c
+		if len(c.Ports) > 0 {
+			cp.Ports = make([]string, len(c.Ports))
+			copy(cp.Ports, c.Ports)
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+// getContainersAllCached returns all containers with a 2s TTL + singleflight
+// coalescing so concurrent overview/dashboard/topology requests share one fetch.
+func (m *Manager) getContainersAllCached(ctx context.Context) ([]model.DockerContainer, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sock := m.resolveDockerSocket()
+	curPath := os.Getenv("PATH")
+	curHost := os.Getenv("DOCKER_HOST")
+	m.ctrMu.RLock()
+	if m.ctrAllValid && m.ctrAllSock == sock && m.ctrAllPath == curPath && m.ctrAllHost == curHost && time.Since(m.ctrAllAt) < containerCacheTTL {
+		cached := m.ctrAll
+		m.ctrMu.RUnlock()
+		return cached, nil
+	}
+	m.ctrMu.RUnlock()
+
+	m.ctrFlightMu.Lock()
+	// Double-check cache after acquiring flight lock.
+	m.ctrMu.RLock()
+	if m.ctrAllValid && m.ctrAllSock == sock && m.ctrAllPath == curPath && m.ctrAllHost == curHost && time.Since(m.ctrAllAt) < containerCacheTTL {
+		cached := m.ctrAll
+		m.ctrMu.RUnlock()
+		m.ctrFlightMu.Unlock()
+		return cached, nil
+	}
+	m.ctrMu.RUnlock()
+
+	if f := m.ctrFlight; f != nil {
+		m.ctrFlightMu.Unlock()
+		select {
+		case <-f.done:
+			return f.list, f.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	f := &containerFlight{done: make(chan struct{})}
+	m.ctrFlight = f
+	m.ctrFlightMu.Unlock()
+
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 6*time.Second)
+	list, err := m.fetchContainersUncached(fetchCtx, true)
+	cancel()
+
+	if err == nil {
+		m.ctrMu.Lock()
+		m.ctrAll = list
+		m.ctrAllAt = time.Now()
+		m.ctrAllSock = sock
+		m.ctrAllPath = curPath
+		m.ctrAllHost = curHost
+		m.ctrAllValid = true
+		m.ctrMu.Unlock()
+		m.dockerGen.Add(1)
+	}
+	f.list = list
+	f.err = err
+	close(f.done)
+
+	m.ctrFlightMu.Lock()
+	if m.ctrFlight == f {
+		m.ctrFlight = nil
+	}
+	m.ctrFlightMu.Unlock()
+
+	if ctx.Err() != nil && err != nil {
+		return nil, ctx.Err()
+	}
+	return list, err
+}
+
+func (m *Manager) fetchContainersUncached(ctx context.Context, all bool) ([]model.DockerContainer, error) {
+	if list, err := m.dockerSockListContainers(ctx, all); err == nil {
+		return list, nil
+	}
+	args := []string{"ps", "--format", "{{json .}}"}
+	if all {
+		args = []string{"ps", "-a", "--format", "{{json .}}"}
+	}
+	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", args...)
+	if err != nil {
+		return nil, err
+	}
+	type rawC struct {
+		ID        string `json:"ID"`
+		Names     string `json:"Names"`
+		Image     string `json:"Image"`
+		State     string `json:"State"`
+		Status    string `json:"Status"`
+		Ports     string `json:"Ports"`
+		Labels    string `json:"Labels"`
+		CreatedAt string `json:"CreatedAt"`
+	}
+	list := make([]model.DockerContainer, 0)
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rc rawC
+		if json.Unmarshal([]byte(line), &rc) != nil {
+			continue
+		}
+		var ports []string
+		for _, p := range strings.Split(rc.Ports, ",") {
+			if pt := strings.TrimSpace(p); pt != "" {
+				ports = append(ports, pt)
+			}
+		}
+		proj, svc := extractComposeLabels(rc.Labels)
+		list = append(list, model.DockerContainer{
+			ID:        rc.ID,
+			Name:      strings.TrimPrefix(rc.Names, "/"),
+			Image:     rc.Image,
+			Project:   proj,
+			Service:   svc,
+			State:     strings.ToLower(rc.State),
+			Status:    rc.Status,
+			Ports:     ports,
+			CreatedAt: rc.CreatedAt,
+		})
+	}
+	return list, nil
+}
+
+func stackStatusesFromContainers(containers []model.DockerContainer) map[string]string {
+	counts := make(map[string]struct{ running, total, unhealthy int })
+	for _, c := range containers {
+		if c.Project == "" {
+			continue
+		}
+		state := strings.ToLower(c.State)
+		status := strings.ToLower(c.Status)
+		cnt := counts[c.Project]
+		cnt.total++
+		if state == "running" {
+			cnt.running++
+		}
+		if strings.Contains(status, "unhealthy") || state == "restarting" || state == "dead" {
+			cnt.unhealthy++
+		}
+		counts[c.Project] = cnt
+	}
+	res := make(map[string]string, len(counts))
+	for proj, cnt := range counts {
+		switch {
+		case cnt.unhealthy > 0:
+			res[proj] = "unhealthy"
+		case cnt.running == cnt.total && cnt.total > 0:
+			res[proj] = "running"
+		case cnt.running > 0:
+			res[proj] = "degraded"
+		default:
+			res[proj] = "stopped"
+		}
+	}
+	return res
+}
+
+// queryAllStackStatuses reuses the 2s cached Unix-socket container snapshot (0 execve),
+// falling back to one batched `docker ps` CLI call if the socket/cache fetch fails.
 func (m *Manager) queryAllStackStatuses() map[string]string {
-	if res, err := m.dockerSockStackStatuses(); err == nil {
-		return res
+	if containers, err := m.getContainersAllCached(context.Background()); err == nil {
+		return stackStatusesFromContainers(containers)
 	}
 	out, _, _, err := runCmdBounded(context.Background(), 3*time.Second, "", maxExecOutputBytes,
 		"docker", "ps", "-a", "--format", `{{.Label "com.docker.compose.project"}}|{{.State}}|{{.Status}}`)
@@ -711,6 +1018,9 @@ func (m *Manager) DockerInfo(ctx context.Context) (map[string]any, error) {
 	if !m.DockerAvailable() {
 		return map[string]any{"available": false, "compose_engine": ""}, nil
 	}
+	if info, err := m.dockerSockInfo(ctx); err == nil {
+		return info, nil
+	}
 	out, _, _, err := runCmdBounded(ctx, 4*time.Second, "", 64*1024, "docker", "info", "--format", "{{json .}}")
 	if err != nil {
 		return nil, err
@@ -738,58 +1048,11 @@ func (m *Manager) ListContainers(ctx context.Context, all bool) ([]model.DockerC
 	if !m.DockerAvailable() {
 		return []model.DockerContainer{}, ErrDockerUnavailable
 	}
-	if list, err := m.dockerSockListContainers(ctx, all); err == nil {
-		return list, nil
-	}
-	args := []string{"ps", "--format", "{{json .}}"}
-	if all {
-		args = []string{"ps", "-a", "--format", "{{json .}}"}
-	}
-	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxExecOutputBytes, "docker", args...)
+	list, err := m.getContainersAllCached(ctx)
 	if err != nil {
 		return nil, err
 	}
-	type rawC struct {
-		ID        string `json:"ID"`
-		Names     string `json:"Names"`
-		Image     string `json:"Image"`
-		State     string `json:"State"`
-		Status    string `json:"Status"`
-		Ports     string `json:"Ports"`
-		Labels    string `json:"Labels"`
-		CreatedAt string `json:"CreatedAt"`
-	}
-	list := make([]model.DockerContainer, 0)
-	sc := bufio.NewScanner(strings.NewReader(out))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var rc rawC
-		if json.Unmarshal([]byte(line), &rc) != nil {
-			continue
-		}
-		var ports []string
-		for _, p := range strings.Split(rc.Ports, ",") {
-			if pt := strings.TrimSpace(p); pt != "" {
-				ports = append(ports, pt)
-			}
-		}
-		proj, svc := extractComposeLabels(rc.Labels)
-		list = append(list, model.DockerContainer{
-			ID:        rc.ID,
-			Name:      strings.TrimPrefix(rc.Names, "/"),
-			Image:     rc.Image,
-			Project:   proj,
-			Service:   svc,
-			State:     strings.ToLower(rc.State),
-			Status:    rc.Status,
-			Ports:     ports,
-			CreatedAt: rc.CreatedAt,
-		})
-	}
-	return list, nil
+	return cloneContainers(list, !all), nil
 }
 
 func (m *Manager) ContainerAction(ctx context.Context, id, action string) (ActionResult, error) {
@@ -810,6 +1073,7 @@ func (m *Manager) ContainerAction(ctx context.Context, id, action string) (Actio
 		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
 	}
 	out, _, _, err := runCmdBounded(ctx, 30*time.Second, "", maxExecOutputBytes, "docker", args...)
+	m.invalidateContainerCache()
 	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
 }
 
@@ -819,6 +1083,9 @@ func (m *Manager) ContainerInspect(ctx context.Context, id string) (string, erro
 	}
 	if !m.DockerAvailable() {
 		return "", ErrDockerUnavailable
+	}
+	if out, err := m.dockerSockContainerInspect(ctx, id); err == nil {
+		return out, nil
 	}
 	out, _, _, err := runCmdBounded(ctx, 5*time.Second, "", maxInspectBytes, "docker", "inspect", id)
 	if err != nil {
@@ -910,6 +1177,7 @@ func (m *Manager) PullImage(ctx context.Context, ref string) (ActionResult, erro
 		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
 	}
 	out, _, _, err := runCmdBounded(ctx, 180*time.Second, "", maxExecOutputBytes, "docker", "pull", ref)
+	m.dockerGen.Add(1)
 	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
 }
 
@@ -926,6 +1194,7 @@ func (m *Manager) RemoveImage(ctx context.Context, id string, force bool) (Actio
 		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
 	}
 	out, _, _, err := runCmdBounded(ctx, 30*time.Second, "", maxExecOutputBytes, "docker", args...)
+	m.dockerGen.Add(1)
 	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
 }
 
@@ -967,6 +1236,7 @@ func (m *Manager) RemoveVolume(ctx context.Context, name string) (ActionResult, 
 		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
 	}
 	out, _, _, err := runCmdBounded(ctx, 20*time.Second, "", maxExecOutputBytes, "docker", "volume", "rm", name)
+	m.dockerGen.Add(1)
 	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
 }
 
@@ -1048,7 +1318,7 @@ func (m *Manager) PruneUnused(ctx context.Context, kind string) (ActionResult, e
 		args = []string{"volume", "prune", "-f"}
 	case "networks":
 		args = []string{"network", "prune", "-f"}
-	case "system":
+	case "system", "all":
 		args = []string{"system", "prune", "-f"}
 	default:
 		return ActionResult{}, fmt.Errorf("unsupported prune target %q", kind)
@@ -1058,6 +1328,7 @@ func (m *Manager) PruneUnused(ctx context.Context, kind string) (ActionResult, e
 		return ActionResult{OK: false, DryRun: true, Command: cmdStr, Output: ErrDockerUnavailable.Error()}, ErrDockerUnavailable
 	}
 	out, _, _, err := runCmdBounded(ctx, 60*time.Second, "", maxExecOutputBytes, "docker", args...)
+	m.invalidateContainerCache()
 	return ActionResult{OK: err == nil, Command: cmdStr, Output: out}, nil
 }
 
@@ -1137,7 +1408,7 @@ func (m *Manager) ListServices() ([]model.ServiceSpec, error) {
 			out = append(out, spec)
 		}
 	}
-	if len(out) > 0 && m.hasBinary("systemctl") {
+	if len(out) > 0 && m.hasLiveSystemd() {
 		ptrs := make([]*model.ServiceSpec, len(out))
 		for i := range out {
 			ptrs[i] = &out[i]
@@ -1160,7 +1431,7 @@ func (m *Manager) GetService(name string) (model.ServiceSpec, error) {
 	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
 		return model.ServiceSpec{}, err
 	}
-	if m.hasBinary("systemctl") {
+	if m.hasLiveSystemd() {
 		m.populateSystemdStates([]*model.ServiceSpec{&spec})
 	}
 	return spec, nil
@@ -1349,7 +1620,7 @@ func (m *Manager) RunServiceAction(ctx context.Context, name, action string) (Ac
 	if action == "install" {
 		cmdStr = strings.Join(serviceEquivCommands(name)[:2], " && ")
 	}
-	if !m.hasBinary("systemctl") {
+	if !m.hasLiveSystemd() {
 		return ActionResult{
 			OK:      false,
 			DryRun:  true,
@@ -1489,12 +1760,17 @@ func (m *Manager) TailLogsSince(source, target string, lines int, query, level, 
 		if !m.DockerAvailable() {
 			return nil, ErrDockerUnavailable
 		}
-		args := []string{"logs", "--timestamps", "--tail", strconv.Itoa(lines)}
-		if since != "" && isSafeSinceToken(since) {
-			args = append(args, "--since", since)
+		var out string
+		if sockOut, sErr := m.dockerSockContainerLogs(context.Background(), id, lines, since); sErr == nil {
+			out = sockOut
+		} else {
+			args := []string{"logs", "--timestamps", "--tail", strconv.Itoa(lines)}
+			if since != "" && isSafeSinceToken(since) {
+				args = append(args, "--since", since)
+			}
+			args = append(args, id)
+			out, _, _, _ = runCmdBounded(context.Background(), 5*time.Second, "", maxExecOutputBytes, "docker", args...)
 		}
-		args = append(args, id)
-		out, _, _, _ := runCmdBounded(context.Background(), 5*time.Second, "", maxExecOutputBytes, "docker", args...)
 		entries = append(entries, parseTimestampedLogLines(source, out)...)
 	case strings.HasPrefix(source, "service:"):
 		name := strings.TrimPrefix(source, "service:")

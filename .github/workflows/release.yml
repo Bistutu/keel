@@ -3,59 +3,255 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v1.3.0; defaults to v<cmd/keel/main.go version>)"
+        required: false
+        type: string
+      dry_run:
+        description: "Verify & build artifacts without publishing GitHub Release or Docker images"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Force marking the GitHub Release as a prerelease (auto-detected for -alpha/-beta/-rc tags)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build & Publish Release
-    runs-on: ubuntu-latest
+  preflight-verify:
+    name: Preflight Verify & Version Gates
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      source_date_epoch: ${{ steps.meta.outputs.source_date_epoch }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_dry_run: ${{ steps.meta.outputs.is_dry_run }}
+      image_name: ${{ steps.meta.outputs.image_name }}
+      alpine_tags: ${{ steps.meta.outputs.alpine_tags }}
+      minimal_tags: ${{ steps.meta.outputs.minimal_tags }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: "1.23"
+          fetch-depth: 0
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+          check-latest: true
           cache: false
 
-      - name: Cache Go build artifacts
-        uses: actions/cache@v4
+      - name: Cache Go build & audit tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/go-build
-          key: go-build-release-${{ hashFiles('**/*.go', 'go.mod') }}
-          restore-keys: go-build-release-
+          path: |
+            ~/.cache/go-build
+            ~/go/bin
+          key: go-release-verify-go1.26-${{ hashFiles('go.mod') }}
+          restore-keys: go-release-verify-go1.26-
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
-      - name: Run regression tests before release
-        run: ./scripts/regression.sh
-
-      - name: Build multi-platform binaries and tarballs
+      - name: Resolve & validate release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          if ! echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
-            echo "Invalid release tag: ${GITHUB_REF_NAME}" >&2
+          set -euo pipefail
+
+          MAIN_VER="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' cmd/keel/main.go | head -n 1)"
+          if [ -z "$MAIN_VER" ]; then
+            echo "FAIL: could not extract version from cmd/keel/main.go" >&2
             exit 1
           fi
-          COMMIT="${GITHUB_SHA::7}"
-          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ -n "$INPUT_TAG" ]; then
+              TAG="$INPUT_TAG"
+            else
+              TAG="v${MAIN_VER}"
+            fi
+            IS_DRY_RUN="${INPUT_DRY_RUN:-true}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            IS_DRY_RUN="false"
+          fi
+
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v${TAG}" ;;
+          esac
+
+          VER="${TAG#v}"
+          if ! printf '%s\n' "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "FAIL: invalid SemVer release tag: ${TAG}" >&2
+            exit 1
+          fi
+
+          IS_PRERELEASE="false"
+          if printf '%s\n' "$VER" | grep -q '-' || [ "$INPUT_PRERELEASE" = "true" ]; then
+            IS_PRERELEASE="true"
+          fi
+
+          BASE_VER="${VER%%-*}"
+          MAJOR="${BASE_VER%%.*}"
+          REST="${BASE_VER#*.}"
+          MINOR="${REST%%.*}"
+
+          if [ "$IS_PRERELEASE" = "false" ] && [ "$IS_DRY_RUN" = "false" ]; then
+            git fetch origin main
+            if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+              echo "FAIL: stable release tag ${TAG} commit $(git rev-parse HEAD) is not reachable from main" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            if [ "$MAIN_VER" != "$VER" ]; then
+              echo "FAIL: tag version (${VER}) != cmd/keel/main.go version (${MAIN_VER})" >&2
+              exit 1
+            fi
+            if ! grep -Eq "^## \[?${VER}\]?([[:space:]]|$)" CHANGELOG.md; then
+              echo "FAIL: CHANGELOG.md missing release section header for ${VER}" >&2
+              exit 1
+            fi
+          else
+            if [ "$MAIN_VER" != "$VER" ] && [ "$MAIN_VER" != "$BASE_VER" ]; then
+              echo "FAIL: prerelease tag (${VER}) does not match cmd/keel/main.go version (${MAIN_VER})" >&2
+              exit 1
+            fi
+          fi
+
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          BUILD_DATE="$(date -u -d "@${SOURCE_DATE_EPOCH}" +%Y-%m-%dT%H:%M:%SZ)"
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          IMAGE_NAME="$(printf 'ghcr.io/%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VER}"
+            echo "commit=${COMMIT}"
+            echo "source_date_epoch=${SOURCE_DATE_EPOCH}"
+            echo "build_date=${BUILD_DATE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_dry_run=${IS_DRY_RUN}"
+            echo "image_name=${IMAGE_NAME}"
+            echo "alpine_tags<<EOF"
+            echo "${IMAGE_NAME}:${TAG}"
+            echo "${IMAGE_NAME}:${VER}"
+            if [ "$IS_PRERELEASE" = "false" ]; then
+              echo "${IMAGE_NAME}:${MAJOR}.${MINOR}"
+              echo "${IMAGE_NAME}:${MAJOR}"
+              echo "${IMAGE_NAME}:latest"
+            fi
+            echo "EOF"
+            echo "minimal_tags<<EOF"
+            echo "${IMAGE_NAME}:${TAG}-minimal"
+            echo "${IMAGE_NAME}:${VER}-minimal"
+            if [ "$IS_PRERELEASE" = "false" ]; then
+              echo "${IMAGE_NAME}:minimal"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release metadata verified: tag=${TAG} version=${VER} commit=${COMMIT} build_date=${BUILD_DATE} prerelease=${IS_PRERELEASE} dry_run=${IS_DRY_RUN}"
+
+      - name: Zero-dep, format, vet, docs sync & govulncheck
+        run: |
+          MODULES="$(go list -m all)"
+          if [ "$MODULES" != "github.com/Bistutu/keel" ]; then
+            echo "FAIL: unexpected Go modules: $MODULES" >&2
+            exit 1
+          fi
+          UNFMT="$(gofmt -l .)"
+          if [ -n "$UNFMT" ]; then
+            echo "FAIL: unformatted Go files:" >&2
+            echo "$UNFMT" >&2
+            exit 1
+          fi
+          go vet ./...
+          sh -n scripts/install.sh
+          python3 scripts/sync-site-docs.py --check --strict
+          diff -rq docs/assets site/assets
+          export PATH="$HOME/go/bin:$PATH"
+          if ! command -v govulncheck >/dev/null 2>&1; then
+            (cd /tmp && GOBIN="$HOME/go/bin" go install golang.org/x/vuln/cmd/govulncheck@latest)
+          fi
+          govulncheck ./...
+
+      - name: Run full Go (-race) & Web test suites
+        run: |
+          go test -race -count=1 ./...
+          node --test --test-concurrency=1 web/tests/*.test.mjs
+
+  build-binaries:
+    name: Build Reproducible Binaries & SBOM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: preflight-verify
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+          check-latest: true
+          cache: false
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-release-build-go1.26-${{ hashFiles('go.mod') }}-${{ github.sha }}
+          restore-keys: |
+            go-release-build-go1.26-${{ hashFiles('go.mod') }}-
+            go-release-build-go1.26-
+
+      - name: Build multi-platform binaries & deterministic tarballs
+        env:
+          VER: ${{ needs.preflight-verify.outputs.version }}
+          COMMIT: ${{ needs.preflight-verify.outputs.commit }}
+          SOURCE_DATE_EPOCH: ${{ needs.preflight-verify.outputs.source_date_epoch }}
+          BUILD_DATE: ${{ needs.preflight-verify.outputs.build_date }}
+        run: |
+          set -euo pipefail
           LDFLAGS="-s -w -X main.version=${VER} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}"
 
+          rm -rf release-dist stage
           mkdir -p release-dist stage
+
           for target in "linux/amd64/" "linux/arm64/" "linux/arm/7" "darwin/amd64/" "darwin/arm64/"; do
-            GOOS="$(echo "$target" | cut -d/ -f1)"
-            GOARCH="$(echo "$target" | cut -d/ -f2)"
-            GOARM="$(echo "$target" | cut -d/ -f3)"
+            GOOS="$(printf '%s' "$target" | cut -d/ -f1)"
+            GOARCH="$(printf '%s' "$target" | cut -d/ -f2)"
+            GOARM="$(printf '%s' "$target" | cut -d/ -f3)"
             SUFFIX="${GOOS}-${GOARCH}"
             if [ "$GOARCH" = "arm" ] && [ -n "$GOARM" ]; then
               SUFFIX="${GOOS}-armv${GOARM}"
             fi
             BIN="release-dist/keel-${SUFFIX}"
-            echo "Building ${BIN} (v${VER}, ${COMMIT})..."
+            echo "Building ${BIN} (v${VER}, ${COMMIT}, ${BUILD_DATE})..."
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" GOARM="$GOARM" \
               go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o "$BIN" ./cmd/keel
 
@@ -63,16 +259,236 @@ jobs:
             mkdir -p "$PKG_DIR"
             cp "$BIN" "$PKG_DIR/keel"
             cp LICENSE README.md "$PKG_DIR/"
-            tar -C stage -czf "release-dist/keel_${VER}_${SUFFIX}.tar.gz" "keel_${VER}_${SUFFIX}"
+            tar -C stage \
+              --sort=name \
+              --mtime="@${SOURCE_DATE_EPOCH}" \
+              --owner=0 --group=0 --numeric-owner \
+              -cf - "keel_${VER}_${SUFFIX}" | gzip -n -9 > "release-dist/keel_${VER}_${SUFFIX}.tar.gz"
           done
           rm -rf stage
-          (cd release-dist && sha256sum keel-* keel_* > SHA256SUMS.txt)
+
+          # Smoke-test the built Linux amd64 release binary before publishing.
+          release-dist/keel-linux-amd64 version --json | tee /tmp/release-ver.json
+          grep -q "\"version\": \"${VER}\"" /tmp/release-ver.json
+          grep -q "\"commit\": \"${COMMIT}\"" /tmp/release-ver.json
+          release-dist/keel-linux-amd64 doctor --data /tmp/release-doctor --json >/dev/null
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: release-dist/keel_${{ needs.preflight-verify.outputs.version }}_sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Generate deterministic SHA256SUMS.txt
+        run: |
+          (cd release-dist && LC_ALL=C sha256sum keel-* keel_* | LC_ALL=C sort -k2 > SHA256SUMS.txt)
+          cat release-dist/SHA256SUMS.txt
           ls -lh release-dist/
+
+      - name: Upload release-dist artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: release-dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & Attestations
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: [preflight-verify, build-binaries]
+    if: needs.preflight-verify.outputs.is_dry_run != 'true'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download release-dist artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: release-dist
+
+      - name: Compose release notes from CHANGELOG.md & GitHub Release Notes API
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight-verify.outputs.tag }}
+          VER: ${{ needs.preflight-verify.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY' > /tmp/changelog-section.md
+          import os, pathlib, re
+
+          ver = os.environ["VER"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(rf"^## \[?{re.escape(ver)}\]?(?:\s|$)", re.MULTILINE)
+          m = pattern.search(text)
+          if m:
+              start = m.end()
+              # Advance past the heading line itself.
+              nl = text.find("\n", start)
+              body_start = nl + 1 if nl != -1 else len(text)
+              next_hdr = re.search(r"^## ", text[body_start:], re.MULTILINE)
+              section = text[body_start : body_start + next_hdr.start()] if next_hdr else text[body_start:]
+              section = section.strip()
+              if section:
+                  print(section)
+          PY
+
+          AUTO_NOTES="$(gh api -X POST "repos/${REPO}/releases/generate-notes" -f "tag_name=${TAG}" -f "target_commitish=${GITHUB_SHA}" --jq '.body' || true)"
+          {
+            if [ -s /tmp/changelog-section.md ]; then
+              cat /tmp/changelog-section.md
+              echo ""
+              echo "---"
+              echo ""
+            fi
+            if [ -n "$AUTO_NOTES" ]; then
+              printf '%s\n' "$AUTO_NOTES"
+            fi
+          } > /tmp/release-notes.md
+
+      - name: Create or update draft GitHub Release & upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight-verify.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.preflight-verify.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; updating notes and assets idempotently."
+            gh release edit "$TAG" --title "Keel ${TAG}" --notes-file /tmp/release-notes.md
+          else
+            CREATE_ARGS=(--draft --target "${GITHUB_SHA}" --title "Keel ${TAG}" --notes-file /tmp/release-notes.md)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" "${CREATE_ARGS[@]}"
+          fi
+          gh release upload "$TAG" release-dist/* --clobber
+
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-dist/*
+
+      - name: Attest SPDX SBOM for binaries & archives
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: |
+            release-dist/keel-*
+            release-dist/*.tar.gz
+          sbom-path: release-dist/keel_${{ needs.preflight-verify.outputs.version }}_sbom.spdx.json
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight-verify.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.preflight-verify.outputs.is_prerelease }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release-dist/* \
-            --title "Keel ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            gh release edit "$TAG" --draft=false --prerelease --latest=false
+          else
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
+          fi
+
+  publish-docker:
+    name: Publish Multi-Arch GHCR Docker Images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    needs: preflight-verify
+    if: needs.preflight-verify.outputs.is_dry_run != 'true'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract OCI labels
+        id: oci
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ needs.preflight-verify.outputs.image_name }}
+          labels: |
+            org.opencontainers.image.title=Keel
+            org.opencontainers.image.description=Transparent, reversible, agent-ready server control plane
+            org.opencontainers.image.url=https://bistutu.github.io/keel/
+            org.opencontainers.image.documentation=https://bistutu.github.io/keel/docs.html
+            org.opencontainers.image.source=https://github.com/Bistutu/keel
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.version=${{ needs.preflight-verify.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.preflight-verify.outputs.commit }}
+            org.opencontainers.image.created=${{ needs.preflight-verify.outputs.build_date }}
+
+      - name: Build & push multi-arch runtime-alpine image
+        id: build-alpine
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime-alpine
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ needs.preflight-verify.outputs.alpine_tags }}
+          labels: ${{ steps.oci.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.preflight-verify.outputs.version }}
+            COMMIT=${{ needs.preflight-verify.outputs.commit }}
+            BUILD_DATE=${{ needs.preflight-verify.outputs.build_date }}
+          cache-from: type=gha,scope=release-alpine
+          cache-to: type=gha,mode=max,scope=release-alpine
+          sbom: true
+          provenance: false
+
+      - name: Attest build provenance for runtime-alpine image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ needs.preflight-verify.outputs.image_name }}
+          subject-digest: ${{ steps.build-alpine.outputs.digest }}
+          push-to-registry: true
+
+      - name: Build & push multi-arch runtime-minimal image
+        id: build-minimal
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime-minimal
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ needs.preflight-verify.outputs.minimal_tags }}
+          labels: ${{ steps.oci.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.preflight-verify.outputs.version }}
+            COMMIT=${{ needs.preflight-verify.outputs.commit }}
+            BUILD_DATE=${{ needs.preflight-verify.outputs.build_date }}
+          cache-from: type=gha,scope=release-minimal
+          cache-to: type=gha,mode=max,scope=release-minimal
+          sbom: true
+          provenance: false
+
+      - name: Attest build provenance for runtime-minimal image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ needs.preflight-verify.outputs.image_name }}
+          subject-digest: ${{ steps.build-minimal.outputs.digest }}
+          push-to-registry: true

@@ -211,14 +211,17 @@ type binCacheEntry struct {
 // Manager manages declarative Site specs, renders Caddyfile and Nginx dialects,
 // performs real validation/reload with rollback, and caches upstream probes without revision spam.
 type Manager struct {
-	store        *store.Store
-	mu           sync.RWMutex
-	driver       Driver
-	certResolver CertPathResolver
-	probes       map[string]model.ProbeResult
-	probeClient  *http.Client
-	cachedPath   string
-	binCache     map[string]binCacheEntry
+	store           *store.Store
+	mu              sync.RWMutex
+	driver          Driver
+	certResolver    CertPathResolver
+	probes          map[string]model.ProbeResult
+	probeClient     *http.Client
+	cachedPath      string
+	binCache        map[string]binCacheEntry
+	sitesCacheGen   uint64
+	sitesCacheValid bool
+	sitesCache      []model.Site
 }
 
 func New(st *store.Store) *Manager {
@@ -767,19 +770,65 @@ func renderNginxSiteWithResolver(s model.Site, resolver CertPathResolver) string
 	return sb.String()
 }
 
+func cloneSite(s model.Site) model.Site {
+	cp := s
+	if len(s.Domains) > 0 {
+		cp.Domains = append([]string(nil), s.Domains...)
+	}
+	if len(s.Upstreams) > 0 {
+		cp.Upstreams = append([]string(nil), s.Upstreams...)
+	}
+	if len(s.Redirects) > 0 {
+		cp.Redirects = append([]model.SiteRedirect(nil), s.Redirects...)
+	}
+	if len(s.IPAllow) > 0 {
+		cp.IPAllow = append([]string(nil), s.IPAllow...)
+	}
+	if len(s.IPDeny) > 0 {
+		cp.IPDeny = append([]string(nil), s.IPDeny...)
+	}
+	if len(s.Headers) > 0 {
+		cp.Headers = make(map[string]string, len(s.Headers))
+		for k, v := range s.Headers {
+			cp.Headers[k] = v
+		}
+	}
+	if s.LastProbe != nil {
+		p := *s.LastProbe
+		cp.LastProbe = &p
+	}
+	return cp
+}
+
+func cloneSitesWithProbesLocked(base []model.Site, probes map[string]model.ProbeResult) []model.Site {
+	out := make([]model.Site, len(base))
+	for i := range base {
+		s := cloneSite(base[i])
+		if p, ok := probes[s.Name]; ok {
+			cp := p
+			s.LastProbe = &cp
+		}
+		out[i] = s
+	}
+	return out
+}
+
 func (m *Manager) ListSites() ([]model.Site, error) {
+	gen := m.store.MutationGen()
+	m.mu.RLock()
+	if m.sitesCacheValid && m.sitesCacheGen == gen {
+		out := cloneSitesWithProbesLocked(m.sitesCache, m.probes)
+		m.mu.RUnlock()
+		return out, nil
+	}
+	m.mu.RUnlock()
+
 	entries, err := m.store.ListFiles("sites")
 	if err != nil {
 		return nil, err
 	}
-	m.mu.RLock()
-	probes := make(map[string]model.ProbeResult, len(m.probes))
-	for k, v := range m.probes {
-		probes[k] = v
-	}
-	m.mu.RUnlock()
 
-	out := make([]model.Site, 0, len(entries))
+	base := make([]model.Site, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir || !strings.HasSuffix(e.Name, ".json") {
 			continue
@@ -790,14 +839,19 @@ func (m *Manager) ListSites() ([]model.Site, error) {
 		}
 		var s model.Site
 		if json.Unmarshal([]byte(raw), &s) == nil {
-			if p, ok := probes[s.Name]; ok {
-				cp := p
-				s.LastProbe = &cp
-			}
-			out = append(out, s)
+			base = append(base, s)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(base, func(i, j int) bool { return base[i].Name < base[j].Name })
+
+	m.mu.Lock()
+	if m.store.MutationGen() == gen {
+		m.sitesCache = base
+		m.sitesCacheGen = gen
+		m.sitesCacheValid = true
+	}
+	out := cloneSitesWithProbesLocked(base, m.probes)
+	m.mu.Unlock()
 	return out, nil
 }
 

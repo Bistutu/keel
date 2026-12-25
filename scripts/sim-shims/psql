@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="psql"
+DB_FILE="$SIM_STATE/pg.dbs"
+if [ ! -f "$DB_FILE" ]; then
+  printf 'app\t16777216\npostgres\t8388608\n' > "$DB_FILE"
+fi
+
+SQL=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-c" ]; then SQL="$arg"; fi
+  PREV="$arg"
+done
+
+case "$SQL" in
+  *"SELECT version()"*)
+    sim_fail_if "$TOOL" "ping" "psql: error: connection refused (simulated)" "$@"
+    printf 'PostgreSQL 16.4 (testsim) on x86_64-pc-linux-gnu\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *"pg_database"*)
+    sim_fail_if "$TOOL" "list" "psql: error: failed to list databases (simulated)" "$@"
+    cat "$DB_FILE"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *"pg_tables"*)
+    sim_fail_if "$TOOL" "tables" "psql: error: failed to list tables (simulated)" "$@"
+    printf 'users\t\t0\t32768\tBASE TABLE\n'
+    printf 'audit_logs\t\t0\t65536\tBASE TABLE\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  "CREATE DATABASE "*)
+    sim_fail_if "$TOOL" "create" "ERROR: database already exists (simulated)" "$@"
+    DBN="$(printf '%s' "$SQL" | sed -n 's/.*"\([^"]*\)".*/\1/p')"
+    if [ -n "$DBN" ] && ! awk -F '\t' -v d="$DBN" '$1 == d {f=1} END {exit !f}' "$DB_FILE" 2>/dev/null; then
+      printf '%s\t8388608\n' "$DBN" >> "$DB_FILE"
+    fi
+    printf 'CREATE DATABASE\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  "DROP DATABASE "*)
+    sim_fail_if "$TOOL" "drop" "ERROR: database does not exist (simulated)" "$@"
+    DBN="$(printf '%s' "$SQL" | sed -n 's/.*"\([^"]*\)".*/\1/p')"
+    if [ -n "$DBN" ]; then
+      TMP="$DB_FILE.tmp"
+      awk -F '\t' -v d="$DBN" '$1 != d {print}' "$DB_FILE" > "$TMP" 2>/dev/null || true
+      mv "$TMP" "$DB_FILE"
+    fi
+    printf 'DROP DATABASE\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  "CREATE USER "*)
+    sim_fail_if "$TOOL" "user" "ERROR: role already exists (simulated)" "$@"
+    printf '%s\n' "$SQL" >> "$SIM_STATE/pg.users"
+    printf 'CREATE ROLE\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "query" "ERROR: syntax error (simulated)" "$@"
+    printf 'id\tname\n1\talice\n2\tbob\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac

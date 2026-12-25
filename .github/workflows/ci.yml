@@ -5,39 +5,43 @@ on:
     branches: ["main"]
   pull_request:
     branches: ["main"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  test-linux:
-    name: Test & Cross-Compile (Linux)
-    runs-on: ubuntu-latest
+  lint-and-audit:
+    name: Lint, Security & Docs Audit
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.23"
+          go-version: "1.26"
+          check-latest: true
           cache: false # zero third-party deps (no go.sum); cached explicitly below
 
-      - name: Cache Go build artifacts
-        uses: actions/cache@v4
+      - name: Cache Go build & audit tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/go-build
-          key: go-build-linux-${{ hashFiles('**/*.go', 'go.mod') }}
-          restore-keys: go-build-linux-
+          path: |
+            ~/.cache/go-build
+            ~/go/bin
+          key: go-lint-${{ runner.os }}-${{ runner.arch }}-go1.26-${{ hashFiles('go.mod') }}
+          restore-keys: go-lint-${{ runner.os }}-${{ runner.arch }}-go1.26-
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
-      - name: Format & shell check
+      - name: Go format, zero-dep & vet
         run: |
           UNFMT="$(gofmt -l .)"
           if [ -n "$UNFMT" ]; then
@@ -45,42 +49,299 @@ jobs:
             echo "$UNFMT"
             exit 1
           fi
-          sh -n scripts/install.sh
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S warning scripts/install.sh
+          MODULES="$(go list -m all)"
+          if [ "$MODULES" != "github.com/Bistutu/keel" ]; then
+            echo "Unexpected Go modules (zero third-party dependency policy violated):"
+            echo "$MODULES"
+            exit 1
           fi
+          go vet ./...
 
-      - name: Run full regression suite
-        run: ./scripts/regression.sh
-
-      - name: Multi-arch cross-compile smoke
+      - name: Vulnerability scan (govulncheck)
         run: |
-          LDFLAGS="-s -w -X main.version=ci -X main.commit=${GITHUB_SHA::7}"
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-amd64 ./cmd/keel
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-arm64 ./cmd/keel
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-armv7 ./cmd/keel
+          export PATH="$HOME/go/bin:$PATH"
+          if ! command -v govulncheck >/dev/null 2>&1; then
+            (cd /tmp && GOBIN="$HOME/go/bin" go install golang.org/x/vuln/cmd/govulncheck@latest)
+          fi
+          govulncheck ./...
+
+      - name: Shell script syntax & shellcheck
+        run: |
+          sh -n scripts/install.sh
+          bash -n scripts/regression.sh
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          fi
+          shellcheck -S warning scripts/install.sh scripts/regression.sh
+
+      - name: Docs sync & asset parity check
+        run: |
+          python3 scripts/sync-site-docs.py --check --strict
+          diff -rq docs/assets site/assets
+
+      - name: Strict CSP, HTML, JS syntax & Compose config audit
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          errors = []
+
+          for p in sorted((root / "web/dist").rglob("*")):
+              if not p.is_file() or p.suffix not in {".html", ".js", ".css"}:
+                  continue
+              text = p.read_text(encoding="utf-8")
+              if re.search(r'\bstyle\s*=\s*["\']', text):
+                  errors.append(f"{p}: contains inline style attribute")
+              if p.suffix == ".js" and "style.cssText" in text:
+                  errors.append(f"{p}: contains style.cssText assignment")
+              if re.search(r'\bon[a-z]+\s*=\s*["\']', text, re.I):
+                  errors.append(f"{p}: contains inline event handler attribute")
+              if p.suffix == ".html":
+                  for m in re.finditer(r"<script\b([^>]*)>", text, re.I):
+                      if "src=" not in m.group(1):
+                          errors.append(f"{p}: contains inline <script> tag")
+                  if re.search(r"https?://", text):
+                      errors.append(f"{p}: contains external URL in web/dist HTML")
+
+          site_dir = root / "site"
+          if site_dir.is_dir():
+              for html_file in sorted(site_dir.glob("*.html")):
+                  html = html_file.read_text(encoding="utf-8")
+                  for ref in re.findall(r'(?:src|href)=["\'](\./[^"\'#?]+)["\']', html):
+                      if not (site_dir / ref[2:]).exists():
+                          errors.append(f"{html_file}: missing local asset {ref}")
+                  if re.search(r'\bstyle\s*=\s*["\']', html):
+                      errors.append(f"{html_file}: contains inline style attribute")
+
+          for readme in ("README.md", "README_ZH.md"):
+              p = root / readme
+              if p.is_file():
+                  text = p.read_text(encoding="utf-8")
+                  for ref in re.findall(r'(?:src=["\']|\]\()(\./[^"\')#]+)', text):
+                      if not (root / ref[2:]).exists():
+                          errors.append(f"{readme}: broken local link {ref}")
+
+          if errors:
+              for e in errors:
+                  print("FAIL:", e)
+              sys.exit(1)
+          print("OK: strict CSP, site HTML, and README links verified")
+          PY
+          for js in site/*.js $(find web/dist/js -name '*.js' | sort); do
+            node --check "$js"
+          done
+          docker compose config -q
+          docker compose --profile docker-proxy config -q
+
+  test-linux-amd64:
+    name: Test & Bench (Linux amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+          check-latest: true
+          cache: false
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-linux-amd64-go1.26-${{ hashFiles('go.mod') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-linux-amd64-go1.26-${{ hashFiles('go.mod') }}-
+            go-build-linux-amd64-go1.26-
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Go race tests & coverage
+        run: |
+          go test -race -count=1 -coverprofile=coverage.out ./...
+          {
+            echo "### Go Test Coverage (Linux amd64)"
+            echo '```'
+            go tool cover -func=coverage.out | tail -n 20
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Benchmark sanity check
+        run: go test -run='^$' -bench=. -benchtime=1x ./...
+
+      - name: Web unit tests
+        run: node --test --test-concurrency=1 web/tests/*.test.mjs
+
+      - name: Installer dry-run matrix
+        run: |
+          sh scripts/install.sh --dry-run >/dev/null
+          sh scripts/install.sh --dry-run --version 1.3.0 --install-dir /tmp/keel-bin --data-dir /tmp/keel-data --service none >/dev/null
+          sh scripts/install.sh --dry-run --service systemd --profile safe --addr 127.0.0.1:8090 >/dev/null
+          sh scripts/install.sh --dry-run --service systemd --profile operator >/dev/null
+          sh scripts/install.sh --dry-run --upgrade --service systemd --profile safe >/dev/null
+          sh scripts/install.sh --dry-run --rollback >/dev/null
+          sh scripts/install.sh --dry-run --uninstall --remove-unit >/dev/null
+
+  test-linux-arm64:
+    name: Test & Bench (Linux arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+          check-latest: true
+          cache: false
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-linux-arm64-go1.26-${{ hashFiles('go.mod') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-linux-arm64-go1.26-${{ hashFiles('go.mod') }}-
+            go-build-linux-arm64-go1.26-
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+
+      - name: Go race tests & coverage
+        run: |
+          go test -race -count=1 -coverprofile=coverage.out ./...
+          {
+            echo "### Go Test Coverage (Linux arm64)"
+            echo '```'
+            go tool cover -func=coverage.out | tail -n 20
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Benchmark sanity check
+        run: go test -run='^$' -bench=. -benchtime=1x ./...
+
+      - name: Web unit tests
+        run: node --test --test-concurrency=1 web/tests/*.test.mjs
+
+      - name: Installer dry-run matrix
+        run: |
+          sh scripts/install.sh --dry-run >/dev/null
+          sh scripts/install.sh --dry-run --version 1.3.0 --install-dir /tmp/keel-bin --data-dir /tmp/keel-data --service none >/dev/null
+          sh scripts/install.sh --dry-run --service systemd --profile safe >/dev/null
+          sh scripts/install.sh --dry-run --upgrade --service systemd --profile safe >/dev/null
+          sh scripts/install.sh --dry-run --rollback >/dev/null
+          sh scripts/install.sh --dry-run --uninstall >/dev/null
+
+  test-macos:
+    name: Test (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+          check-latest: true
+          cache: false
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/go-build
+          key: go-build-macos-go1.26-${{ hashFiles('go.mod') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-macos-go1.26-${{ hashFiles('go.mod') }}-
+            go-build-macos-go1.26-
+
+      - name: Run full macOS unit tests (-race)
+        run: go test -race -count=1 ./...
+
+  build-and-docker-smoke:
+    name: Cross-Compile & Docker Smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26"
+          check-latest: true
+          cache: false
+
+      - name: Cache Go build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build
+          key: go-build-xcompile-go1.26-${{ hashFiles('go.mod') }}-${{ github.sha }}
+          restore-keys: |
+            go-build-xcompile-go1.26-${{ hashFiles('go.mod') }}-
+            go-build-xcompile-go1.26-
+
+      - name: Multi-arch cross-compile & binary smoke
+        run: |
+          COMMIT="${GITHUB_SHA::7}"
+          BUILD_DATE="$(git show -s --format=%cI HEAD)"
+          LDFLAGS="-s -w -X main.version=ci -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}"
+          CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-amd64 ./cmd/keel
+          CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-arm64 ./cmd/keel
+          CGO_ENABLED=0 GOOS=linux  GOARCH=arm GOARM=7 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-linux-armv7 ./cmd/keel
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-darwin-amd64 ./cmd/keel
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="$LDFLAGS" -o /tmp/keel-darwin-arm64 ./cmd/keel
           ls -lh /tmp/keel-*
 
-  smoke-macos:
-    name: macOS Smoke Tests
-    runs-on: macos-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
+          /tmp/keel-linux-amd64 version --json | tee /tmp/ver.json
+          grep -q '"version": "ci"' /tmp/ver.json
+          /tmp/keel-linux-amd64 doctor --data /tmp/keel-doctor --json >/dev/null
 
-      - uses: actions/setup-go@v5
+          # Exercise real non-root install -> upgrade -> rollback -> uninstall lifecycle.
+          sh scripts/install.sh --from-file /tmp/keel-linux-amd64 --install-dir /tmp/keel-inst/bin --data-dir /tmp/keel-inst/data --service none
+          /tmp/keel-inst/bin/keel version --json >/dev/null
+          sh scripts/install.sh --upgrade --from-file /tmp/keel-linux-amd64 --install-dir /tmp/keel-inst/bin --data-dir /tmp/keel-inst/data --service none
+          test -f /tmp/keel-inst/bin/keel.prev
+          sh scripts/install.sh --rollback --install-dir /tmp/keel-inst/bin --data-dir /tmp/keel-inst/data
+          sh scripts/install.sh --uninstall --install-dir /tmp/keel-inst/bin --data-dir /tmp/keel-inst/data
+          test ! -e /tmp/keel-inst/bin/keel
+          test -d /tmp/keel-inst/data
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Smoke build runtime-alpine image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          go-version: "1.23"
-          cache: false
+          context: .
+          target: runtime-alpine
+          load: true
+          tags: keel:ci-alpine
+          build-args: |
+            VERSION=ci
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=ci-alpine
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=ci-alpine' || '' }}
 
-      - name: Cache Go build artifacts
-        uses: actions/cache@v4
+      - name: Smoke build runtime-minimal image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          path: ~/Library/Caches/go-build
-          key: go-build-macos-${{ hashFiles('**/*.go', 'go.mod') }}
-          restore-keys: go-build-macos-
+          context: .
+          target: runtime-minimal
+          load: true
+          tags: keel:ci-minimal
+          build-args: |
+            VERSION=ci
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha,scope=ci-minimal
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=ci-minimal' || '' }}
 
-      - name: Run targeted macOS unit tests
-        run: go test -race -count=1 ./internal/sysinfo/... ./internal/catalog/... ./internal/tlsinfo/... ./internal/alerts/... ./internal/acme/... ./internal/dbmgr/... ./internal/syssec/... ./internal/proxy/... ./internal/mcp/... ./internal/plans/... ./internal/backup/... ./internal/store/... ./internal/probes/...
+      - name: Verify container binaries & non-root UID
+        run: |
+          docker run --rm keel:ci-alpine version --json
+          test "$(docker run --rm --entrypoint /bin/sh keel:ci-alpine -c 'id -u')" = "10001"
+          docker run --rm keel:ci-minimal version --json
+          test "$(docker inspect --format '{{.Config.User}}' keel:ci-minimal)" = "10001:10001"

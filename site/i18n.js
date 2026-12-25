@@ -27,7 +27,7 @@ window.KEEL_I18N = {
       menuTitle: 'Navigation',
     },
     hero: {
-      eyebrowVersion: 'Keel 1.1.2',
+      eyebrowVersion: 'Keel 1.3.0',
       eyebrowLicense: 'Apache-2.0',
       eyebrowNotes: 'Release notes →',
       title: 'Server control without lock-in.',
@@ -326,7 +326,7 @@ window.KEEL_I18N = {
     },
     footer: {
       tagline: 'Transparent, reversible server control for operators and AI agents—stored as plain files on disk.',
-      meta: 'Keel 1.1.2 · Apache License 2.0',
+      meta: 'Keel 1.3.0 · Apache License 2.0',
       colProduct: 'Product',
       colDocs: 'Documentation',
       colProject: 'Project',
@@ -380,7 +380,7 @@ window.KEEL_I18N = {
       menuTitle: '导航',
     },
     hero: {
-      eyebrowVersion: 'Keel 1.1.2',
+      eyebrowVersion: 'Keel 1.3.0',
       eyebrowLicense: 'Apache-2.0',
       eyebrowNotes: '更新日志 →',
       title: '不绑架服务器的开源控制面板',
@@ -679,7 +679,7 @@ window.KEEL_I18N = {
     },
     footer: {
       tagline: '透明、可回滚、对人与 AI 都友好的服务器控制面，所有配置以纯文件保存在磁盘。',
-      meta: 'Keel 1.1.2 · Apache License 2.0',
+      meta: 'Keel 1.3.0 · Apache License 2.0',
       colProduct: '产品',
       colDocs: '文档中心',
       colProject: '项目',

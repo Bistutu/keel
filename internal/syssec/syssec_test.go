@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -213,5 +214,145 @@ func TestFail2banStatusCacheAndInvalidation(t *testing.T) {
 	}
 	if _, err := m.Fail2banStatus(ctx); err != nil || calls != 3 {
 		t.Fatalf("expected cache invalidated after Unban (calls=3), got calls=%d err=%v", calls, err)
+	}
+}
+
+func TestSaveSSHConfigNonRootHostKeyFallbackAndSyntaxRejection(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "sshd_config")
+	if err := os.WriteFile(cfgPath, []byte("Port 22\nPermitRootLogin yes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Host-key permission error only -> dry-run preview falls back gracefully with warning.
+	mPerm := New(Options{
+		SSHConfigPath: cfgPath,
+		LookPath:      func(string) (string, error) { return "/usr/sbin/sshd", nil },
+		Runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			return []byte(
+				"Unable to load host key \"/etc/ssh/ssh_host_rsa_key\": permission denied\n" +
+					"Could not load host key: /etc/ssh/ssh_host_ed25519_key\n" +
+					"sshd: no hostkeys available -- exiting.\n",
+			), errors.New("exit status 1")
+		},
+	})
+	res, err := mPerm.SaveSSHConfig(context.Background(), SSHSettings{Port: 2222}, true)
+	if err != nil {
+		t.Fatalf("expected graceful fallback on host-key-only sshd -t failure, got err=%v", err)
+	}
+	if !res.DryRun || res.Validated || !strings.Contains(strings.ToLower(res.Message), "warning:") {
+		t.Fatalf("unexpected fallback WriteResult: %+v", res)
+	}
+
+	// 2. Real syntax error alongside host-key warning MUST STILL FAIL.
+	mSyntax := New(Options{
+		SSHConfigPath: cfgPath,
+		LookPath:      func(string) (string, error) { return "/usr/sbin/sshd", nil },
+		Runner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			return []byte(
+				"Could not load host key: /etc/ssh/ssh_host_rsa_key\n" +
+					"/tmp/sshd_config line 4: Bad configuration option: InvalidDirective\n",
+			), errors.New("exit status 255")
+		},
+	})
+	if _, err := mSyntax.SaveSSHConfig(context.Background(), SSHSettings{Port: 2222}, true); err == nil {
+		t.Fatal("expected real sshd syntax error to fail even when host-key errors are also present")
+	}
+}
+
+func TestSaveHostsBindMountEBUSYAndEXDEVFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		errno syscall.Errno
+	}{
+		{"EBUSY", syscall.EBUSY},
+		{"EXDEV", syscall.EXDEV},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			hostsPath := filepath.Join(dir, "hosts")
+			if err := os.WriteFile(hostsPath, []byte("127.0.0.1 localhost\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			origRename := renameFile
+			t.Cleanup(func() { renameFile = origRename })
+			renameFile = func(oldpath, newpath string) error {
+				if newpath == hostsPath {
+					return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: tc.errno}
+				}
+				return origRename(oldpath, newpath)
+			}
+
+			m := New(Options{HostsPath: hostsPath})
+			res, err := m.SaveHosts([]HostEntry{
+				{IP: "127.0.0.1", Hostnames: []string{"localhost"}, Enabled: true},
+				{IP: "10.0.0.2", Hostnames: []string{"app.internal"}, Enabled: true},
+			}, false)
+			if err != nil {
+				t.Fatalf("SaveHosts with %s rename error failed: %v", tc.name, err)
+			}
+			if !res.Applied || res.BackupPath == "" {
+				t.Fatalf("expected Applied=true and BackupPath set, got %+v", res)
+			}
+			got, err := os.ReadFile(hostsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(got), "10.0.0.2\tapp.internal") {
+				t.Fatalf("hosts file not updated via in-place fallback:\n%s", string(got))
+			}
+			bak, err := os.ReadFile(res.BackupPath)
+			if err != nil || string(bak) != "127.0.0.1 localhost\n" {
+				t.Fatalf("expected backup created before in-place write, got %q err=%v", string(bak), err)
+			}
+		})
+	}
+}
+
+func TestDefaultRunnerCapsOutputAt512KiB(t *testing.T) {
+	out, err := defaultRunner(context.Background(), "/bin/sh", "-c", "head -c 786432 /dev/zero | tr '\\0' 'X'")
+	if err != nil {
+		t.Fatalf("defaultRunner failed: %v", err)
+	}
+	if len(out) != maxRunnerOutputBytes {
+		t.Fatalf("expected defaultRunner output capped at %d bytes, got %d", maxRunnerOutputBytes, len(out))
+	}
+}
+
+func TestDetectTimezoneFromLocaltimeSymlink(t *testing.T) {
+	dir := t.TempDir()
+	missingTZ := filepath.Join(dir, "missing-timezone")
+
+	// 1. /etc/timezone takes precedence when present.
+	tzFile := filepath.Join(dir, "timezone")
+	if err := os.WriteFile(tzFile, []byte("Etc/UTC\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectTimezone(tzFile, filepath.Join(dir, "missing-localtime")); got != "Etc/UTC" {
+		t.Fatalf("expected Etc/UTC from timezone file, got %q", got)
+	}
+
+	// 2. Linux/RHEL/Rocky/Arch/Alpine symlink ../usr/share/zoneinfo/Asia/Shanghai.
+	ltLinux := filepath.Join(dir, "localtime-linux")
+	if err := os.Symlink("../usr/share/zoneinfo/Asia/Shanghai", ltLinux); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectTimezone(missingTZ, ltLinux); got != "Asia/Shanghai" {
+		t.Fatalf("expected Asia/Shanghai from linux symlink, got %q", got)
+	}
+
+	// 3. macOS symlink /var/db/timezone/zoneinfo/America/Los_Angeles.
+	ltMac := filepath.Join(dir, "localtime-mac")
+	if err := os.Symlink("/var/db/timezone/zoneinfo/America/Los_Angeles", ltMac); err != nil {
+		t.Fatal(err)
+	}
+	if got := detectTimezone(missingTZ, ltMac); got != "America/Los_Angeles" {
+		t.Fatalf("expected America/Los_Angeles from macOS symlink, got %q", got)
+	}
+
+	// 4. posix/ prefix stripped cleanly.
+	if got := extractZoneinfoName("/usr/share/zoneinfo/posix/Europe/Berlin"); got != "Europe/Berlin" {
+		t.Fatalf("expected Europe/Berlin, got %q", got)
 	}
 }
