@@ -1,0 +1,64 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="fail2ban-client"
+BANS_SSH="$SIM_STATE/fail2ban.sshd.bans"
+BANS_NGX="$SIM_STATE/fail2ban.nginx-http-auth.bans"
+if [ ! -f "$BANS_SSH" ]; then
+  printf '203.0.113.10\n' > "$BANS_SSH"
+fi
+if [ ! -f "$BANS_NGX" ]; then
+  : > "$BANS_NGX"
+fi
+
+SUB="${1:-}"
+case "$SUB" in
+  status)
+    sim_fail_if "$TOOL" "status" "ERROR  Failed to access socket path (simulated)" "$@"
+    JAIL="${2:-}"
+    if [ -z "$JAIL" ]; then
+      printf 'Status\n|- Number of jail:\t2\n\140- Jail list:\tsshd, nginx-http-auth\n'
+      sim_done "$TOOL" 0 "$@"
+    fi
+    JAIL="$(basename -- "$JAIL")"
+    BFILE="$SIM_STATE/fail2ban.$JAIL.bans"
+    [ -f "$BFILE" ] || : > "$BFILE"
+    COUNT="$(awk 'NF>0{c++} END{print c+0}' "$BFILE")"
+    IPS="$(awk 'NF>0{printf "%s%s", (n++ ? " " : ""), $1}' "$BFILE")"
+    printf 'Status for the jail: %s\n|- Filter\n|  |- Currently failed:\t3\n|  |- Total failed:\t18\n\140- Actions\n   |- Currently banned:\t%s\n   |- Total banned:\t%s\n   \140- Banned IP list:\t%s\n' \
+      "$JAIL" "$COUNT" "$((COUNT + 5))" "$IPS"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  set)
+    JAIL="$(basename -- "${2:-}")"
+    ACT="${3:-}"
+    IP="${4:-}"
+    sim_fail_if "$TOOL" "$ACT" "ERROR  fail2ban $ACT failed (simulated)" "$@"
+    BFILE="$SIM_STATE/fail2ban.$JAIL.bans"
+    [ -f "$BFILE" ] || : > "$BFILE"
+    case "$ACT" in
+      banip)
+        if ! grep -Fxq "$IP" "$BFILE" 2>/dev/null; then
+          printf '%s\n' "$IP" >> "$BFILE"
+        fi
+        printf '1\n'
+        ;;
+      unbanip)
+        TMP="$BFILE.tmp"
+        grep -Fxv "$IP" "$BFILE" > "$TMP" 2>/dev/null || true
+        mv "$TMP" "$BFILE"
+        printf '1\n'
+        ;;
+      *)
+        printf 'OK\n'
+        ;;
+    esac
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "$SUB" "fail2ban-client: simulated error" "$@"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac

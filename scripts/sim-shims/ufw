@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="ufw"
+STAT_FILE="$SIM_STATE/ufw.status"
+RULES_FILE="$SIM_STATE/ufw.rules"
+[ -f "$STAT_FILE" ] || printf 'Status: active\n' > "$STAT_FILE"
+
+SUB="${1:-}"
+[ "$SUB" = "--force" ] && SUB="${2:-}"
+
+case "$SUB" in
+  status)
+    sim_fail_if "$TOOL" "status" "ERROR: ufw status failed (simulated)" "$@"
+    cat "$STAT_FILE"
+    [ -f "$RULES_FILE" ] && cat "$RULES_FILE"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  enable)
+    sim_fail_if "$TOOL" "apply" "ERROR: ufw enable failed (simulated)" "$@"
+    printf 'Status: active\n' > "$STAT_FILE"
+    printf 'Firewall is active and enabled on system startup\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  disable)
+    sim_fail_if "$TOOL" "apply" "ERROR: ufw disable failed (simulated)" "$@"
+    printf 'Status: inactive\n' > "$STAT_FILE"
+    printf 'Firewall stopped and disabled on system startup\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  reset)
+    sim_fail_if "$TOOL" "reset" "ERROR: ufw reset failed (simulated)" "$@"
+    : > "$RULES_FILE"
+    printf 'Status: inactive\n' > "$STAT_FILE"
+    printf 'Resetting all rules to installed defaults.\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "apply" "ERROR: ufw rule apply failed (simulated)" "$@"
+    printf '%s\n' "$*" >> "$RULES_FILE"
+    printf 'Rule updated\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac

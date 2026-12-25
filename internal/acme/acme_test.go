@@ -387,3 +387,201 @@ func TestJWKThumbprintRFC7638AndDNS01Digest(t *testing.T) {
 		t.Fatalf("dns-01 digest mismatch: got %q want %q", got, want)
 	}
 }
+
+func TestVerifyOrderHTTP01ConcurrentLookupNoDeadlock(t *testing.T) {
+	mock := newMockACME(t)
+	vault := map[string]string{}
+	var vaultMu sync.Mutex
+
+	var mgr *Manager
+	challengeEntered := make(chan struct{})
+	releaseOrderReady := make(chan struct{})
+	var enteredOnce sync.Once
+
+	baseClient := mock.client(t, time.Now().UTC().Add(90*24*time.Hour))
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.HasPrefix(r.URL.Path, "/chal/") {
+				b, _ := io.ReadAll(r.Body)
+				mock.verifyJWS(t, b)
+				// Simulate Let's Encrypt immediately calling back to /.well-known/acme-challenge/<token>
+				// while VerifyOrder is still in-flight waiting on CA challenge response.
+				keyAuth, ok := mgr.GetHTTP01Response("tok-http-123")
+				if !ok || !strings.HasPrefix(keyAuth, "tok-http-123.") {
+					t.Errorf("GetHTTP01Response failed during challenge POST: ok=%v val=%q", ok, keyAuth)
+				}
+				// Keep order pending until the polling loop has been observed externally.
+				mock.mu.Lock()
+				mock.orderStatus = "pending"
+				mock.mu.Unlock()
+				return jsonResp(200, map[string]string{"Replay-Nonce": mock.nextNonce()}, map[string]string{"status": "pending"}), nil
+			}
+			if r.URL.Path == "/order/1" {
+				b, _ := io.ReadAll(r.Body)
+				mock.verifyJWS(t, b)
+				enteredOnce.Do(func() { close(challengeEntered) })
+				select {
+				case <-releaseOrderReady:
+					mock.mu.Lock()
+					mock.orderStatus = "ready"
+					mock.mu.Unlock()
+				default:
+				}
+				mock.mu.Lock()
+				st := mock.orderStatus
+				mock.mu.Unlock()
+				return jsonResp(200, map[string]string{"Replay-Nonce": mock.nextNonce()}, map[string]any{
+					"status":      st,
+					"certificate": "https://acme.test/cert/1",
+				}), nil
+			}
+			return baseClient.Transport.RoundTrip(r)
+		}),
+	}
+
+	var err error
+	mgr, err = New(Options{
+		DataDir:    t.TempDir(),
+		HTTPClient: client,
+		GetSecret: func(k string) (string, error) {
+			vaultMu.Lock()
+			defer vaultMu.Unlock()
+			v, ok := vault[k]
+			if !ok {
+				return "", errors.New("not found")
+			}
+			return v, nil
+		},
+		SetSecret: func(k, v string) error {
+			vaultMu.Lock()
+			defer vaultMu.Unlock()
+			vault[k] = v
+			return nil
+		},
+		PollInterval: 10 * time.Millisecond,
+		PollAttempts: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ord, err := mgr.CreateOrder(context.Background(), CreateOrderRequest{
+		Domains:       []string{"example.com"},
+		Email:         "ops@example.com",
+		DirectoryURL:  "https://acme.test/directory",
+		ChallengeType: ChallengeHTTP01,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type verifyRes struct {
+		order Order
+		err   error
+	}
+	done := make(chan verifyRes, 1)
+	go func() {
+		o, vErr := mgr.VerifyOrder(context.Background(), ord.ID)
+		done <- verifyRes{order: o, err: vErr}
+	}()
+
+	// Wait until VerifyOrder is actively polling the CA.
+	select {
+	case <-challengeEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for VerifyOrder to start polling")
+	}
+
+	// Both GetHTTP01Response and ListOrders must succeed immediately without blocking on VerifyOrder.
+	lookupDone := make(chan struct{})
+	go func() {
+		defer close(lookupDone)
+		val, ok := mgr.GetHTTP01Response("tok-http-123")
+		if !ok || !strings.HasPrefix(val, "tok-http-123.") {
+			t.Errorf("concurrent GetHTTP01Response failed: ok=%v val=%q", ok, val)
+		}
+		if orders := mgr.ListOrders(); len(orders) != 1 {
+			t.Errorf("concurrent ListOrders expected 1 order, got %d", len(orders))
+		}
+	}()
+	select {
+	case <-lookupDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DEADLOCK: GetHTTP01Response or ListOrders blocked while VerifyOrder was polling")
+	}
+
+	close(releaseOrderReady)
+
+	select {
+	case res := <-done:
+		if res.err != nil || res.order.Status != "valid" {
+			t.Fatalf("VerifyOrder failed: %+v err=%v", res.order, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for VerifyOrder to complete")
+	}
+}
+
+func TestRenewalLogRotationBounds(t *testing.T) {
+	mgr, err := New(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Entry-count rotation over default 2000-entry bound.
+	base := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	const total = 2205
+	mgr.mu.Lock()
+	for i := 0; i < total; i++ {
+		mgr.appendLogLocked(RenewalLog{
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			OrderID:   "ord-" + big.NewInt(int64(i)).String(),
+			Action:    "renew",
+			Domains:   []string{"example.com"},
+			Status:    "valid",
+			Message:   "ok",
+		})
+	}
+	mgr.mu.Unlock()
+
+	lines := countFileLines(mgr.logsPath)
+	if lines > maxRenewalLogEntries || lines < 1500 {
+		t.Fatalf("expected rotated renewals.jsonl line count in [1500,%d], got %d", maxRenewalLogEntries, lines)
+	}
+	recent := mgr.ListRenewalLogs(5)
+	if len(recent) != 5 || recent[0].OrderID != "ord-2204" || recent[4].OrderID != "ord-2200" {
+		t.Fatalf("unexpected newest renewal logs after rotation: %+v", recent)
+	}
+
+	// 2. Byte-size rotation bound.
+	mgr2, err := New(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr2.maxLogBytes = 4096
+	mgr2.maxLogEntries = 10000
+	pad := strings.Repeat("a", 300)
+	mgr2.mu.Lock()
+	for i := 0; i < 40; i++ {
+		mgr2.appendLogLocked(RenewalLog{
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			OrderID:   "sz-" + big.NewInt(int64(i)).String(),
+			Action:    "verify",
+			Status:    "valid",
+			Message:   pad,
+		})
+	}
+	mgr2.mu.Unlock()
+
+	fi, err := os.Stat(mgr2.logsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Size() > 4096 {
+		t.Fatalf("expected renewals.jsonl size <= 4096 bytes after rotation, got %d", fi.Size())
+	}
+	got := mgr2.ListRenewalLogs(3)
+	if len(got) != 3 || got[0].OrderID != "sz-39" || got[2].OrderID != "sz-37" {
+		t.Fatalf("unexpected newest logs after byte-size rotation: %+v", got)
+	}
+}

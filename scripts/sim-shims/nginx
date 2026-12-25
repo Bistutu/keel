@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="nginx"
+ACT=""
+CFG=""
+SIGNAL=""
+PREV=""
+for arg in "$@"; do
+  case "$arg" in
+    -v) ACT="version" ;;
+    -V) ACT="version_verbose" ;;
+    -t) ACT="validate" ;;
+  esac
+  if [ "$PREV" = "-c" ]; then CFG="$arg"; fi
+  if [ "$PREV" = "-s" ]; then SIGNAL="$arg"; ACT="$arg"; fi
+  PREV="$arg"
+done
+
+case "$ACT" in
+  version)
+    printf 'nginx version: nginx/1.26.2 (testsim)\n' >&2
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  version_verbose)
+    printf 'nginx version: nginx/1.26.2 (testsim)\nconfigure arguments: --with-http_ssl_module --with-http_v2_module\n' >&2
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  validate)
+    sim_fail_if "$TOOL" "validate" "nginx: configuration file test failed (simulated)" "$@"
+    if [ -n "$CFG" ]; then
+      if [ ! -f "$CFG" ]; then
+        printf 'nginx: [emerg] open() "%s" failed (2: No such file or directory)\n' "$CFG" >&2
+        sim_done "$TOOL" 1 "$@"
+      fi
+      if grep -q 'SYNTAX_ERROR' "$CFG" 2>/dev/null; then
+        printf 'nginx: [emerg] unexpected syntax in %s\n' "$CFG" >&2
+        sim_done "$TOOL" 1 "$@"
+      fi
+    fi
+    printf 'nginx: the configuration file %s syntax is ok\nnginx: configuration file %s test is successful\n' "${CFG:-/etc/nginx/nginx.conf}" "${CFG:-/etc/nginx/nginx.conf}" >&2
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  reload)
+    sim_fail_if "$TOOL" "reload" "nginx: reload signal failed (simulated)" "$@"
+    printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$SIM_STATE/nginx.reloads"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "${ACT:-run}" "nginx: simulated failure" "$@"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac

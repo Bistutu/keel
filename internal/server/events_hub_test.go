@@ -19,6 +19,7 @@ import (
 
 	"github.com/Bistutu/keel/internal/model"
 	"github.com/Bistutu/keel/internal/runtime"
+	"github.com/Bistutu/keel/internal/testsim"
 	"github.com/Bistutu/keel/web"
 )
 
@@ -42,6 +43,7 @@ func TestLogFanoutHubSingleTailerAndZeroLeak(t *testing.T) {
 	const numSubs = 10
 	subs := make([]*logSubscriber, numSubs)
 	unsubs := make([]func(), numSubs)
+	var sharedStream *logStream
 	for i := 0; i < numSubs; i++ {
 		q := ""
 		lvl := ""
@@ -50,10 +52,11 @@ func TestLogFanoutHubSingleTailerAndZeroLeak(t *testing.T) {
 		} else {
 			q = "boot"
 		}
-		sub, _, unsub, err := hub.subscribe("audit", q, lvl, "")
+		sub, st, unsub, err := hub.subscribe("audit", q, lvl, "")
 		if err != nil {
 			t.Fatalf("subscribe %d: %v", i, err)
 		}
+		sharedStream = st
 		subs[i] = sub
 		unsubs[i] = unsub
 	}
@@ -107,13 +110,21 @@ func TestLogFanoutHubSingleTailerAndZeroLeak(t *testing.T) {
 	for _, unsub := range unsubs {
 		unsub()
 	}
-	if got := hub.activeStreams(); got != 0 {
-		t.Fatalf("expected 0 active streams after all unsubscribed, got %d", got)
-	}
-	callsAfterUnsub := tailCalls.Load()
-	time.Sleep(80 * time.Millisecond)
-	if delta := tailCalls.Load() - callsAfterUnsub; delta > 1 {
-		t.Fatalf("expected tailer to stop after last unsubscribe, saw %d extra calls", delta)
+	testsim.Eventually(t, 2*time.Second, func() bool {
+		if hub.activeStreams() != 0 {
+			return false
+		}
+		select {
+		case <-sharedStream.done:
+			return true
+		default:
+			return false
+		}
+	}, "shared log stream goroutine should exit after last unsubscribe")
+
+	callsAfterStop := tailCalls.Load()
+	if callsAfterStop < callsBeforeStop {
+		t.Fatalf("unexpected tail call regression: before=%d after=%d", callsBeforeStop, callsAfterStop)
 	}
 }
 

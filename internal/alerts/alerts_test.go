@@ -719,3 +719,71 @@ func TestListEventsTailSeekOrderAndChunking(t *testing.T) {
 		t.Fatalf("unexpected full list: len=%d first=%s last=%s", len(all), all[0].ID, all[len(all)-1].ID)
 	}
 }
+
+func TestEventsGenAndRecentRingZeroDiskIO(t *testing.T) {
+	dataDir := t.TempDir()
+	eng, err := New(Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gen := eng.EventsGen(); gen != 0 {
+		t.Fatalf("expected initial EventsGen=0, got %d", gen)
+	}
+
+	base := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 150; i++ {
+		eng.appendEvent(Event{
+			ID:        "ring-" + strconv.Itoa(i),
+			RuleID:    "r1",
+			RuleName:  "Rule",
+			RuleType:  TypeCPUHigh,
+			Status:    "firing",
+			Severity:  "warning",
+			Message:   "msg-" + strconv.Itoa(i),
+			Timestamp: base.Add(time.Duration(i) * time.Second),
+			ChannelResults: []DeliveryResult{
+				{ChannelID: "c1", OK: true},
+			},
+		})
+	}
+	if gen := eng.EventsGen(); gen != 150 {
+		t.Fatalf("expected EventsGen=150, got %d", gen)
+	}
+
+	// Reloading from disk hydrates the 128-entry ring buffer immediately.
+	eng2, err := New(Options{DataDir: dataDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove events.jsonl on disk to prove ListEvents(<=128) performs ZERO disk I/O.
+	if err := os.Remove(eng2.eventsPath()); err != nil {
+		t.Fatal(err)
+	}
+	got := eng2.ListEvents(128)
+	if len(got) != 128 || got[0].ID != "ring-149" || got[127].ID != "ring-22" {
+		t.Fatalf("expected 128 newest events served purely from ring, got len=%d first=%v last=%v",
+			len(got), got[0].ID, got[len(got)-1].ID)
+	}
+	// Mutating returned slice must not corrupt ring cache.
+	got[0].ChannelResults[0].ChannelID = "mutated"
+	gotAgain := eng2.ListEvents(1)
+	if len(gotAgain) != 1 || gotAgain[0].ChannelResults[0].ChannelID != "c1" {
+		t.Fatalf("ring buffer was mutated by caller: %+v", gotAgain)
+	}
+
+	// Small engine (<128 events) serves ListEvents(100) from ring with zero disk I/O too.
+	smallEng, err := New(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		smallEng.appendEvent(Event{ID: "sm-" + strconv.Itoa(i), Timestamp: base.Add(time.Duration(i) * time.Second)})
+	}
+	if err := os.Remove(smallEng.eventsPath()); err != nil {
+		t.Fatal(err)
+	}
+	smGot := smallEng.ListEvents(100)
+	if len(smGot) != 5 || smGot[0].ID != "sm-4" || smGot[4].ID != "sm-0" {
+		t.Fatalf("expected 5 events from ring with recentHasAll=true, got %+v", smGot)
+	}
+}

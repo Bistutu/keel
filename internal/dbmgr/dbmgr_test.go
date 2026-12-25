@@ -1,8 +1,13 @@
 package dbmgr
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,5 +173,118 @@ func TestValidationQueryGuardAndDropConfirm(t *testing.T) {
 	rdbs, err := m.ListDatabases(context.Background(), rc.ID)
 	if err != nil || len(rdbs) != 1 || rdbs[0].Name != "db0" || rdbs[0].Tables != 42 {
 		t.Fatalf("unexpected redis keyspace: %+v err=%v", rdbs, err)
+	}
+}
+
+func TestDumpDatabaseStreamsLargeDumpWithoutTruncation(t *testing.T) {
+	dir := t.TempDir()
+	binDir := t.TempDir()
+
+	// Create a deterministic >700 KiB SQL payload (well above the old 256 KiB truncation limit).
+	sqlPayload := strings.Repeat("INSERT INTO items(id, val) VALUES (1, '0123456789abcdef-keel-streaming-dump-check');\n", 9000)
+	if len(sqlPayload) <= 512*1024 {
+		t.Fatalf("payload too small: %d", len(sqlPayload))
+	}
+	payloadFile := filepath.Join(binDir, "payload.sql")
+	if err := os.WriteFile(payloadFile, []byte(sqlPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Real executable shim for mysqldump (with Runner == nil so streamDumpToWriter runs).
+	shimPath := filepath.Join(binDir, "mysqldump")
+	shimScript := "#!/bin/sh\necho 'mysqldump: [Warning] stderr noise must not pollute SQL stream' >&2\ncat '" + payloadFile + "'\n"
+	if err := os.WriteFile(shimPath, []byte(shimScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := New(Options{
+		DataDir: dir,
+		LookPath: func(file string) (string, error) {
+			if file == "mysqldump" {
+				return shimPath, nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := m.SaveConnection(Connection{
+		Name: "large-db", Engine: EngineMySQL, Host: "127.0.0.1", Port: 3306, Username: "admin", Database: "bigapp",
+	}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Clean relative outDir ("backups/databases") streams full >700 KiB dump intact.
+	res, err := m.DumpDatabase(context.Background(), c.ID, "bigapp", "backups/databases")
+	if err != nil {
+		t.Fatalf("DumpDatabase relative outDir failed: %v", err)
+	}
+	rawGz, err := os.ReadFile(res.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(rawGz)
+	if gotHex := hex.EncodeToString(sum[:]); gotHex != res.SHA256 {
+		t.Fatalf("SHA256 mismatch: got %s want %s", gotHex, res.SHA256)
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(rawGz))
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %v", err)
+	}
+	gotSQL, err := io.ReadAll(gr)
+	_ = gr.Close()
+	if err != nil {
+		t.Fatalf("gunzip read failed: %v", err)
+	}
+	if string(gotSQL) != sqlPayload {
+		t.Fatalf("streamed SQL mismatch: got %d bytes, want %d bytes", len(gotSQL), len(sqlPayload))
+	}
+
+	// 2. Clean absolute path inside DataDir (as passed by server handlers) is accepted safely,
+	//    while external absolute paths and traversal paths are rejected.
+	inRootAbs := filepath.Join(dir, "backups", "databases")
+	if _, err := m.DumpDatabase(context.Background(), c.ID, "bigapp", inRootAbs); err != nil {
+		t.Fatalf("expected in-root absolute outDir accepted, got %v", err)
+	}
+	for _, badDir := range []string{"/etc", "/tmp", "../../etc", filepath.Join(dir, "..", "escape")} {
+		if _, err := m.DumpDatabase(context.Background(), c.ID, "bigapp", badDir); !errors.Is(err, ErrInvalidPath) {
+			t.Errorf("expected ErrInvalidPath for outDir=%q, got %v", badDir, err)
+		}
+	}
+
+	// 3. Failing dump command cleans up temp file and caps stderr at 64 KiB.
+	failShim := filepath.Join(binDir, "mysqldump-fail")
+	failScript := "#!/bin/sh\necho 'partial sql'\nhead -c 90000 /dev/zero | tr '\\0' 'E' >&2\nexit 2\n"
+	if err := os.WriteFile(failShim, []byte(failScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mFail, err := New(Options{
+		DataDir: dir,
+		LookPath: func(file string) (string, error) {
+			if file == "mysqldump" {
+				return failShim, nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failOutDir := filepath.Join(dir, "backups", "failcheck")
+	_, dumpErr := mFail.DumpDatabase(context.Background(), c.ID, "bigapp", "backups/failcheck")
+	if dumpErr == nil {
+		t.Fatal("expected error from failing mysqldump shim")
+	}
+	if len(dumpErr.Error()) > maxDumpStderrBytes+64 {
+		t.Fatalf("stderr error exceeded bounded cap: len=%d", len(dumpErr.Error()))
+	}
+	if entries, rErr := os.ReadDir(failOutDir); rErr == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".keel-dump-") {
+				t.Fatalf("leaked temp dump file on failure: %s", e.Name())
+			}
+		}
 	}
 }

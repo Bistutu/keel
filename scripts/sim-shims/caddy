@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="caddy"
+SUB="${1:-}"
+case "$SUB" in
+  version)
+    sim_fail_if "$TOOL" "version" "caddy: simulated version failure" "$@"
+    printf 'v2.8.4 h1:testsim\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  validate)
+    sim_fail_if "$TOOL" "validate" "Error: caddy validate failed (simulated)" "$@"
+    CFG=""
+    PREV=""
+    for arg in "$@"; do
+      if [ "$PREV" = "--config" ]; then CFG="$arg"; fi
+      PREV="$arg"
+    done
+    if [ -n "$CFG" ]; then
+      if [ ! -f "$CFG" ]; then
+        printf 'Error: config file not found: %s\n' "$CFG" >&2
+        sim_done "$TOOL" 1 "$@"
+      fi
+      if grep -q 'SYNTAX_ERROR' "$CFG" 2>/dev/null; then
+        printf 'Error: invalid Caddyfile syntax at %s\n' "$CFG" >&2
+        sim_done "$TOOL" 1 "$@"
+      fi
+    fi
+    printf 'Valid configuration\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  reload)
+    sim_fail_if "$TOOL" "reload" "Error: caddy reload failed (simulated)" "$@"
+    CFG=""
+    PREV=""
+    for arg in "$@"; do
+      if [ "$PREV" = "--config" ]; then CFG="$arg"; fi
+      PREV="$arg"
+    done
+    if [ -n "$CFG" ] && [ -f "$CFG" ]; then
+      cp "$CFG" "$SIM_STATE/caddy.last.conf"
+    fi
+    printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$SIM_STATE/caddy.reloads"
+    printf 'caddy reloaded\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "$SUB" "caddy: simulated error" "$@"
+    printf 'caddy %s ok\n' "$SUB"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac

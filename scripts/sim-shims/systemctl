@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="systemctl"
+SVC_DIR="$SIM_STATE/services"
+mkdir -p "$SVC_DIR"
+
+SUB="${1:-}"
+case "$SUB" in
+  daemon-reload)
+    sim_fail_if "$TOOL" "daemon-reload" "Failed to reload daemon (simulated)" "$@"
+    printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$SIM_STATE/systemctl.reloads"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  show)
+    sim_fail_if "$TOOL" "show" "Failed to query unit properties (simulated)" "$@"
+    FIRST=1
+    for arg in "$@"; do
+      case "$arg" in
+        show|--*) continue ;;
+      esac
+      UNIT="$(basename -- "$arg")"
+      SFILE="$SVC_DIR/$UNIT.state"
+      ACTIVE="active"
+      PID="4321"
+      BOOT="enabled"
+      if [ -f "$SFILE" ]; then
+        . "$SFILE"
+      fi
+      if [ "$FIRST" -eq 0 ]; then printf '\n'; fi
+      FIRST=0
+      printf 'Id=%s\nActiveState=%s\nMainPID=%s\nUnitFileState=%s\n' "$UNIT" "$ACTIVE" "$PID" "$BOOT"
+    done
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  start|stop|restart|reload|enable|disable)
+    sim_fail_if "$TOOL" "$SUB" "systemctl $SUB failed (simulated)" "$@"
+    UNIT=""
+    for arg in "$@"; do
+      case "$arg" in
+        start|stop|restart|reload|enable|disable|--*) continue ;;
+        *) UNIT="$(basename -- "$arg")" ;;
+      esac
+    done
+    [ -n "$UNIT" ] || sim_done "$TOOL" 1 "$@"
+    SFILE="$SVC_DIR/$UNIT.state"
+    ACTIVE="active"
+    PID="4321"
+    BOOT="enabled"
+    if [ -f "$SFILE" ]; then
+      . "$SFILE"
+    fi
+    case "$SUB" in
+      start|restart|reload) ACTIVE="active"; PID="4322" ;;
+      stop)                 ACTIVE="inactive"; PID="0" ;;
+      enable)               BOOT="enabled" ;;
+      disable)              BOOT="disabled" ;;
+    esac
+    printf 'ACTIVE=%s\nPID=%s\nBOOT=%s\n' "$ACTIVE" "$PID" "$BOOT" > "$SFILE"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  is-active)
+    UNIT="$(basename -- "${2:-}")"
+    SFILE="$SVC_DIR/$UNIT.state"
+    ACTIVE="active"
+    [ -f "$SFILE" ] && . "$SFILE"
+    printf '%s\n' "$ACTIVE"
+    [ "$ACTIVE" = "active" ] && sim_done "$TOOL" 0 "$@"
+    sim_done "$TOOL" 3 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "$SUB" "systemctl $SUB failed (simulated)" "$@"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac

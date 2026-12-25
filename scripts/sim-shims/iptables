@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="iptables"
+case "$*" in
+  *"-L"*)
+    sim_fail_if "$TOOL" "status" "iptables: permission denied (simulated)" "$@"
+    printf 'Chain INPUT (policy ACCEPT)\ntarget     prot opt source               destination\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "apply" "iptables: apply failed (simulated)" "$@"
+    printf '%s\n' "$*" >> "$SIM_STATE/iptables.log"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac

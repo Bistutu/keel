@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="redis-cli"
+CMD=""
+SUB=""
+SKIP=0
+for arg in "$@"; do
+  if [ "$SKIP" -eq 1 ]; then SKIP=0; continue; fi
+  case "$arg" in
+    -h|-p|-a|-n|--user) SKIP=1; continue ;;
+    --tls|--no-auth-warning|--raw) continue ;;
+  esac
+  if [ -z "$CMD" ]; then
+    CMD="$(printf '%s' "$arg" | tr '[:lower:]' '[:upper:]')"
+  elif [ -z "$SUB" ]; then
+    SUB="$arg"
+  fi
+done
+
+case "$CMD" in
+  PING)
+    sim_fail_if "$TOOL" "ping" "Could not connect to Redis (simulated)" "$@"
+    printf 'PONG\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  INFO)
+    sim_fail_if "$TOOL" "info" "ERR info failed (simulated)" "$@"
+    printf '# Keyspace\ndb0:keys=42,expires=3,avg_ttl=3600000\ndb1:keys=5,expires=0,avg_ttl=0\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  BGSAVE)
+    sim_fail_if "$TOOL" "dump" "ERR background save failed (simulated)" "$@"
+    printf 'Background saving started\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  DBSIZE)
+    sim_fail_if "$TOOL" "query" "ERR dbsize failed (simulated)" "$@"
+    printf '42\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  GET)
+    sim_fail_if "$TOOL" "query" "ERR get failed (simulated)" "$@"
+    printf 'sim-value-%s\n' "${SUB:-key}"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "query" "ERR command failed (simulated)" "$@"
+    printf 'OK\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac

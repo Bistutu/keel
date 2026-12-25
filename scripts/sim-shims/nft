@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="nft"
+CHECK=0
+FILE=""
+PREV=""
+for arg in "$@"; do
+  [ "$arg" = "-c" ] && CHECK=1
+  if [ "$PREV" = "-f" ]; then FILE="$arg"; fi
+  PREV="$arg"
+done
+
+if [ "${1:-}" = "list" ]; then
+  sim_fail_if "$TOOL" "status" "nft: table inet keel_filter not found (simulated)" "$@"
+  if [ -f "$SIM_STATE/nft.rules" ]; then
+    cat "$SIM_STATE/nft.rules"
+  else
+    printf 'table inet keel_filter {\n}\n'
+  fi
+  sim_done "$TOOL" 0 "$@"
+fi
+
+if [ "$CHECK" -eq 1 ]; then
+  sim_fail_if "$TOOL" "validate" "Error: nft syntax check failed (simulated)" "$@"
+  sim_fail_if "$TOOL" "check" "Error: nft syntax check failed (simulated)" "$@"
+  if [ -n "$FILE" ] && [ ! -f "$FILE" ]; then
+    printf 'Error: file not found: %s\n' "$FILE" >&2
+    sim_done "$TOOL" 1 "$@"
+  fi
+  if [ -n "$FILE" ] && grep -q 'SYNTAX_ERROR' "$FILE" 2>/dev/null; then
+    printf 'Error: syntax error in nft ruleset\n' >&2
+    sim_done "$TOOL" 1 "$@"
+  fi
+  sim_done "$TOOL" 0 "$@"
+fi
+
+if [ -n "$FILE" ]; then
+  sim_fail_if "$TOOL" "apply" "Error: nft apply failed (simulated)" "$@"
+  if [ ! -f "$FILE" ]; then
+    printf 'Error: file not found: %s\n' "$FILE" >&2
+    sim_done "$TOOL" 1 "$@"
+  fi
+  cp "$FILE" "$SIM_STATE/nft.rules"
+  sim_done "$TOOL" 0 "$@"
+fi
+
+sim_fail_if "$TOOL" "run" "nft: simulated failure" "$@"
+sim_done "$TOOL" 0 "$@"

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="journalctl"
+sim_fail_if "$TOOL" "read" "journalctl: failed to open journal (simulated)" "$@"
+UNIT="keel.service"
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-u" ]; then UNIT="$arg"; fi
+  PREV="$arg"
+done
+printf '2026-12-25T04:00:00+0000 sim-host %s[4321]: service initialized cleanly\n' "$UNIT"
+printf '2026-12-25T04:00:05+0000 sim-host %s[4321]: WARN high latency sample recorded\n' "$UNIT"
+sim_done "$TOOL" 0 "$@"

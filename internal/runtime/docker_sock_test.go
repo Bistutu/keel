@@ -332,3 +332,313 @@ func BenchmarkDockerSock_StackStatuses_Live(b *testing.B) {
 		_ = m.queryAllStackStatuses()
 	}
 }
+
+func TestDockerSockInfoInspectLogsCacheAndDiscovery(t *testing.T) {
+	var listHits atomic.Int64
+	var infoHits atomic.Int64
+	var inspectHits atomic.Int64
+	var logsHits atomic.Int64
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_ping", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("OK"))
+	})
+	mux.HandleFunc("/info", func(w http.ResponseWriter, _ *http.Request) {
+		infoHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ServerVersion":     "27.3.1",
+			"OperatingSystem":   "Ubuntu 24.04",
+			"Architecture":      "x86_64",
+			"NCPU":              4,
+			"MemTotal":          8589934592,
+			"Containers":        2,
+			"ContainersRunning": 1,
+			"ContainersStopped": 1,
+			"Images":            5,
+		})
+	})
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, _ *http.Request) {
+		listHits.Add(1)
+		time.Sleep(15 * time.Millisecond) // allow concurrent callers to coalesce via singleflight
+		_ = json.NewEncoder(w).Encode([]map[string]any{
+			{
+				"Id":      "abcdef1234567890",
+				"Names":   []string{"/api"},
+				"Image":   "nginx:alpine",
+				"State":   "running",
+				"Status":  "Up 1 hour",
+				"Created": int64(1766246400),
+				"Labels":  map[string]string{"com.docker.compose.project": "keel-api"},
+				"Ports":   []map[string]any{{"IP": "127.0.0.1", "PrivatePort": 80, "PublicPort": 8080, "Type": "tcp"}},
+			},
+			{
+				"Id":      "deadbeef12345678",
+				"Names":   []string{"/worker"},
+				"Image":   "alpine:3.20",
+				"State":   "exited",
+				"Status":  "Exited (0)",
+				"Created": int64(1766246000),
+			},
+		})
+	})
+	mux.HandleFunc("/containers/abcdef123456/json", func(w http.ResponseWriter, _ *http.Request) {
+		inspectHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Id":   "abcdef1234567890",
+			"Name": "/api",
+			"Config": map[string]any{
+				"Env": []string{"APP_ENV=prod", "DB_PASSWORD=top-secret-value"},
+			},
+		})
+	})
+	mux.HandleFunc("/containers/abcdef123456/logs", func(w http.ResponseWriter, _ *http.Request) {
+		logsHits.Add(1)
+		// Emit Docker 8-byte multiplexed frames (stdout + stderr).
+		writeFrame := func(stream byte, msg string) {
+			var hdr [8]byte
+			hdr[0] = stream
+			hdr[4] = byte(len(msg) >> 24)
+			hdr[5] = byte(len(msg) >> 16)
+			hdr[6] = byte(len(msg) >> 8)
+			hdr[7] = byte(len(msg))
+			_, _ = w.Write(hdr[:])
+			_, _ = w.Write([]byte(msg))
+		}
+		writeFrame(1, "2026-12-20T12:00:01Z server started\n")
+		writeFrame(2, "2026-12-20T12:00:02Z error: upstream timeout\n")
+	})
+
+	sockPath := startMockDockerSocket(t, mux)
+	t.Setenv("PATH", t.TempDir())
+
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+	defer m.Close()
+	m.SetDockerSocketPath(sockPath)
+	ctx := context.Background()
+
+	// 1. Direct socket DockerInfo (0 execve)
+	info, err := m.DockerInfo(ctx)
+	if err != nil || info["server_version"] != "27.3.1" || infoHits.Load() != 1 {
+		t.Fatalf("DockerInfo via socket failed: info=%+v hits=%d err=%v", info, infoHits.Load(), err)
+	}
+
+	// 2. Direct socket ContainerInspect with mandatory Env secret redaction
+	inspected, err := m.ContainerInspect(ctx, "abcdef123456")
+	if err != nil || inspectHits.Load() != 1 {
+		t.Fatalf("ContainerInspect via socket failed: err=%v hits=%d", err, inspectHits.Load())
+	}
+	if !containsSubstr(inspected, "DB_PASSWORD=********") || containsSubstr(inspected, "top-secret-value") {
+		t.Fatalf("ContainerInspect leaked secret env:\n%s", inspected)
+	}
+
+	// 3. Direct socket container logs with 8-byte multiplexed frame demuxing
+	logEntries, err := m.TailLogsSince("container:abcdef123456", "", 50, "", "", "")
+	if err != nil || logsHits.Load() != 1 || len(logEntries) != 2 {
+		t.Fatalf("TailLogsSince via socket failed: len=%d hits=%d err=%v entries=%+v", len(logEntries), logsHits.Load(), err, logEntries)
+	}
+	if logEntries[0].Message != "server started" || logEntries[1].Level != "error" {
+		t.Fatalf("unexpected demuxed log entries: %+v", logEntries)
+	}
+
+	// 4. Singleflight + 2s TTL cache + defensive clone + DockerGen
+	gen0 := m.DockerGen()
+	const waiters = 6
+	errCh := make(chan error, waiters)
+	for i := 0; i < waiters; i++ {
+		all := i%2 == 0
+		go func() {
+			got, e := m.ListContainers(ctx, all)
+			if e != nil {
+				errCh <- e
+				return
+			}
+			wantLen := 1
+			if all {
+				wantLen = 2
+			}
+			if len(got) != wantLen {
+				errCh <- os.ErrInvalid
+				return
+			}
+			// Mutate returned slice to confirm defensive cloning protects cache.
+			got[0].Name = "mutated"
+			errCh <- nil
+		}()
+	}
+	for i := 0; i < waiters; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent ListContainers failed: %v", err)
+		}
+	}
+	if listHits.Load() != 1 {
+		t.Fatalf("expected 1 coalesced socket /containers/json hit across %d concurrent callers, got %d", waiters, listHits.Load())
+	}
+	if m.DockerGen() <= gen0 {
+		t.Fatalf("expected DockerGen to advance after cache refresh: before=%d after=%d", gen0, m.DockerGen())
+	}
+	// Verify cache entry wasn't mutated by caller and queryAllStackStatuses hits cache (0 new socket requests).
+	ctrs2, err := m.ListContainers(ctx, true)
+	if err != nil || ctrs2[0].Name != "api" || listHits.Load() != 1 {
+		t.Fatalf("cache integrity/hit failed: ctrs=%+v hits=%d err=%v", ctrs2, listHits.Load(), err)
+	}
+	stMap := m.queryAllStackStatuses()
+	if stMap["keel-api"] != "running" || listHits.Load() != 1 {
+		t.Fatalf("expected queryAllStackStatuses to reuse cached containers: map=%+v hits=%d", stMap, listHits.Load())
+	}
+
+	// Mutation invalidates cache and bumps DockerGen.
+	gen1 := m.DockerGen()
+	m.invalidateContainerCache()
+	if m.DockerGen() <= gen1 {
+		t.Fatalf("expected DockerGen bump on invalidation")
+	}
+	if _, err := m.ListContainers(ctx, true); err != nil || listHits.Load() != 2 {
+		t.Fatalf("expected cache miss after invalidation: hits=%d err=%v", listHits.Load(), err)
+	}
+
+	// 5. Auto-discovery across rootless XDG_RUNTIME_DIR / Podman / macOS paths
+	xdgDir := t.TempDir()
+	podmanDir := filepath.Join(xdgDir, "podman")
+	if err := os.MkdirAll(podmanDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	podSock := filepath.Join(podmanDir, "podman.sock")
+	ln, err := net.Listen("unix", podSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	cands := candidateDockerSockets(xdgDir, "/Users/demo")
+	if len(cands) < 6 {
+		t.Fatalf("expected >=6 candidate sockets, got %v", cands)
+	}
+	foundPod := false
+	for _, c := range cands {
+		if c == podSock {
+			foundPod = true
+		}
+	}
+	if !foundPod {
+		t.Fatalf("expected %s in candidate sockets %v", podSock, cands)
+	}
+}
+
+func TestIsSystemdLiveAndPodmanComposeDetection(t *testing.T) {
+	// Test IsSystemdLive when /run/systemd/system is absent vs present.
+	origRunDir := systemdRunDir
+	t.Cleanup(func() { systemdRunDir = origRunDir })
+
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	systemdRunDir = filepath.Join(t.TempDir(), "missing-systemd-dir")
+	if IsSystemdLive() {
+		t.Fatal("expected IsSystemdLive() == false when /run/systemd/system does not exist")
+	}
+
+	liveDir := t.TempDir()
+	systemdRunDir = liveDir
+	if !IsSystemdLive() {
+		t.Fatal("expected IsSystemdLive() == true when systemctl is on PATH and systemd dir exists")
+	}
+
+	// Test podman compose fallback detection.
+	podBinDir := t.TempDir()
+	podScript := "#!/bin/sh\nif [ \"$1\" = \"compose\" ] && [ \"$2\" = \"version\" ]; then echo 'podman compose 1.0'; exit 0; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(podBinDir, "podman"), []byte(podScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", podBinDir)
+	if eng := detectComposeEngine(); eng != "podman compose" {
+		t.Fatalf("expected 'podman compose', got %q", eng)
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}
+
+func BenchmarkDockerSockInfo(b *testing.B) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_ping", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("OK")) })
+	mux.HandleFunc("/info", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ServerVersion":"27.3.1","OperatingSystem":"Ubuntu 24.04","Architecture":"x86_64","NCPU":4,"MemTotal":8589934592,"Containers":2,"ContainersRunning":2,"ContainersStopped":0,"Images":4}`))
+	})
+	sockPath := filepath.Join(b.TempDir(), "docker.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	b.Cleanup(func() { _ = srv.Close(); _ = ln.Close() })
+
+	st, err := store.New(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+	defer m.Close()
+	m.SetDockerSocketPath(sockPath)
+	ctx := context.Background()
+	if !m.DockerAvailable() {
+		b.Fatal("mock docker socket unavailable")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := m.DockerInfo(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkListContainersCached(b *testing.B) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/_ping", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("OK")) })
+	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`[{"Id":"abcdef1234567890","Names":["/web"],"Image":"nginx:alpine","State":"running","Status":"Up 1h","Created":1766246400,"Labels":{"com.docker.compose.project":"keel-web"},"Ports":[{"IP":"127.0.0.1","PrivatePort":80,"PublicPort":8080,"Type":"tcp"}]}]`))
+	})
+	sockPath := filepath.Join(b.TempDir(), "docker.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	b.Cleanup(func() { _ = srv.Close(); _ = ln.Close() })
+
+	st, err := store.New(b.TempDir())
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	m := New(st)
+	defer m.Close()
+	m.SetDockerSocketPath(sockPath)
+	ctx := context.Background()
+	if _, err := m.ListContainers(ctx, true); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := m.ListContainers(ctx, true); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

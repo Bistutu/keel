@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="iptables-restore"
+sim_fail_if "$TOOL" "apply" "iptables-restore: apply failed (simulated)" "$@"
+sim_fail_if "iptables" "apply" "iptables-restore: apply failed (simulated)" "$@"
+TMP="$SIM_STATE/iptables.rules.tmp"
+cat > "$TMP"
+if grep -q 'SYNTAX_ERROR' "$TMP" 2>/dev/null; then
+  rm -f "$TMP"
+  printf 'iptables-restore: line 1 failed (SYNTAX_ERROR)\n' >&2
+  sim_done "$TOOL" 1 "$@"
+fi
+mv "$TMP" "$SIM_STATE/iptables.rules"
+sim_done "$TOOL" 0 "$@"

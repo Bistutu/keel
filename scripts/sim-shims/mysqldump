@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="mysqldump"
+sim_fail_if "$TOOL" "dump" "mysqldump: Got error 2002 (simulated)" "$@"
+DB=""
+for arg in "$@"; do DB="$arg"; done
+printf -- '-- MySQL dump 10.13 (testsim) database=%s\n' "$DB"
+printf 'CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(64));\n'
+printf "INSERT INTO users VALUES (1,'alice'),(2,'bob');\n"
+sim_done "$TOOL" 0 "$@"

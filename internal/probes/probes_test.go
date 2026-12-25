@@ -16,6 +16,7 @@ import (
 
 	"github.com/Bistutu/keel/internal/netguard"
 	"github.com/Bistutu/keel/internal/store"
+	"github.com/Bistutu/keel/internal/testsim"
 )
 
 func newTestEngine(t *testing.T, opts Options) (*Engine, *store.Store) {
@@ -494,7 +495,10 @@ func TestProbeDueAndStartCloseUnderRace(t *testing.T) {
 
 	eng2.Start(context.Background())
 	eng2.Start(context.Background()) // idempotent
-	time.Sleep(25 * time.Millisecond)
+	testsim.Eventually(t, 2*time.Second, func() bool {
+		st, err := eng2.GetStatus(enabledDue.ID)
+		return err == nil && st.State == StateUp && st.Samples >= 2
+	}, "eng2 did not probe stale target back to up")
 
 	var wg sync.WaitGroup
 	for range 3 {
@@ -616,5 +620,208 @@ func TestCoalescedResultsFlushAndCompactJSON(t *testing.T) {
 	hist, err := reloaded.GetHistory(tgt.ID, 10)
 	if err != nil || len(hist) != 6 {
 		t.Fatalf("expected 6 persisted samples after reload, got len=%d err=%v", len(hist), err)
+	}
+}
+
+type failingProbeStore struct {
+	writeErr error
+}
+
+func (f failingProbeStore) ReadPrivate(string) (string, error) { return "", os.ErrNotExist }
+func (f failingProbeStore) WritePrivate(string, string) error  { return f.writeErr }
+
+func TestProbeSimHTTPAndTCPTransitionsAndEdges(t *testing.T) {
+	// 1. Toggleable HTTP target via testsim: 200 -> 500 -> timeout -> 200.
+	httpTgt := testsim.NewProbeHTTPTarget(t)
+	tcpTgt := testsim.NewProbeTCPTarget(t)
+
+	var transitions []string
+	var trMu sync.Mutex
+	eng, _ := newTestEngine(t, Options{
+		OnTransition: func(status TargetStatus, prevState string) {
+			trMu.Lock()
+			transitions = append(transitions, status.Target.ID+":"+prevState+"->"+status.State)
+			trMu.Unlock()
+		},
+	})
+
+	// Multi-target sorting (different names + same name tie-breaking by ID).
+	tB, err := eng.SaveTarget(Target{
+		ID: "b-id", Name: "Beta", Type: TypeHTTP, URLOrAddr: httpTgt.URL(),
+		AllowPrivate: true, Enabled: true, TimeoutSeconds: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tA2, err := eng.SaveTarget(Target{
+		ID: "a-2", Name: "Alpha", Type: TypeTCP, URLOrAddr: tcpTgt.Addr(),
+		AllowPrivate: true, Enabled: true, TimeoutSeconds: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tA1, err := eng.SaveTarget(Target{
+		ID: "a-1", Name: "Alpha", Type: TypeHTTP, URLOrAddr: httpTgt.URL(),
+		Method: http.MethodHead, ExpectedStatus: 200, AllowPrivate: true, Enabled: true, TimeoutSeconds: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listed := eng.ListTargets()
+	if len(listed) != 3 || listed[0].ID != tA1.ID || listed[1].ID != tA2.ID || listed[2].ID != tB.ID {
+		t.Fatalf("unexpected ListTargets sort order: %+v", listed)
+	}
+	statuses := eng.ListStatuses()
+	if len(statuses) != 3 || statuses[0].Target.ID != tA1.ID || statuses[1].Target.ID != tA2.ID || statuses[2].Target.ID != tB.ID {
+		t.Fatalf("unexpected ListStatuses sort order: %+v", statuses)
+	}
+
+	// GetTarget / GetStatus / GetHistory / ProbeTarget lookup & empty/missing edges.
+	if got, err := eng.GetTarget(tB.ID); err != nil || got.ID != tB.ID {
+		t.Fatalf("GetTarget(%s): got=%+v err=%v", tB.ID, got, err)
+	}
+	if _, err := eng.GetTarget("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for GetTarget(missing), got %v", err)
+	}
+	if _, err := eng.GetStatus("missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for GetStatus(missing), got %v", err)
+	}
+	if _, err := eng.GetHistory("missing", 5); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for GetHistory(missing), got %v", err)
+	}
+	if h, err := eng.GetHistory(tB.ID, 5); err != nil || len(h) != 0 {
+		t.Fatalf("expected empty history before probes, got %+v err=%v", h, err)
+	}
+	if _, err := eng.ProbeTarget(nil, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for ProbeTarget(missing), got %v", err)
+	}
+
+	// HTTP up -> 500 down -> timeout down -> 200 up.
+	st, err := eng.ProbeTarget(nil, tB.ID)
+	if err != nil || st.State != StateUp || st.Latest == nil || st.Latest.StatusCode != 200 {
+		t.Fatalf("HTTP up failed: %+v err=%v", st, err)
+	}
+	httpTgt.SetStatus(http.StatusInternalServerError)
+	st, err = eng.ProbeTarget(context.Background(), tB.ID)
+	if err != nil || st.State != StateDown || st.Latest.StatusCode != 500 {
+		t.Fatalf("HTTP 500 failed: %+v err=%v", st, err)
+	}
+	httpTgt.SetStatus(http.StatusOK)
+	httpTgt.SetDelay(150 * time.Millisecond)
+	shortCtx, cancelShort := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	st, err = eng.ProbeTarget(shortCtx, tB.ID)
+	cancelShort()
+	if err != nil || st.State != StateDown || st.Latest.Error == "" {
+		t.Fatalf("HTTP timeout expected down with error, got %+v err=%v", st, err)
+	}
+	httpTgt.SetDelay(0)
+	st, err = eng.ProbeTarget(context.Background(), tB.ID)
+	if err != nil || st.State != StateUp {
+		t.Fatalf("HTTP recovery expected up, got %+v err=%v", st, err)
+	}
+
+	// TCP up -> Stop (down) -> Restart (up).
+	st, err = eng.ProbeTarget(context.Background(), tA2.ID)
+	if err != nil || st.State != StateUp {
+		t.Fatalf("TCP up failed: %+v err=%v", st, err)
+	}
+	testsim.Eventually(t, time.Second, func() bool {
+		return tcpTgt.AcceptCount() >= 1
+	}, "tcp accept count >= 1")
+	if err := tcpTgt.Stop(); err != nil {
+		t.Fatalf("tcpTgt.Stop: %v", err)
+	}
+	st, err = eng.ProbeTarget(context.Background(), tA2.ID)
+	if err != nil || st.State != StateDown || st.Latest.Error == "" {
+		t.Fatalf("TCP down expected error, got %+v err=%v", st, err)
+	}
+	if err := tcpTgt.Restart(); err != nil {
+		t.Fatalf("tcpTgt.Restart: %v", err)
+	}
+	st, err = eng.ProbeTarget(context.Background(), tA2.ID)
+	if err != nil || st.State != StateUp {
+		t.Fatalf("TCP recovery expected up, got %+v err=%v", st, err)
+	}
+
+	// HTTP redirect -> 3xx stays non-followed and reports 302 (or error if ExpectedStatus=200).
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	tRedir, err := eng.SaveTarget(Target{
+		Name: "Redirect Expect 200", Type: TypeHTTP, URLOrAddr: redirSrv.URL,
+		ExpectedStatus: 200, AllowPrivate: true, Enabled: true, TimeoutSeconds: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := eng.ProbeTarget(context.Background(), tRedir.ID); err != nil || st.State != StateDown {
+		t.Fatalf("expected redirect to fail when ExpectedStatus=200, got %+v err=%v", st, err)
+	}
+
+	// Untrusted self-signed TLS server must fail TLS handshake cleanly when using default SafeClient.
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tlsSrv.Close()
+	tTLS, err := eng.SaveTarget(Target{
+		Name: "Untrusted TLS", Type: TypeHTTP, URLOrAddr: tlsSrv.URL,
+		AllowPrivate: true, Enabled: true, TimeoutSeconds: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := eng.ProbeTarget(context.Background(), tTLS.ID); err != nil || st.State != StateDown || st.Latest.Error == "" {
+		t.Fatalf("expected untrusted TLS to report down with error, got %+v err=%v", st, err)
+	}
+
+	// ProbeDue canceled context & nil context + in-flight dedup.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if got := eng.ProbeDue(canceledCtx); got != nil {
+		t.Fatalf("expected nil from canceled ProbeDue, got %+v", got)
+	}
+	eng.mu.Lock()
+	eng.inFlight[tB.ID] = true
+	eng.mu.Unlock()
+	if st, err := eng.ProbeTarget(context.Background(), tB.ID); err != nil || st.Target.ID != tB.ID {
+		t.Fatalf("in-flight ProbeTarget should return cached status cleanly: %+v err=%v", st, err)
+	}
+	eng.mu.Lock()
+	delete(eng.inFlight, tB.ID)
+	eng.mu.Unlock()
+
+	// Unsupported type fallback & sanitizeError truncation.
+	badRes := eng.executeProbe(context.Background(), Target{ID: "x", Type: "icmp"})
+	if badRes.OK || !strings.Contains(badRes.Error, "unsupported probe type") {
+		t.Fatalf("unexpected unsupported probe result: %+v", badRes)
+	}
+	if got := sanitizeError(nil); got != "" {
+		t.Fatalf("sanitizeError(nil) = %q", got)
+	}
+	longErr := sanitizeError(errors.New(strings.Repeat("e\n", 200)))
+	if len(longErr) > maxErrorLen+3 || strings.Contains(longErr, "\n") {
+		t.Fatalf("sanitizeError did not normalize/truncate: len=%d val=%q", len(longErr), longErr)
+	}
+
+	// Nil engine Start/Close safety.
+	var nilEng *Engine
+	nilEng.Start(nil)
+	nilEng.Close()
+
+	// Failing store persistence errors on SaveTarget / Flush.
+	failEng, err := New(Options{Store: failingProbeStore{writeErr: errors.New("disk full")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := failEng.SaveTarget(Target{Name: "Fail", Type: TypeHTTP, URLOrAddr: httpTgt.URL(), AllowPrivate: true}); err == nil {
+		t.Fatal("expected SaveTarget to propagate store error")
+	}
+	failEng.mu.Lock()
+	failEng.resultsDirty = true
+	failEng.mu.Unlock()
+	if err := failEng.Flush(); err == nil {
+		t.Fatal("expected Flush to propagate store error")
 	}
 }

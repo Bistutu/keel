@@ -1,0 +1,294 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="docker"
+CTR_FILE="$SIM_STATE/docker.containers"
+IMG_FILE="$SIM_STATE/docker.images"
+VOL_FILE="$SIM_STATE/docker.volumes"
+NET_FILE="$SIM_STATE/docker.networks"
+
+if [ ! -f "$CTR_FILE" ]; then
+  cat > "$CTR_FILE" <<'EOF'
+a1b2c3d4e5f6|keel-demo-web-1|nginx:alpine|keel-demo|web|running|Up 2 hours (healthy)|127.0.0.1:8080->80/tcp
+f0e1d2c3b4a5|keel-demo-worker-1|alpine:3.20|keel-worker|worker|exited|Exited (0) 10 minutes ago|
+EOF
+fi
+if [ ! -f "$IMG_FILE" ]; then
+  cat > "$IMG_FILE" <<'EOF'
+sha256:111122223333|nginx|alpine|42MB|2 days ago
+sha256:222233334444|alpine|3.20|8MB|5 days ago
+EOF
+fi
+if [ ! -f "$VOL_FILE" ]; then
+  cat > "$VOL_FILE" <<'EOF'
+keel-demo-data|local|/var/lib/docker/volumes/keel-demo-data/_data|local
+EOF
+fi
+if [ ! -f "$NET_FILE" ]; then
+  cat > "$NET_FILE" <<'EOF'
+998877665544|bridge|bridge|local
+887766554433|keel-demo_default|bridge|local
+EOF
+fi
+
+SUB="${1:-}"
+SUB2="${2:-}"
+
+case "$SUB" in
+  version)
+    sim_fail_if "$TOOL" "version" "docker: daemon unavailable (simulated)" "$@"
+    printf 'Docker version 27.3.1-sim, build testsim\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  info)
+    sim_fail_if "$TOOL" "info" "Cannot connect to the Docker daemon (simulated)" "$@"
+    if [ "${2:-}" = "--format" ] && [ "${3:-}" = "{{.ServerVersion}}" ]; then
+      printf '27.3.1-sim\n'
+    else
+      printf '{"ID":"SIM-DOCKER-CLI","ServerVersion":"27.3.1-sim","Containers":2,"ContainersRunning":1,"Images":2,"Driver":"overlay2","NCPU":4}\n'
+    fi
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  compose)
+    if [ "$SUB2" = "version" ]; then
+      sim_fail_if "$TOOL" "compose" "docker compose unavailable (simulated)" "$@"
+      printf 'Docker Compose version v2.29.2-sim\n'
+      sim_done "$TOOL" 0 "$@"
+    fi
+    C_ACT="run"
+    for arg in "$@"; do
+      case "$arg" in
+        up|down|restart|pull|config|logs|ps) C_ACT="$arg" ;;
+      esac
+    done
+    sim_fail_if "$TOOL" "compose" "docker compose failed (simulated)" "$@"
+    sim_fail_if "$TOOL" "compose-$C_ACT" "docker compose $C_ACT failed (simulated)" "$@"
+    case "$C_ACT" in
+      logs)
+        printf '2026-12-25T04:00:00Z web-1  | stack service listening on :8080\n'
+        printf '2026-12-25T04:00:01Z web-1  | WARN upstream slow response\n'
+        ;;
+      config)
+        printf 'services:\n  app:\n    image: nginx:alpine\n'
+        ;;
+      *)
+        printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$SIM_STATE/docker.compose.log"
+        printf 'compose %s ok\n' "$C_ACT"
+        ;;
+    esac
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  ps)
+    sim_fail_if "$TOOL" "ps" "docker ps failed (simulated)" "$@"
+    ALL=0
+    FMT=""
+    PREV=""
+    for arg in "$@"; do
+      [ "$arg" = "-a" ] && ALL=1
+      if [ "$PREV" = "--format" ]; then FMT="$arg"; fi
+      PREV="$arg"
+    done
+    while IFS='|' read -r cid cname cimg cproj csvc cstate cstatus cports; do
+      [ -n "$cid" ] || continue
+      if [ "$ALL" -eq 0 ] && [ "$cstate" != "running" ]; then continue; fi
+      case "$FMT" in
+        *"Label"*)
+          printf '%s|%s|%s\n' "$cproj" "$cstate" "$cstatus"
+          ;;
+        *"json"*)
+          printf '{"ID":"%s","Names":"%s","Image":"%s","State":"%s","Status":"%s","Ports":"%s","Labels":"com.docker.compose.project=%s,com.docker.compose.service=%s","CreatedAt":"2026-12-25 02:00:00 +0000 UTC"}\n' \
+            "$cid" "$cname" "$cimg" "$cstate" "$cstatus" "$cports" "$cproj" "$csvc"
+          ;;
+        *)
+          printf '%s\t%s\t%s\t%s\n' "$cid" "$cname" "$cimg" "$cstatus"
+          ;;
+      esac
+    done < "$CTR_FILE"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  inspect)
+    sim_fail_if "$TOOL" "inspect" "docker inspect failed (simulated)" "$@"
+    TARGET="${2:-}"
+    printf '[{"Id":"%s","Name":"/keel-demo-web-1","State":{"Status":"running","Running":true},"Config":{"Image":"nginx:alpine","Env":["APP_ENV=production","POSTGRES_PASSWORD=super-secret-db-pass","API_SECRET_TOKEN=keel-sim-secret-999"]}}]\n' "$TARGET"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  start|stop|restart|pause|unpause|rm)
+    sim_fail_if "$TOOL" "$SUB" "docker $SUB failed (simulated)" "$@"
+    TARGET=""
+    for arg in "$@"; do TARGET="$arg"; done
+    TMP="$CTR_FILE.tmp"
+    : > "$TMP"
+    FOUND=0
+    while IFS='|' read -r cid cname cimg cproj csvc cstate cstatus cports; do
+      [ -n "$cid" ] || continue
+      if [ "$cid" = "$TARGET" ] || [ "$cname" = "$TARGET" ]; then
+        FOUND=1
+        case "$SUB" in
+          start|restart|unpause) printf '%s|%s|%s|%s|%s|running|Up 1 second|%s\n' "$cid" "$cname" "$cimg" "$cproj" "$csvc" "$cports" >> "$TMP" ;;
+          stop)                  printf '%s|%s|%s|%s|%s|exited|Exited (0) 1 second ago|%s\n' "$cid" "$cname" "$cimg" "$cproj" "$csvc" "$cports" >> "$TMP" ;;
+          pause)                 printf '%s|%s|%s|%s|%s|paused|Up 2 hours (Paused)|%s\n' "$cid" "$cname" "$cimg" "$cproj" "$csvc" "$cports" >> "$TMP" ;;
+          rm)                    ;; # drop row
+        esac
+      else
+        printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$cid" "$cname" "$cimg" "$cproj" "$csvc" "$cstate" "$cstatus" "$cports" >> "$TMP"
+      fi
+    done < "$CTR_FILE"
+    mv "$TMP" "$CTR_FILE"
+    if [ "$FOUND" -eq 0 ]; then
+      printf 'Error: No such container: %s\n' "$TARGET" >&2
+      sim_done "$TOOL" 1 "$@"
+    fi
+    printf '%s\n' "$TARGET"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  logs)
+    sim_fail_if "$TOOL" "logs" "docker logs failed (simulated)" "$@"
+    printf '2026-12-25T04:00:00Z container started on :80\n'
+    printf '2026-12-25T04:00:02Z ERROR simulated upstream error line\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  stats)
+    sim_fail_if "$TOOL" "stats" "docker stats failed (simulated)" "$@"
+    printf '{"ID":"a1b2c3d4e5f6","Name":"keel-demo-web-1","CPUPerc":"12.50%%","MemUsage":"64MiB / 512MiB"}\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  images)
+    sim_fail_if "$TOOL" "images" "docker images failed (simulated)" "$@"
+    while IFS='|' read -r iid irepo itag isize icreated; do
+      [ -n "$iid" ] || continue
+      printf '{"ID":"%s","Repository":"%s","Tag":"%s","Size":"%s","CreatedSince":"%s"}\n' "$iid" "$irepo" "$itag" "$isize" "$icreated"
+    done < "$IMG_FILE"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  pull)
+    sim_fail_if "$TOOL" "pull" "Error response from daemon: pull access denied (simulated)" "$@"
+    REF="${2:-}"
+    REPO="${REF%%:*}"
+    TAG="${REF#*:}"
+    [ "$TAG" = "$REF" ] && TAG="latest"
+    printf 'sha256:9999aaaabbbb|%s|%s|24MB|Just now\n' "$REPO" "$TAG" >> "$IMG_FILE"
+    printf 'Status: Downloaded newer image for %s:%s\n' "$REPO" "$TAG"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  rmi)
+    sim_fail_if "$TOOL" "rmi" "Error: image in use (simulated)" "$@"
+    TARGET=""
+    for arg in "$@"; do TARGET="$arg"; done
+    TMP="$IMG_FILE.tmp"
+    grep -v "^$TARGET|" "$IMG_FILE" > "$TMP" 2>/dev/null || true
+    mv "$TMP" "$IMG_FILE"
+    printf 'Deleted: %s\n' "$TARGET"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  volume)
+    case "$SUB2" in
+      ls)
+        sim_fail_if "$TOOL" "volume-ls" "docker volume ls failed (simulated)" "$@"
+        while IFS='|' read -r vname vdrv vmnt vscope; do
+          [ -n "$vname" ] || continue
+          printf '{"Name":"%s","Driver":"%s","Mountpoint":"%s","Scope":"%s"}\n' "$vname" "$vdrv" "$vmnt" "$vscope"
+        done < "$VOL_FILE"
+        sim_done "$TOOL" 0 "$@"
+        ;;
+      create)
+        sim_fail_if "$TOOL" "volume-create" "docker volume create failed (simulated)" "$@"
+        VDRV="local"
+        VNAME=""
+        PREV=""
+        for arg in "$@"; do
+          if [ "$PREV" = "--driver" ]; then VDRV="$arg"; fi
+          PREV="$arg"
+          VNAME="$arg"
+        done
+        printf '%s|%s|/var/lib/docker/volumes/%s/_data|local\n' "$VNAME" "$VDRV" "$VNAME" >> "$VOL_FILE"
+        printf '%s\n' "$VNAME"
+        sim_done "$TOOL" 0 "$@"
+        ;;
+      rm)
+        sim_fail_if "$TOOL" "volume-rm" "docker volume rm failed (simulated)" "$@"
+        VNAME="${3:-}"
+        TMP="$VOL_FILE.tmp"
+        grep -v "^$VNAME|" "$VOL_FILE" > "$TMP" 2>/dev/null || true
+        mv "$TMP" "$VOL_FILE"
+        printf '%s\n' "$VNAME"
+        sim_done "$TOOL" 0 "$@"
+        ;;
+      prune)
+        sim_fail_if "$TOOL" "prune" "docker volume prune failed (simulated)" "$@"
+        printf 'Total reclaimed space: 25MB\n'
+        sim_done "$TOOL" 0 "$@"
+        ;;
+    esac
+    ;;
+  network)
+    case "$SUB2" in
+      ls)
+        sim_fail_if "$TOOL" "network-ls" "docker network ls failed (simulated)" "$@"
+        while IFS='|' read -r nid nname ndrv nscope; do
+          [ -n "$nid" ] || continue
+          printf '{"ID":"%s","Name":"%s","Driver":"%s","Scope":"%s"}\n' "$nid" "$nname" "$ndrv" "$nscope"
+        done < "$NET_FILE"
+        sim_done "$TOOL" 0 "$@"
+        ;;
+      create)
+        sim_fail_if "$TOOL" "network-create" "docker network create failed (simulated)" "$@"
+        NDRV="bridge"
+        NNAME=""
+        PREV=""
+        for arg in "$@"; do
+          if [ "$PREV" = "--driver" ]; then NDRV="$arg"; fi
+          PREV="$arg"
+          NNAME="$arg"
+        done
+        NID="net$(date +%s)"
+        printf '%s|%s|%s|local\n' "$NID" "$NNAME" "$NDRV" >> "$NET_FILE"
+        printf '%s\n' "$NID"
+        sim_done "$TOOL" 0 "$@"
+        ;;
+      rm)
+        sim_fail_if "$TOOL" "network-rm" "docker network rm failed (simulated)" "$@"
+        NREF="${3:-}"
+        TMP="$NET_FILE.tmp"
+        grep -v "|$NREF|" "$NET_FILE" | grep -v "^$NREF|" > "$TMP" 2>/dev/null || true
+        mv "$TMP" "$NET_FILE"
+        printf '%s\n' "$NREF"
+        sim_done "$TOOL" 0 "$@"
+        ;;
+      prune)
+        sim_fail_if "$TOOL" "prune" "docker network prune failed (simulated)" "$@"
+        printf 'Deleted Networks:\nkeel-demo_default\n'
+        sim_done "$TOOL" 0 "$@"
+        ;;
+    esac
+    ;;
+  system)
+    case "$SUB2" in
+      df)
+        sim_fail_if "$TOOL" "df" "docker system df failed (simulated)" "$@"
+        printf '{"Type":"Images","TotalCount":"2","Size":"50MB"}\n'
+        printf '{"Type":"Containers","TotalCount":"2","Size":"5MB"}\n'
+        printf '{"Type":"Local Volumes","TotalCount":"1","Size":"25MB"}\n'
+        printf '{"Type":"Build Cache","TotalCount":"1","Size":"12MB"}\n'
+        sim_done "$TOOL" 0 "$@"
+        ;;
+      prune)
+        sim_fail_if "$TOOL" "prune" "docker system prune failed (simulated)" "$@"
+        printf 'Total reclaimed space: 42MB\n'
+        sim_done "$TOOL" 0 "$@"
+        ;;
+    esac
+    ;;
+  image|container)
+    if [ "$SUB2" = "prune" ]; then
+      sim_fail_if "$TOOL" "prune" "docker $SUB prune failed (simulated)" "$@"
+      printf 'Total reclaimed space: 12MB\n'
+      sim_done "$TOOL" 0 "$@"
+    fi
+    ;;
+esac
+
+sim_fail_if "$TOOL" "$SUB" "docker: simulated failure" "$@"
+printf 'docker %s ok\n' "$*"
+sim_done "$TOOL" 0 "$@"

@@ -1,0 +1,66 @@
+#!/bin/sh
+set -eu
+SHIM_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+. "$SHIM_DIR/_common.sh"
+
+TOOL="mysql"
+DB_FILE="$SIM_STATE/mysql.dbs"
+if [ ! -f "$DB_FILE" ]; then
+  printf 'app\t16384\t2\tutf8mb4\n' > "$DB_FILE"
+fi
+
+SQL=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "-e" ]; then SQL="$arg"; fi
+  PREV="$arg"
+done
+
+case "$SQL" in
+  *"SELECT VERSION()"*)
+    sim_fail_if "$TOOL" "ping" "ERROR 2002 (HY000): Can't connect to MySQL server (simulated)" "$@"
+    printf '8.0.40-testsim\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *"information_schema.SCHEMATA"*)
+    sim_fail_if "$TOOL" "list" "ERROR: failed to list schemas (simulated)" "$@"
+    cat "$DB_FILE"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *"information_schema.TABLES"*)
+    sim_fail_if "$TOOL" "tables" "ERROR: failed to list tables (simulated)" "$@"
+    printf 'users\tInnoDB\t42\t16384\tBASE TABLE\n'
+    printf 'sessions\tInnoDB\t12\t8192\tBASE TABLE\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  "CREATE DATABASE "*)
+    sim_fail_if "$TOOL" "create" "ERROR 1007: Can't create database (simulated)" "$@"
+    BT="$(printf '\140')"
+    DBN="$(printf '%s' "$SQL" | sed -n "s/.*${BT}\([^${BT}]*\)${BT}.*/\1/p")"
+    if [ -n "$DBN" ] && ! awk -F '\t' -v d="$DBN" '$1 == d {f=1} END {exit !f}' "$DB_FILE" 2>/dev/null; then
+      printf '%s\t0\t0\tutf8mb4\n' "$DBN" >> "$DB_FILE"
+    fi
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  "DROP DATABASE "*)
+    sim_fail_if "$TOOL" "drop" "ERROR 1008: Can't drop database (simulated)" "$@"
+    BT="$(printf '\140')"
+    DBN="$(printf '%s' "$SQL" | sed -n "s/.*${BT}\([^${BT}]*\)${BT}.*/\1/p")"
+    if [ -n "$DBN" ]; then
+      TMP="$DB_FILE.tmp"
+      awk -F '\t' -v d="$DBN" '$1 != d {print}' "$DB_FILE" > "$TMP" 2>/dev/null || true
+      mv "$TMP" "$DB_FILE"
+    fi
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  "CREATE USER "*)
+    sim_fail_if "$TOOL" "user" "ERROR 1396: Operation CREATE USER failed (simulated)" "$@"
+    printf '%s\n' "$SQL" >> "$SIM_STATE/mysql.users"
+    sim_done "$TOOL" 0 "$@"
+    ;;
+  *)
+    sim_fail_if "$TOOL" "query" "ERROR 1064: SQL syntax error (simulated)" "$@"
+    printf 'id\tname\n1\talice\n2\tbob\n'
+    sim_done "$TOOL" 0 "$@"
+    ;;
+esac
