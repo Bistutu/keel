@@ -4,28 +4,27 @@ import { keelAPI } from '../api.js';
 import {
   esc,
   asArray,
-  openModal,
-  openDrawer,
+  formModal,
   confirmDialog,
   toast,
   withBusy,
   formatTime,
   badgeForRisk,
   badgeForStatus,
-  copyBtn,
+  prefersReducedMotion,
 } from '../core/dom.js';
 import { renderDiff, renderCommands, bindDiffControls } from '../core/diff.js';
 import { syncTabParam } from '../core/router.js';
 import { icon } from '../icons.js';
-import { emptyState } from '../core/widgets.js';
+import { emptyState, mountMCPConnectCard } from '../core/widgets.js';
 
-const MCP_CLIENTS = [
-  { id: 'claude-code', label: 'Claude Code' },
-  { id: 'claude-desktop', label: 'Claude Desktop' },
-  { id: 'cursor', label: 'Cursor' },
-  { id: 'codex', label: 'Codex' },
-  { id: 'antigravity', label: 'Antigravity' },
-];
+function playTabEnter(node) {
+  if (!node || prefersReducedMotion()) return;
+  node.classList.remove('view-enter');
+  void node.offsetWidth;
+  node.classList.add('view-enter');
+  node.addEventListener('animationend', () => node.classList.remove('view-enter'), { once: true });
+}
 
 const ALERT_RULE_TYPES = [
   'cpu_high',
@@ -64,35 +63,6 @@ function resourceRoute(resourceType) {
   }
 }
 
-function buildMCPConfigSnippet(client, tokenPlaceholder) {
-  const tok = tokenPlaceholder || '$KEEL_MCP_TOKEN';
-  const httpEntry = {
-    url: `${location.origin}/mcp`,
-    headers: { Authorization: `Bearer ${tok}` },
-  };
-  const stdioEntry = {
-    command: 'keel',
-    args: ['mcp', '--data', './data', '--scope', 'propose_only'],
-  };
-  if (client === 'codex') {
-    return [
-      '[mcp_servers.keel]',
-      `url = "${location.origin}/mcp"`,
-      `http_headers = { Authorization = "Bearer ${tok}" }`,
-    ].join('\n');
-  }
-  return JSON.stringify(
-    { mcpServers: { keel: client === 'claude-desktop' ? stdioEntry : httpEntry } },
-    null,
-    2
-  );
-}
-
-function mountCopyButton(slot, getText, label) {
-  if (!slot) return;
-  slot.replaceChildren(copyBtn(getText, label));
-}
-
 export async function mount(el, ctx) {
   const t = ctx.t;
   const rawTab = ctx.route.params?.tab;
@@ -103,16 +73,50 @@ export async function mount(el, ctx) {
   let riskFilter = '';
   let mcpClient = 'claude-code';
   let mintedToken = '';
+  let allPlans = [];
+  let drifts = [];
+  let fetchGen = 0;
 
-  const render = async () => {
-    const [plansResp, driftResp] = await Promise.all([
-      keelAPI.plans('', ctx.scope.signal),
-      keelAPI.drift(ctx.scope.signal).catch(() => []),
-    ]);
-    const allPlans = asArray(plansResp);
-    const drifts = asArray(driftResp);
+  el.innerHTML = `
+    <header class="page-header">
+      <div>
+        <h1 class="page-title">${esc(t('plansTitle'))}</h1>
+        <p class="page-subtitle">${esc(t('pageSub_plans'))}</p>
+      </div>
+      <div class="page-actions" id="plans-header-actions"></div>
+    </header>
+    <div class="tabs-underline" role="tablist" id="plans-tabs">
+      <button type="button" class="tab-btn${tab === 'proposals' ? ' active' : ''}" role="tab" aria-selected="${tab === 'proposals' ? 'true' : 'false'}" data-tab="proposals">
+        ${icon('plans', 14)}<span>${esc(t('tabProposals'))}</span>
+        <span class="badge warn" id="pl-badge-proposals" hidden></span>
+      </button>
+      <button type="button" class="tab-btn${tab === 'drift' ? ' active' : ''}" role="tab" aria-selected="${tab === 'drift' ? 'true' : 'false'}" data-tab="drift">
+        ${icon('gitBranch', 14)}<span>${esc(t('tabDrift'))}</span>
+        <span class="badge warn" id="pl-badge-drift" hidden></span>
+      </button>
+      <button type="button" class="tab-btn${tab === 'mcp' ? ' active' : ''}" role="tab" aria-selected="${tab === 'mcp' ? 'true' : 'false'}" data-tab="mcp">
+        ${icon('code', 14)}<span>${esc(t('tabMCP'))}</span>
+      </button>
+    </div>
+    <div id="plans-body" class="stack-v"></div>
+  `;
+
+  const tabsEl = el.querySelector('#plans-tabs');
+  const headerActions = el.querySelector('#plans-header-actions');
+  const body = el.querySelector('#plans-body');
+
+  const syncBadges = () => {
     const pendingCount = allPlans.filter((p) => p.status === 'pending').length;
-
+    const pBadge = el.querySelector('#pl-badge-proposals');
+    if (pBadge) {
+      pBadge.hidden = pendingCount === 0;
+      pBadge.textContent = String(pendingCount);
+    }
+    const dBadge = el.querySelector('#pl-badge-drift');
+    if (dBadge) {
+      dBadge.hidden = drifts.length === 0;
+      dBadge.textContent = String(drifts.length);
+    }
     ctx.updateMeta({
       counts: {
         ...(ctx.store.get('counts') || {}),
@@ -120,62 +124,73 @@ export async function mount(el, ctx) {
         drift: drifts.length,
       },
     });
+  };
 
-    el.innerHTML = `
-      <header class="page-header">
-        <div>
-          <h1 class="page-title">${esc(t('plansTitle'))}</h1>
-          <p class="page-subtitle">${esc(t('pageSub_plans'))}</p>
-        </div>
-        <div class="page-actions" id="plans-header-actions"></div>
-      </header>
-      <div class="tabs-underline" role="tablist" id="plans-tabs">
-        <button type="button" class="tab-btn${tab === 'proposals' ? ' active' : ''}" role="tab" aria-selected="${tab === 'proposals'}" data-tab="proposals">
-          ${icon('plans', 14)}<span>${esc(t('tabProposals'))}</span>
-          ${pendingCount ? `<span class="badge warn">${esc(pendingCount)}</span>` : ''}
-        </button>
-        <button type="button" class="tab-btn${tab === 'drift' ? ' active' : ''}" role="tab" aria-selected="${tab === 'drift'}" data-tab="drift">
-          ${icon('gitBranch', 14)}<span>${esc(t('tabDrift'))}</span>
-          ${drifts.length ? `<span class="badge warn">${esc(drifts.length)}</span>` : ''}
-        </button>
-        <button type="button" class="tab-btn${tab === 'mcp' ? ' active' : ''}" role="tab" aria-selected="${tab === 'mcp'}" data-tab="mcp">
-          ${icon('code', 14)}<span>${esc(t('tabMCP'))}</span>
-        </button>
-      </div>
-      <div id="plans-body" class="stack-v"></div>
-    `;
-
-    el.querySelectorAll('#plans-tabs .tab-btn').forEach((b) =>
-      b.addEventListener('click', () => {
-        tab = b.dataset.tab;
-        syncTabParam(tab);
-        render();
-      })
-    );
-
-    const headerActions = el.querySelector('#plans-header-actions');
-    const body = el.querySelector('#plans-body');
-
+  const syncHeaderAndTabs = () => {
+    tabsEl?.querySelectorAll('.tab-btn').forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    if (!headerActions) return;
     if (tab === 'drift') {
       headerActions.innerHTML = `<button type="button" class="btn btn-sm" id="pl-refresh">${icon('refresh', 13)}<span>${esc(t('common.refresh'))}</span></button>`;
-      headerActions.querySelector('#pl-refresh')?.addEventListener('click', render);
-      renderDriftTab(body, drifts, ctx, render);
     } else if (tab === 'mcp') {
       headerActions.innerHTML = `<button type="button" class="btn btn-sm" id="mcp-go-tokens">${icon('key', 13)}<span>${esc(t('tabTokens'))}</span></button>`;
-      headerActions.querySelector('#mcp-go-tokens')?.addEventListener('click', () =>
-        ctx.navigate('settings', { params: { tab: 'tokens' } })
-      );
-      renderMCPTab(body, ctx);
     } else {
       headerActions.innerHTML = `
         <button type="button" class="btn btn-sm" id="pl-refresh">${icon('refresh', 13)}<span>${esc(t('common.refresh'))}</span></button>
         <button type="button" class="btn btn-primary btn-sm" id="pl-new">${icon('plus', 13)}<span>${esc(t('plan.newProposal'))}</span></button>
       `;
-      headerActions.querySelector('#pl-refresh')?.addEventListener('click', render);
-      headerActions.querySelector('#pl-new')?.addEventListener('click', () => openNewPlanDrawer(ctx, render));
-      renderProposalsTab(body, allPlans, ctx, render);
     }
   };
+
+  const renderActiveTab = ({ animate = false } = {}) => {
+    syncHeaderAndTabs();
+    if (tab === 'drift') {
+      renderDriftTab(body, drifts, ctx, () => loadAndRender({ animate: false }));
+    } else if (tab === 'mcp') {
+      renderMCPTab(body);
+    } else {
+      renderProposalsTab(body, allPlans, ctx, () => loadAndRender({ animate: false }));
+    }
+    if (animate) playTabEnter(body);
+  };
+
+  const loadAndRender = async ({ animate = false } = {}) => {
+    const myGen = ++fetchGen;
+    const [plansResp, driftResp] = await Promise.all([
+      keelAPI.plans('', ctx.scope.signal),
+      keelAPI.drift(ctx.scope.signal).catch(() => []),
+    ]);
+    if (myGen !== fetchGen || ctx.scope.signal.aborted) return;
+    allPlans = asArray(plansResp);
+    drifts = asArray(driftResp);
+    syncBadges();
+    renderActiveTab({ animate });
+  };
+
+  headerActions?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.id === 'pl-refresh') {
+      withBusy(btn, () => loadAndRender({ animate: false }));
+    } else if (btn.id === 'pl-new') {
+      openNewPlanDrawer(ctx, () => loadAndRender({ animate: false }));
+    } else if (btn.id === 'mcp-go-tokens') {
+      ctx.navigate('settings', { params: { tab: 'tokens' } });
+    }
+  });
+
+  tabsEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.tab-btn[data-tab]');
+    if (!btn) return;
+    const nextTab = valid.includes(btn.dataset.tab) ? btn.dataset.tab : 'proposals';
+    if (nextTab === tab) return;
+    tab = nextTab;
+    syncTabParam(tab);
+    renderActiveTab({ animate: true });
+  });
 
   const renderProposalsTab = (body, allPlans, ctxRef, reload) => {
     const filtered = allPlans.filter((p) => {
@@ -205,7 +220,13 @@ export async function mount(el, ctx) {
       </div>
       ${
         filtered.length === 0
-          ? `<div class="card"><div class="card-body">${emptyState({ iconName: 'plans', title: t('plansEmpty') })}</div></div>`
+          ? `<div class="card"><div class="card-body">${emptyState({
+              iconName: 'plans',
+              title: t('plansEmpty'),
+              actionHTML: !statusFilter && !riskFilter
+                ? `<button type="button" class="btn btn-primary btn-sm" id="pl-empty-new">${icon('plus', 13)}<span>${esc(t('plan.newProposal'))}</span></button>`
+                : '',
+            })}</div></div>`
           : filtered
               .map((p) => {
                 const routeTarget = resourceRoute(p.resource_type);
@@ -266,6 +287,7 @@ export async function mount(el, ctx) {
     `;
 
     bindDiffControls(body);
+    body.querySelector('#pl-empty-new')?.addEventListener('click', () => openNewPlanDrawer(ctxRef, reload));
     body.querySelector('#pl-status')?.addEventListener('change', (e) => {
       statusFilter = e.target.value;
       renderProposalsTab(body, allPlans, ctxRef, reload);
@@ -308,24 +330,18 @@ export async function mount(el, ctx) {
 
     body.querySelectorAll('[data-reject]').forEach((b) =>
       b.addEventListener('click', () => {
-        openModal({
+        formModal({
           title: t('rejectReasonTitle'),
           size: 'sm',
+          danger: true,
+          submitLabel: t('reject'),
+          cancelLabel: t('common.cancel'),
           bodyHTML: `<div class="field"><label for="rej-why">${esc(t('rejectReasonLabel'))}</label><textarea class="textarea ta-sm" id="rej-why" placeholder="..."></textarea></div>`,
-          footerHTML: `<button type="button" class="btn btn-danger-solid" id="rej-go">${esc(t('reject'))}</button>`,
-          onMount: (root, close) => {
-            root.querySelector('#rej-go')?.addEventListener('click', (e) =>
-              withBusy(e.currentTarget, async () => {
-                try {
-                  await keelAPI.rejectPlan(b.dataset.reject, root.querySelector('#rej-why').value.trim());
-                  toast(t('plan.rejected'), 'ok');
-                  close();
-                  reload();
-                } catch (err) {
-                  toast(err.message, 'error');
-                }
-              })
-            );
+          onSubmit: async ({ form }) => {
+            await keelAPI.rejectPlan(b.dataset.reject, form.querySelector('#rej-why').value.trim());
+            toast(t('plan.rejected'), 'ok');
+            reload();
+            return true;
           },
         });
       })
@@ -408,9 +424,12 @@ export async function mount(el, ctx) {
       `;
     };
 
-    openDrawer({
+    formModal({
       title: t('plan.newProposal'),
+      drawer: true,
       size: 'sm',
+      submitLabel: t('common.create'),
+      cancelLabel: t('common.cancel'),
       bodyHTML: `
         <div class="stack-v">
           <div class="field"><label for="np-title">${esc(t('common.summary'))}</label><input class="input" id="np-title" placeholder="" /></div>
@@ -434,99 +453,88 @@ export async function mount(el, ctx) {
             </div>
           </div>
           <div id="np-fields" class="stack-v">${fieldsFor(rt)}</div>
-          <div class="field"><label for="np-why">${esc(t('rejectReasonLabel'))}</label><input class="input" id="np-why" placeholder="" /></div>
+          <div class="field"><label for="np-why">${esc(t('plan.rationaleLabel'))}</label><input class="input" id="np-why" placeholder="${esc(t('plan.rationalePlaceholder'))}" /></div>
         </div>
       `,
-      footerHTML: `
-        <button type="button" class="btn" id="np-cancel">${esc(t('common.cancel'))}</button>
-        <button type="button" class="btn btn-primary" id="np-go">${esc(t('common.create'))}</button>
-      `,
-      onMount: (root, close) => {
-        const fieldsBox = root.querySelector('#np-fields');
-        root.querySelector('#np-rt')?.addEventListener('change', (e) => {
+      onOpen: ({ form }) => {
+        const fieldsBox = form.querySelector('#np-fields');
+        form.querySelector('#np-rt')?.addEventListener('change', (e) => {
           rt = e.target.value;
           fieldsBox.innerHTML = fieldsFor(rt);
         });
-        root.querySelector('#np-cancel')?.addEventListener('click', close);
-        root.querySelector('#np-go')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            const title = root.querySelector('#np-title').value.trim();
-            const rationale = root.querySelector('#np-why').value.trim();
-            const action = root.querySelector('#np-action').value;
-            let resourceName = '';
-            let payload = {};
+      },
+      onSubmit: async ({ form }) => {
+        const title = form.querySelector('#np-title').value.trim();
+        const rationale = form.querySelector('#np-why').value.trim();
+        const action = form.querySelector('#np-action').value;
+        let resourceName = '';
+        let payload = {};
 
-            if (rt === 'alert_rule') {
-              resourceName = root.querySelector('#np-ar-id')?.value.trim() || '';
-              if (action !== 'delete') {
-                payload = {
-                  id: resourceName,
-                  name: root.querySelector('#np-ar-name')?.value.trim() || '',
-                  type: root.querySelector('#np-ar-type')?.value || 'cpu_high',
-                  threshold: Number(root.querySelector('#np-ar-thr')?.value) || 0,
-                  severity: root.querySelector('#np-ar-sev')?.value || 'warning',
-                  target: root.querySelector('#np-ar-target')?.value.trim() || '',
-                  enabled: Boolean(root.querySelector('#np-ar-enabled')?.checked),
-                };
-              }
-            } else if (rt === 'schedule') {
-              resourceName = root.querySelector('#np-sc-id')?.value.trim() || '';
-              if (action !== 'delete') {
-                payload = {
-                  id: resourceName,
-                  name: root.querySelector('#np-sc-name')?.value.trim() || '',
-                  task_type: root.querySelector('#np-sc-type')?.value || 'backup_site_config',
-                  cron_expr: root.querySelector('#np-sc-cron')?.value.trim() || '',
-                  command: root.querySelector('#np-sc-cmd')?.value.trim() || '',
-                  enabled: Boolean(root.querySelector('#np-sc-enabled')?.checked),
-                };
-              }
-            } else if (rt === 'hosts') {
-              const names = (root.querySelector('#np-ho-names')?.value || '')
-                .split(',')
-                .map((s) => s.trim())
-                .filter(Boolean);
-              resourceName = names[0] || '';
-              if (action !== 'delete') {
-                payload = {
-                  ip: root.querySelector('#np-ho-ip')?.value.trim() || '',
-                  hostnames: names,
-                  comment: root.querySelector('#np-ho-cmt')?.value.trim() || '',
-                  enabled: Boolean(root.querySelector('#np-ho-enabled')?.checked),
-                };
-              }
-            } else {
-              resourceName = root.querySelector('#np-name')?.value.trim() || '';
-              if (action !== 'delete') {
-                const domain = root.querySelector('#np-domain')?.value.trim() || '';
-                payload = {
-                  name: resourceName,
-                  domains: domain ? [domain] : [],
-                  upstream: root.querySelector('#np-up')?.value.trim() || '',
-                  auto_https: Boolean(root.querySelector('#np-https')?.checked),
-                  enabled: true,
-                };
-              }
-            }
+        if (rt === 'alert_rule') {
+          resourceName = form.querySelector('#np-ar-id')?.value.trim() || '';
+          if (action !== 'delete') {
+            payload = {
+              id: resourceName,
+              name: form.querySelector('#np-ar-name')?.value.trim() || '',
+              type: form.querySelector('#np-ar-type')?.value || 'cpu_high',
+              threshold: Number(form.querySelector('#np-ar-thr')?.value) || 0,
+              severity: form.querySelector('#np-ar-sev')?.value || 'warning',
+              target: form.querySelector('#np-ar-target')?.value.trim() || '',
+              enabled: Boolean(form.querySelector('#np-ar-enabled')?.checked),
+            };
+          }
+        } else if (rt === 'schedule') {
+          resourceName = form.querySelector('#np-sc-id')?.value.trim() || '';
+          if (action !== 'delete') {
+            payload = {
+              id: resourceName,
+              name: form.querySelector('#np-sc-name')?.value.trim() || '',
+              task_type: form.querySelector('#np-sc-type')?.value || 'backup_site_config',
+              cron_expr: form.querySelector('#np-sc-cron')?.value.trim() || '',
+              command: form.querySelector('#np-sc-cmd')?.value.trim() || '',
+              enabled: Boolean(form.querySelector('#np-sc-enabled')?.checked),
+            };
+          }
+        } else if (rt === 'hosts') {
+          const names = (form.querySelector('#np-ho-names')?.value || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          resourceName = names[0] || '';
+          if (action !== 'delete') {
+            payload = {
+              ip: form.querySelector('#np-ho-ip')?.value.trim() || '',
+              hostnames: names,
+              comment: form.querySelector('#np-ho-cmt')?.value.trim() || '',
+              enabled: Boolean(form.querySelector('#np-ho-enabled')?.checked),
+            };
+          }
+        } else {
+          resourceName = form.querySelector('#np-name')?.value.trim() || '';
+          if (action !== 'delete') {
+            const domain = form.querySelector('#np-domain')?.value.trim() || '';
+            payload = {
+              name: resourceName,
+              domains: domain ? [domain] : [],
+              upstream: form.querySelector('#np-up')?.value.trim() || '',
+              auto_https: Boolean(form.querySelector('#np-https')?.checked),
+              enabled: true,
+            };
+          }
+        }
 
-            try {
-              const req = {
-                title: title || `${action} ${rt} ${resourceName}`,
-                rationale,
-                resource_type: rt,
-                resource_name: resourceName,
-                action,
-              };
-              if (action !== 'delete') req.payload = payload;
-              await keelAPI.createPlan(req);
-              toast(t('common.saved'), 'ok');
-              close();
-              reload();
-            } catch (err) {
-              toast(err.message, 'error');
-            }
-          })
-        );
+        const req = {
+          title: title || `${action} ${rt} ${resourceName}`,
+          rationale,
+          resource_type: rt,
+          resource_name: resourceName,
+          action,
+        };
+        if (action !== 'delete') req.payload = payload;
+        await keelAPI.createPlan(req);
+        toast(t('common.saved'), 'ok');
+        reload();
+        return true;
       },
     });
   };
@@ -598,68 +606,17 @@ export async function mount(el, ctx) {
     );
   };
 
-  const renderMCPTab = (body, ctxRef) => {
-    const snippet = buildMCPConfigSnippet(mcpClient, mintedToken || t('plan.mcpTokenPlaceholder'));
-    body.innerHTML = `
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">${esc(t('plan.mcpTitle'))}</h2>
-            <p class="card-sub">${esc(t('plan.mcpSub'))}</p>
-          </div>
-          <div class="row">
-            <span class="badge accent">${esc(t('plan.mcpToolsCount', { n: 20 }))}</span>
-            <span class="badge">${esc(t('plan.mcpResourcesCount', { n: 13 }))}</span>
-          </div>
-        </div>
-        <div class="card-body stack-v">
-          <div class="tabs-underline" role="tablist" id="mcp-client-tabs">
-            ${MCP_CLIENTS.map(
-              (c) => `<button type="button" class="tab-btn${mcpClient === c.id ? ' active' : ''}" role="tab" aria-selected="${mcpClient === c.id}" data-client="${c.id}">${esc(c.label)}</button>`
-            ).join('')}
-          </div>
-          <div class="row-between">
-            <span class="text-xs muted">${esc(mintedToken ? t('plan.mcpCreatedHint') : t('plan.mcpNoTokenHint'))}</span>
-            <div class="action-group">
-              <button type="button" class="btn btn-sm btn-primary" id="mcp-mint">${icon('key', 13)}<span>${esc(t('plan.mcpMintToken'))}</span></button>
-              <span id="mcp-copy-slot"></span>
-            </div>
-          </div>
-          <pre class="code-block" id="mcp-snippet">${esc(snippet)}</pre>
-        </div>
-      </div>
-    `;
-
-    mountCopyButton(
-      body.querySelector('#mcp-copy-slot'),
-      () => buildMCPConfigSnippet(mcpClient, mintedToken || '$KEEL_MCP_TOKEN'),
-      t('plan.mcpCopyConfig')
-    );
-
-    body.querySelectorAll('#mcp-client-tabs .tab-btn').forEach((b) =>
-      b.addEventListener('click', () => {
-        mcpClient = b.dataset.client;
-        renderMCPTab(body, ctxRef);
-      })
-    );
-
-    body.querySelector('#mcp-mint')?.addEventListener('click', (e) =>
-      withBusy(e.currentTarget, async () => {
-        try {
-          const res = await keelAPI.createToken({
-            name: `${mcpClient}-mcp`,
-            scope: 'propose_only',
-            expires_in_days: 90,
-          });
-          mintedToken = res.secret || '';
-          toast(t('tokenCreatedTitle'), 'ok');
-          renderMCPTab(body, ctxRef);
-        } catch (err) {
-          toast(err.message, 'error');
-        }
-      })
-    );
+  const renderMCPTab = (body) => {
+    mountMCPConnectCard(body, {
+      t,
+      initialClient: mcpClient,
+      initialToken: mintedToken,
+      onTokenMinted: (res, client) => {
+        mcpClient = client;
+        mintedToken = res?.secret || '';
+      },
+    });
   };
 
-  await render();
+  await loadAndRender({ animate: false });
 }

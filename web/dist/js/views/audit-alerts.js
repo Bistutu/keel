@@ -11,10 +11,19 @@ import {
   withBusy,
   formatTime,
   badgeForStatus,
+  prefersReducedMotion,
 } from '../core/dom.js';
 import { syncTabParam } from '../core/router.js';
 import { icon } from '../icons.js';
 import { cardHead, emptyState } from '../core/widgets.js';
+
+function playTabEnter(node) {
+  if (!node || prefersReducedMotion()) return;
+  node.classList.remove('view-enter');
+  void node.offsetWidth;
+  node.classList.add('view-enter');
+  node.addEventListener('animationend', () => node.classList.remove('view-enter'), { once: true });
+}
 
 const AUDIT_VERIFY_KEY = 'keel_audit_verify_v1';
 const AUDIT_PAGE_SIZE = 50;
@@ -87,11 +96,22 @@ export async function mount(el, ctx) {
   const rawTab = ctx.route.params?.tab;
   const validTabs = ['rules', 'channels', 'history', 'audit'];
   let tab = rawTab === 'active' ? 'history' : (validTabs.includes(rawTab) ? rawTab : 'rules');
+  let pendingRulePrefill = null;
+  const paramType = String(ctx.route.params?.type || '').trim();
+  const paramTarget = String(ctx.route.params?.target || '').trim();
+  if (RULE_TYPES.includes(paramType)) {
+    pendingRulePrefill = { type: paramType, target: paramTarget };
+    if (!rawTab) tab = 'rules';
+  }
+
   let auditAction = '';
   let auditOffset = 0;
   let cachedVerify = readCachedVerify();
   let verifyError = '';
   let searchTimer = null;
+  let tabGen = 0;
+  let auditGen = 0;
+
   ctx.scope.onCleanup(() => {
     if (searchTimer) {
       clearTimeout(searchTimer);
@@ -99,59 +119,93 @@ export async function mount(el, ctx) {
     }
   });
 
-  const switchTab = (nextTab) => {
-    tab = nextTab === 'active' ? 'history' : (validTabs.includes(nextTab) ? nextTab : 'rules');
-    syncTabParam(tab);
-    render();
-  };
+  const tabDefs = [
+    { id: 'rules', label: t('alerts.rulesTab'), icon: 'alerts' },
+    { id: 'channels', label: t('alerts.channelsTab'), icon: 'external' },
+    { id: 'history', label: t('alerts.activeTab'), icon: 'activity' },
+    { id: 'audit', label: t('alerts.auditTab'), icon: 'logs' },
+  ];
 
-  const render = async () => {
-    const headerCTA = tab === 'rules'
+  el.innerHTML = `
+    <header class="page-header">
+      <div>
+        <h1 class="page-title">${esc(t('nav_alerts'))}</h1>
+        <p class="page-subtitle">${esc(t('pageSub_alerts'))}</p>
+      </div>
+      <div class="page-actions" id="alerts-header-actions"></div>
+    </header>
+    <div class="tabs-underline" id="alerts-tabs" role="tablist">
+      ${tabDefs.map((d) => `<button type="button" class="tab-btn${d.id === tab ? ' active' : ''}" data-tab="${esc(d.id)}" role="tab" aria-selected="${d.id === tab ? 'true' : 'false'}">${icon(d.icon, 14)}<span>${esc(d.label)}</span></button>`).join('')}
+    </div>
+    <div id="alerts-body"></div>
+  `;
+
+  const headerActions = el.querySelector('#alerts-header-actions');
+  const tabsEl = el.querySelector('#alerts-tabs');
+  const body = el.querySelector('#alerts-body');
+  const headerHandlers = { newRule: null, newChannel: null, verifyAudit: null };
+
+  headerActions?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    if (btn.id === 'ar-new-hdr') headerHandlers.newRule?.();
+    else if (btn.id === 'ch-new-hdr') headerHandlers.newChannel?.();
+    else if (btn.id === 'aud-verify-hdr') headerHandlers.verifyAudit?.(btn);
+  });
+
+  const syncHeaderAndTabs = () => {
+    tabsEl?.querySelectorAll('.tab-btn').forEach((b) => {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    if (!headerActions) return;
+    headerActions.innerHTML = tab === 'rules'
       ? `<button type="button" class="btn btn-primary btn-sm" id="ar-new-hdr">${icon('plus', 13)}<span>${esc(t('alerts.addRule'))}</span></button>`
       : tab === 'channels'
         ? `<button type="button" class="btn btn-primary btn-sm" id="ch-new-hdr">${icon('plus', 13)}<span>${esc(t('alerts.addChannel'))}</span></button>`
         : tab === 'audit'
           ? `<button type="button" class="btn btn-sm" id="aud-verify-hdr">${icon('checkCircle', 13)}<span>${esc(t('audit.verifyBtn'))}</span></button>`
           : '';
-
-    const tabDefs = [
-      { id: 'rules', label: t('alerts.rulesTab'), icon: 'alerts' },
-      { id: 'channels', label: t('alerts.channelsTab'), icon: 'external' },
-      { id: 'history', label: t('alerts.activeTab'), icon: 'activity' },
-      { id: 'audit', label: t('alerts.auditTab'), icon: 'logs' },
-    ];
-
-    el.innerHTML = `
-      <header class="page-header">
-        <div>
-          <h1 class="page-title">${esc(t('nav_alerts'))}</h1>
-          <p class="page-subtitle">${esc(t('pageSub_alerts'))}</p>
-        </div>
-        <div class="page-actions">${headerCTA}</div>
-      </header>
-      <div class="tabs tabs-underline" id="alerts-tabs" role="tablist">
-        ${tabDefs.map((d) => `<button type="button" class="tab-btn${d.id === tab ? ' active' : ''}" data-tab="${esc(d.id)}" role="tab" aria-selected="${d.id === tab ? 'true' : 'false'}">${icon(d.icon, 14)}<span>${esc(d.label)}</span></button>`).join('')}
-      </div>
-      <div id="alerts-body"></div>
-    `;
-
-    el.querySelectorAll('#alerts-tabs .tab-btn').forEach((b) =>
-      b.addEventListener('click', () => switchTab(b.dataset.tab))
-    );
-
-    const body = el.querySelector('#alerts-body');
-    if (tab === 'channels') await renderChannels(body);
-    else if (tab === 'history') await renderHistory(body);
-    else if (tab === 'audit') await renderAudit(body);
-    else await renderRules(body);
   };
 
-  const renderRules = async (body) => {
+  const renderTab = async ({ animate = false } = {}) => {
+    const myGen = ++tabGen;
+    const isStale = () => myGen !== tabGen || ctx.scope.signal.aborted;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    headerHandlers.newRule = null;
+    headerHandlers.newChannel = null;
+    headerHandlers.verifyAudit = null;
+    syncHeaderAndTabs();
+
+    if (tab === 'channels') await renderChannels(body, isStale);
+    else if (tab === 'history') await renderHistory(body, isStale);
+    else if (tab === 'audit') await mountAuditTab(body, isStale);
+    else await renderRules(body, isStale);
+
+    if (!isStale() && animate) playTabEnter(body);
+  };
+
+  tabsEl?.addEventListener('click', (e) => {
+    const btn = e.target.closest('.tab-btn[data-tab]');
+    if (!btn) return;
+    const nextTab = btn.dataset.tab === 'active' ? 'history' : (validTabs.includes(btn.dataset.tab) ? btn.dataset.tab : 'rules');
+    if (nextTab === tab) return;
+    tab = nextTab;
+    syncTabParam(tab);
+    renderTab({ animate: true });
+  });
+
+  const renderRules = async (body, isStale = () => false) => {
     const [rulesResp, channelsResp, probesResp] = await Promise.all([
       keelAPI.alertRules(ctx.scope.signal).catch(() => []),
       keelAPI.alertChannels(ctx.scope.signal).catch(() => []),
       api('/api/v1/probes', { signal: ctx.scope.signal }).catch(() => ({ targets: [] })),
     ]);
+    if (isStale()) return;
     const rules = asArray(rulesResp);
     const channels = asArray(channelsResp);
     const probes = asArray(probesResp?.targets).map((p) => p?.target).filter((p) => p?.id);
@@ -172,11 +226,15 @@ export async function mount(el, ctx) {
             )
             .join('')}</div>`;
 
+      const hasMatchedProbe = initTarget && initTarget !== '*' && probes.some((p) => p.id === initTarget);
       const probeOptsHTML = [
         `<option value="*"${initTarget === '' || initTarget === '*' ? ' selected' : ''}>${esc(t('common.all'))} (*)</option>`,
         ...probes.map(
           (p) => `<option value="${esc(p.id)}"${initTarget === p.id ? ' selected' : ''}>${esc(p.name || p.id)} (${esc(p.id)})</option>`
         ),
+        ...(initTarget && initTarget !== '*' && !hasMatchedProbe
+          ? [`<option value="${esc(initTarget)}" selected>${esc(initTarget)}</option>`]
+          : []),
       ].join('');
 
       formModal({
@@ -290,17 +348,16 @@ export async function mount(el, ctx) {
 
           await keelAPI.saveAlertRule(payload, isEdit);
           toast(t('alerts.ruleSaved'), 'ok');
-          await renderRules(body);
+          await renderRules(body, isStale);
           return true;
         },
       });
     };
 
     body.innerHTML = `<div class="card">
-      ${cardHead({
-        title: t('alerts.rulesTitle'),
-        actionsHTML: `<span class="text-xs subtle">${esc(t('common.totalItems', { total: rules.length }))}</span>`,
-      })}
+      <div class="card-head">
+        <span class="text-xs subtle">${esc(t('common.totalItems', { total: rules.length }))}</span>
+      </div>
       <div class="table-wrap is-cards"><table class="responsive-table">
         <thead><tr>
           <th>${esc(t('alerts.colRule'))}</th>
@@ -350,7 +407,7 @@ export async function mount(el, ctx) {
       </table></div>
     </div>`;
 
-    el.querySelector('#ar-new-hdr')?.addEventListener('click', () => openRuleModal(null));
+    headerHandlers.newRule = () => openRuleModal(null);
     body.querySelector('#ar-empty-add')?.addEventListener('click', () => openRuleModal(null));
     body.querySelectorAll('[data-ar-edit]').forEach((b) =>
       b.addEventListener('click', () => {
@@ -366,7 +423,7 @@ export async function mount(el, ctx) {
         try {
           await keelAPI.saveAlertRule({ ...existing, enabled: cb.checked }, true);
           toast(t('alerts.ruleSaved'), 'ok');
-          await renderRules(body);
+          await renderRules(body, isStale);
         } catch (err) {
           cb.checked = !cb.checked;
           toast(err.message, 'error');
@@ -387,15 +444,24 @@ export async function mount(el, ctx) {
           try {
             await keelAPI.deleteAlertRule(b.dataset.arDel);
             toast(t('alerts.ruleDeleted'), 'ok');
-            await renderRules(body);
+            await renderRules(body, isStale);
           } catch (err) { toast(err.message, 'error'); }
         });
       })
     );
+
+    if (pendingRulePrefill) {
+      const prefill = pendingRulePrefill;
+      pendingRulePrefill = null;
+      syncTabParam('', { key: 'type' });
+      syncTabParam('', { key: 'target' });
+      openRuleModal(prefill);
+    }
   };
 
-  const renderChannels = async (body) => {
+  const renderChannels = async (body, isStale = () => false) => {
     const list = asArray(await keelAPI.alertChannels(ctx.scope.signal).catch(() => []));
+    if (isStale()) return;
 
     const openChannelModal = (existing = null) => {
       const curType = CHANNEL_TYPES.includes(existing?.type) ? existing.type : 'webhook';
@@ -467,17 +533,16 @@ export async function mount(el, ctx) {
           if (existing?.id) payload.id = existing.id;
           await keelAPI.saveAlertChannel(payload);
           toast(t('alerts.channelSaved'), 'ok');
-          await renderChannels(body);
+          await renderChannels(body, isStale);
           return true;
         },
       });
     };
 
     body.innerHTML = `<div class="card">
-      ${cardHead({
-        title: t('alerts.channelsTitle'),
-        actionsHTML: `<span class="text-xs subtle">${esc(t('common.totalItems', { total: list.length }))}</span>`,
-      })}
+      <div class="card-head">
+        <span class="text-xs subtle">${esc(t('common.totalItems', { total: list.length }))}</span>
+      </div>
       <div class="table-wrap is-cards"><table class="responsive-table">
         <thead><tr>
           <th>${esc(t('alerts.channelName'))}</th>
@@ -501,7 +566,7 @@ export async function mount(el, ctx) {
                     return `<tr>
                       <td class="col-primary fw-500">${esc(c.name)}</td>
                       <td data-label="${esc(t('alerts.channelType'))}"><span class="badge info">${esc(c.type)}</span></td>
-                      <td class="mono text-xs" data-label="${esc(t('common.target'))}">${esc(target)}</td>
+                      <td class="mono text-xs col-full" data-label="${esc(t('common.target'))}">${esc(target)}</td>
                       <td data-label="${esc(t('s3.secretConfigured'))}">${c.has_secret ? `<span class="badge ok">${esc(t('common.yes'))}</span>` : `<span class="badge">${esc(t('common.no'))}</span>`}</td>
                       <td data-label="${esc(t('common.status'))}">${badgeForStatus(c.enabled ? 'enabled' : 'disabled')}</td>
                       <td class="col-actions"><div class="table-actions">
@@ -517,7 +582,7 @@ export async function mount(el, ctx) {
       </table></div>
     </div>`;
 
-    el.querySelector('#ch-new-hdr')?.addEventListener('click', () => openChannelModal(null));
+    headerHandlers.newChannel = () => openChannelModal(null);
     body.querySelector('#ch-empty-add')?.addEventListener('click', () => openChannelModal(null));
     body.querySelectorAll('[data-ch-edit]').forEach((b) =>
       b.addEventListener('click', () => {
@@ -548,7 +613,7 @@ export async function mount(el, ctx) {
           try {
             await keelAPI.deleteAlertChannel(b.dataset.chDel);
             toast(t('alerts.channelDeleted'), 'ok');
-            await renderChannels(body);
+            await renderChannels(body, isStale);
           } catch (err) { toast(err.message, 'error'); }
         });
       })
@@ -572,12 +637,13 @@ export async function mount(el, ctx) {
       .join(' ');
   };
 
-  const renderHistory = async (body) => {
+  const renderHistory = async (body, isStale = () => false) => {
     const [stateMap, rulesResp, eventsResp] = await Promise.all([
       keelAPI.alertState(ctx.scope.signal).catch(() => ({})),
       keelAPI.alertRules(ctx.scope.signal).catch(() => []),
       keelAPI.alertHistory(100, ctx.scope.signal).catch(() => []),
     ]);
+    if (isStale()) return;
     const rulesByID = new Map(asArray(rulesResp).map((r) => [r.id, r]));
     const firingRows = Object.entries(stateMap || {})
       .filter(([, st]) => st && st.firing)
@@ -586,12 +652,9 @@ export async function mount(el, ctx) {
 
     body.innerHTML = `<div class="stack-v">
       <div class="card">
-        ${cardHead({
-          title: t('alerts.activeTab'),
-          actionsHTML: firingRows.length > 0
-            ? `<span class="badge danger">${esc(t('alerts.firingCount', { count: firingRows.length }))}</span>`
-            : `<span class="badge ok">0</span>`,
-        })}
+        <div class="card-head">
+          <span class="badge ${firingRows.length > 0 ? 'danger' : 'ok'}">${esc(t('alerts.firingCount', { count: firingRows.length }))}</span>
+        </div>
         <div class="table-wrap is-cards"><table class="responsive-table">
           <thead><tr>
             <th>${esc(t('alerts.colRule'))}</th>
@@ -672,69 +735,89 @@ export async function mount(el, ctx) {
     }
   };
 
-  const renderAudit = async (body) => {
-    const resp = await keelAPI.auditListWithMeta(
-      { limit: AUDIT_PAGE_SIZE, offset: auditOffset, action: auditAction },
-      ctx.scope.signal
-    );
-    const data = resp?.data;
-    const items = Array.isArray(data) ? data : asArray(data?.items || data?.events);
-    const meta = resp?.meta || {};
-    const total = Number.isFinite(Number(meta.total)) ? Number(meta.total) : (auditOffset + items.length);
-    const pages = Math.max(1, Math.ceil(total / AUDIT_PAGE_SIZE));
-    const page = Math.min(pages, Math.floor(auditOffset / AUDIT_PAGE_SIZE) + 1);
-    const from = items.length === 0 ? 0 : auditOffset + 1;
-    const to = auditOffset + items.length;
-
+  const mountAuditTab = async (body, isStale = () => false) => {
     body.innerHTML = `<div class="card">
-      ${cardHead({
-        title: t('audit.title'),
-        actionsHTML: `
-          <div class="row gap-xs">
-            <input class="input toolbar-search mono" id="aud-act" value="${esc(auditAction)}" placeholder="${esc(t('audit.filterAction'))}..." aria-label="${esc(t('audit.filterAction'))}" />
-            ${auditAction ? `<button type="button" class="btn btn-sm btn-ghost" id="aud-clear">${esc(t('common.clear'))}</button>` : ''}
-          </div>
+      <div class="card-head">
+        <div class="row gap-xs">
+          <input class="input toolbar-search mono" id="aud-act" value="${esc(auditAction)}" placeholder="${esc(t('audit.filterAction'))}..." aria-label="${esc(t('audit.filterAction'))}" />
+          <button type="button" class="btn btn-sm btn-ghost" id="aud-clear"${auditAction ? '' : ' hidden'}>${esc(t('common.clear'))}</button>
+        </div>
+        <div class="row gap-xs">
           <button type="button" class="btn btn-sm" id="aud-exp-jsonl">${icon('download', 13)}<span>${esc(t('audit.exportJSONL'))}</span></button>
           <button type="button" class="btn btn-sm" id="aud-exp-csv">${icon('download', 13)}<span>${esc(t('audit.exportCSV'))}</span></button>
-        `,
-      })}
-      <div id="aud-integrity"></div>
-      <div class="table-wrap is-cards"><table class="responsive-table">
-        <thead><tr>
-          <th>${esc(t('audit.colTime'))}</th>
-          <th>${esc(t('audit.colStatus'))}</th>
-          <th>${esc(t('audit.colAction'))}</th>
-          <th>${esc(t('audit.colTarget'))}</th>
-          <th>${esc(t('audit.colActor'))}</th>
-          <th>${esc(t('audit.colSummary'))}</th>
-        </tr></thead>
-        <tbody>${
-          items.length === 0
-            ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'logs', title: t('audit.empty') })}</td></tr>`
-            : items
-                .map((e) => `<tr>
-                  <td class="num text-xs nowrap" data-label="${esc(t('audit.colTime'))}">${esc(formatTime(e.timestamp, ctx.lang()))}</td>
-                  <td data-label="${esc(t('audit.colStatus'))}">${badgeForStatus(e.status)}</td>
-                  <td class="col-primary mono text-xs" data-label="${esc(t('audit.colAction'))}">${esc(e.action)}</td>
-                  <td class="mono text-xs" data-label="${esc(t('audit.colTarget'))}">${esc(e.target)}</td>
-                  <td class="text-xs nowrap" data-label="${esc(t('audit.colActor'))}">${esc(e.actor)} (${esc(e.source)})</td>
-                  <td class="text-xs muted col-full" data-label="${esc(t('audit.colSummary'))}">${esc(e.summary)}</td>
-                </tr>`)
-                .join('')
-        }</tbody>
-      </table></div>
-      <div class="card-foot">
-        <button type="button" class="btn btn-sm" id="aud-prev"${auditOffset === 0 ? ' disabled' : ''}>${esc(t('audit.prevPage'))}</button>
-        <span class="mono text-xs subtle">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page, pages }))}</span>
-        <button type="button" class="btn btn-sm" id="aud-next"${to >= total ? ' disabled' : ''}>${esc(t('audit.nextPage'))}</button>
+        </div>
       </div>
+      <div id="aud-integrity"></div>
+      <div id="aud-list-container"></div>
     </div>`;
 
     const barEl = body.querySelector('#aud-integrity');
+    const listContainer = body.querySelector('#aud-list-container');
+    const searchInput = body.querySelector('#aud-act');
+    const clearBtn = body.querySelector('#aud-clear');
+
     renderIntegrityBar(barEl);
 
-    el.querySelector('#aud-verify-hdr')?.addEventListener('click', (e) =>
-      withBusy(e.currentTarget, async () => {
+    const loadAuditList = async ({ throwOnError = false } = {}) => {
+      const myAuditGen = ++auditGen;
+      if (clearBtn) clearBtn.hidden = !auditAction;
+      let resp;
+      try {
+        resp = await keelAPI.auditListWithMeta(
+          { limit: AUDIT_PAGE_SIZE, offset: auditOffset, action: auditAction },
+          ctx.scope.signal
+        );
+      } catch (err) {
+        if (err?.name === 'AbortError' || isStale() || myAuditGen !== auditGen) return;
+        if (throwOnError) throw err;
+        toast(err.message, 'error');
+        return;
+      }
+      if (isStale() || myAuditGen !== auditGen || !listContainer) return;
+      const data = resp?.data;
+      const items = Array.isArray(data) ? data : asArray(data?.items || data?.events);
+      const meta = resp?.meta || {};
+      const total = Number.isFinite(Number(meta.total)) ? Number(meta.total) : (auditOffset + items.length);
+      const pages = Math.max(1, Math.ceil(total / AUDIT_PAGE_SIZE));
+      const page = Math.min(pages, Math.floor(auditOffset / AUDIT_PAGE_SIZE) + 1);
+      const from = items.length === 0 ? 0 : auditOffset + 1;
+      const to = auditOffset + items.length;
+
+      listContainer.innerHTML = `
+        <div class="table-wrap is-cards"><table class="responsive-table">
+          <thead><tr>
+            <th>${esc(t('audit.colTime'))}</th>
+            <th>${esc(t('audit.colStatus'))}</th>
+            <th>${esc(t('audit.colAction'))}</th>
+            <th>${esc(t('audit.colTarget'))}</th>
+            <th>${esc(t('audit.colActor'))}</th>
+            <th>${esc(t('audit.colSummary'))}</th>
+          </tr></thead>
+          <tbody>${
+            items.length === 0
+              ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'logs', title: t('audit.empty') })}</td></tr>`
+              : items
+                  .map((e) => `<tr>
+                    <td class="num text-xs nowrap" data-label="${esc(t('audit.colTime'))}">${esc(formatTime(e.timestamp, ctx.lang()))}</td>
+                    <td data-label="${esc(t('audit.colStatus'))}">${badgeForStatus(e.status)}</td>
+                    <td class="col-primary mono text-xs" data-label="${esc(t('audit.colAction'))}">${esc(e.action)}</td>
+                    <td class="mono text-xs" data-label="${esc(t('audit.colTarget'))}">${esc(e.target)}</td>
+                    <td class="text-xs nowrap" data-label="${esc(t('audit.colActor'))}">${esc(e.actor)} (${esc(e.source)})</td>
+                    <td class="text-xs muted col-full" data-label="${esc(t('audit.colSummary'))}">${esc(e.summary)}</td>
+                  </tr>`)
+                  .join('')
+          }</tbody>
+        </table></div>
+        <div class="card-foot">
+          <button type="button" class="btn btn-sm" id="aud-prev"${auditOffset === 0 ? ' disabled' : ''}>${esc(t('audit.prevPage'))}</button>
+          <span class="mono text-xs subtle">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page, pages }))}</span>
+          <button type="button" class="btn btn-sm" id="aud-next"${to >= total ? ' disabled' : ''}>${esc(t('audit.nextPage'))}</button>
+        </div>
+      `;
+    };
+
+    headerHandlers.verifyAudit = (btn) =>
+      withBusy(btn, async () => {
         try {
           verifyError = '';
           const report = await keelAPI.auditVerify(ctx.scope.signal);
@@ -747,8 +830,7 @@ export async function mount(el, ctx) {
           renderIntegrityBar(barEl);
           toast(verifyError, 'error');
         }
-      })
-    );
+      });
 
     body.querySelector('#aud-exp-jsonl')?.addEventListener('click', (e) =>
       withBusy(e.currentTarget, async () => {
@@ -763,20 +845,25 @@ export async function mount(el, ctx) {
       })
     );
 
-    const searchInput = body.querySelector('#aud-act');
     if (searchInput) {
       let composing = false;
       const runFilter = () => {
         auditAction = searchInput.value.trim();
         auditOffset = 0;
-        renderAudit(body);
+        loadAuditList();
       };
-      searchInput.addEventListener('compositionstart', () => { composing = true; });
-      searchInput.addEventListener('compositionend', () => { composing = false; });
-      searchInput.addEventListener('input', () => {
-        if (composing) return;
+      const scheduleFilter = () => {
         if (searchTimer) clearTimeout(searchTimer);
         searchTimer = setTimeout(runFilter, 260);
+      };
+      searchInput.addEventListener('compositionstart', () => { composing = true; });
+      searchInput.addEventListener('compositionend', () => {
+        composing = false;
+        scheduleFilter();
+      });
+      searchInput.addEventListener('input', () => {
+        if (composing) return;
+        scheduleFilter();
       });
       searchInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
@@ -785,20 +872,32 @@ export async function mount(el, ctx) {
         }
       });
     }
-    body.querySelector('#aud-clear')?.addEventListener('click', () => {
+
+    clearBtn?.addEventListener('click', () => {
+      if (searchTimer) clearTimeout(searchTimer);
       auditAction = '';
       auditOffset = 0;
-      renderAudit(body);
+      if (searchInput) {
+        searchInput.value = '';
+        searchInput.focus();
+      }
+      loadAuditList();
     });
-    body.querySelector('#aud-prev')?.addEventListener('click', () => {
-      auditOffset = Math.max(0, auditOffset - AUDIT_PAGE_SIZE);
-      renderAudit(body);
+
+    listContainer?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (!btn || btn.disabled) return;
+      if (btn.id === 'aud-prev') {
+        auditOffset = Math.max(0, auditOffset - AUDIT_PAGE_SIZE);
+        loadAuditList();
+      } else if (btn.id === 'aud-next') {
+        auditOffset += AUDIT_PAGE_SIZE;
+        loadAuditList();
+      }
     });
-    body.querySelector('#aud-next')?.addEventListener('click', () => {
-      auditOffset += AUDIT_PAGE_SIZE;
-      renderAudit(body);
-    });
+
+    await loadAuditList({ throwOnError: true });
   };
 
-  await render();
+  await renderTab({ animate: false });
 }

@@ -73,14 +73,17 @@ export async function mount(el, ctx) {
   let disconnected = false;
   let ring = [];
   let buffered = [];
-  let seenKeys = new Set();
+  let seenIDs = new Set();
+  let frontierCounts = new Map();
   let sse = null;
   let lastCursor = '';
   let connectedServerQ = '';
+  let connectGen = 0;
 
-  const entryKey = (e) => `${e?.timestamp || ''}|${e?.level || ''}|${e?.message || ''}`;
+  const entryBaseKey = (e) => `${e?.timestamp || ''}|${e?.level || ''}|${e?.message || ''}`;
 
   const sourcesResp = await keelAPI.logSources(ctx.scope.signal).catch(() => null);
+  if (ctx.scope.signal.aborted) return;
   const sources = asArray(sourcesResp).length
     ? asArray(sourcesResp)
     : [
@@ -97,20 +100,23 @@ export async function mount(el, ctx) {
       sse = null;
     }
   };
-  ctx.scope.onCleanup(closeStream);
+  ctx.scope.onCleanup(() => {
+    connectGen += 1;
+    closeStream();
+  });
 
   el.innerHTML = `
-    <div class="page-header">
+    <header class="page-header">
       <div>
-        <h2 class="page-title">${esc(t('logsTitle'))}</h2>
-        <div class="page-subtitle">${esc(t('pageSub_logs'))}</div>
+        <h1 class="page-title">${esc(t('logsTitle'))}</h1>
+        <p class="page-subtitle">${esc(t('pageSub_logs'))}</p>
       </div>
       <div class="page-actions">
         <span class="badge warn" id="log-status">${esc(t('logs.streamConnect'))}</span>
         <button type="button" class="btn btn-sm" id="log-copy">${icon('copy', 13)}<span>${esc(t('logs.copyVisible'))}</span></button>
         <button type="button" class="btn btn-sm" id="log-dl">${icon('download', 13)}<span>${esc(t('logs.downloadBtn'))}</span></button>
       </div>
-    </div>
+    </header>
 
     <div class="auth-warning" id="log-disc-banner" role="alert" hidden>
       ${icon('alertTriangle', 15)}
@@ -243,7 +249,7 @@ export async function mount(el, ctx) {
     lvl.className = `log-lvl ${lNorm}`;
     lvl.textContent = lNorm;
     const msg = document.createElement('span');
-    msg.className = `log-msg${wrapLines ? ' wrap' : ''}`;
+    msg.className = wrapLines ? 'log-msg wrap' : 'log-msg';
     const hlRe = activeHighlightRe || (errorsOnly && !invertMatch ? ERRORS_ONLY_HL_RE : null);
     for (const tok of parseAnsi(String(entry.message || ''))) {
       if (tok.classes.length > 0) {
@@ -276,20 +282,60 @@ export async function mount(el, ctx) {
     if (follow) viewEl.scrollTop = viewEl.scrollHeight;
   };
 
-  const appendBatch = (entries) => {
-    const arr = asArray(entries).filter((e) => {
-      const k = entryKey(e);
-      if (seenKeys.has(k)) return false;
-      seenKeys.add(k);
-      if (seenKeys.size > MAX_LINES * 2) {
-        const oldest = seenKeys.values().next().value;
-        seenKeys.delete(oldest);
+  const recordFrontier = (entry) => {
+    const ts = entry?.timestamp || '';
+    if (!ts) return;
+    if (!lastCursor || ts > lastCursor) {
+      lastCursor = ts;
+      frontierCounts = new Map();
+    }
+    if (ts === lastCursor) {
+      const base = entryBaseKey(entry);
+      frontierCounts.set(base, (frontierCounts.get(base) || 0) + 1);
+    }
+  };
+
+  const dedupIncoming = (entries, { isInitialTail = false } = {}) => {
+    const out = [];
+    // Track how many already-seen lines at the exact frontier timestamp have been skipped in this batch.
+    const remainingOverlap = isInitialTail ? null : new Map(frontierCounts);
+    for (const e of asArray(entries)) {
+      if (!e || typeof e !== 'object') continue;
+      const explicitID = e.id !== undefined && e.id !== null && e.id !== ''
+        ? `id:${e.id}`
+        : (e.seq !== undefined && e.seq !== null ? `seq:${e.seq}` : '');
+      if (explicitID) {
+        if (seenIDs.has(explicitID)) continue;
+        seenIDs.add(explicitID);
+        if (seenIDs.size > MAX_LINES * 2) {
+          seenIDs.delete(seenIDs.values().next().value);
+        }
+        recordFrontier(e);
+        out.push(e);
+        continue;
       }
-      return true;
-    });
+
+      const ts = e.timestamp || '';
+      if (!isInitialTail && lastCursor && ts) {
+        if (ts < lastCursor) continue;
+        if (ts === lastCursor) {
+          const base = entryBaseKey(e);
+          const overlapLeft = remainingOverlap.get(base) || 0;
+          if (overlapLeft > 0) {
+            remainingOverlap.set(base, overlapLeft - 1);
+            continue;
+          }
+        }
+      }
+      recordFrontier(e);
+      out.push(e);
+    }
+    return out;
+  };
+
+  const appendBatch = (entries, opts = {}) => {
+    const arr = opts.skipDedup ? asArray(entries) : dedupIncoming(entries, opts);
     if (arr.length === 0) return;
-    const latestTs = arr[arr.length - 1]?.timestamp;
-    if (latestTs) lastCursor = latestTs;
 
     if (paused) {
       buffered.push(...arr);
@@ -321,10 +367,12 @@ export async function mount(el, ctx) {
   };
 
   const connect = async () => {
+    const myGen = ++connectGen;
     closeStream();
     ring = [];
     buffered = [];
-    seenKeys = new Set();
+    seenIDs = new Set();
+    frontierCounts = new Map();
     lastCursor = '';
     bufWrap.hidden = true;
     setStreamState('connect');
@@ -334,24 +382,25 @@ export async function mount(el, ctx) {
     connectedServerQ = serverQ;
     try {
       const initial = await keelAPI.logsTail({ source, lines: 200, q: serverQ, level: level === 'all' ? '' : level }, ctx.scope.signal);
-      appendBatch(initial);
-    } catch { /* SSE fallback continues below */ }
+      if (ctx.scope.signal.aborted || myGen !== connectGen) return;
+      appendBatch(initial, { isInitialTail: true });
+    } catch { /* SSE fallback continues below if still active */ }
+
+    if (ctx.scope.signal.aborted || myGen !== connectGen) return;
 
     sse = openLogStream(
       { source, query: serverQ, level, since: lastCursor },
       (batch) => {
+        if (ctx.scope.signal.aborted || myGen !== connectGen) return;
         setStreamState(paused ? 'paused' : 'live');
-        const arr = asArray(batch);
-        if (ring.length === 0) appendBatch(arr);
-        else {
-          const fresh = lastCursor ? arr.filter((x) => !x.timestamp || x.timestamp > lastCursor) : arr;
-          appendBatch(fresh.length ? fresh : []);
-        }
+        appendBatch(batch, { isInitialTail: false });
       },
       () => {
+        if (ctx.scope.signal.aborted || myGen !== connectGen) return;
         setStreamState('retry');
       },
       () => {
+        if (ctx.scope.signal.aborted || myGen !== connectGen) return;
         setStreamState(paused ? 'paused' : 'live');
       }
     );
@@ -389,11 +438,18 @@ export async function mount(el, ctx) {
     clearTimeout(qTimer);
     qTimer = setTimeout(renderAll, 140);
   });
-  ctx.scope.onCleanup(() => clearTimeout(qTimer));
+  ctx.scope.onCleanup(() => {
+    if (qTimer !== null) {
+      clearTimeout(qTimer);
+      qTimer = null;
+    }
+  });
 
   el.querySelector('#log-wrap')?.addEventListener('change', (e) => {
     wrapLines = e.target.checked;
-    renderAll();
+    viewEl.querySelectorAll('.log-msg').forEach((node) => {
+      node.classList.toggle('wrap', wrapLines);
+    });
   });
   el.querySelector('#log-follow')?.addEventListener('change', (e) => {
     follow = e.target.checked;
@@ -407,21 +463,23 @@ export async function mount(el, ctx) {
       const copy = buffered;
       buffered = [];
       bufWrap.hidden = true;
-      appendBatch(copy);
+      appendBatch(copy, { skipDedup: true });
     }
   });
   flushBtn?.addEventListener('click', () => {
     paused = false;
     pauseBtn.innerHTML = `${icon('pause', 13)}<span>${esc(t('logsPause'))}</span>`;
+    setStreamState(disconnected ? 'retry' : 'live');
     const copy = buffered;
     buffered = [];
     bufWrap.hidden = true;
-    appendBatch(copy);
+    appendBatch(copy, { skipDedup: true });
   });
   el.querySelector('#log-clear')?.addEventListener('click', () => {
     ring = [];
     buffered = [];
-    seenKeys = new Set();
+    seenIDs = new Set();
+    frontierCounts = new Map();
     bufWrap.hidden = true;
     renderAll();
   });

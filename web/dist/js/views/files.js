@@ -1,14 +1,16 @@
 // View 9: Jailed File Manager — Multi-select batch ops, Trash, Compress/Extract, Remote Fetch,
-// multi-file upload queue with XHR progress, fileStat/chmod modal, sortable table, Ctrl+S save, unsaved guard.
+// multi-file upload queue with CSRF-safe progress, fileStat/chmod modal, sortable table, Ctrl+S save, unsaved guard.
 
 import { keelAPI, apiDownload } from '../api.js';
 import {
   esc,
   asArray,
   openModal,
+  formModal,
   confirmDialog,
   toast,
   withBusy,
+  copyText,
   formatBytes,
   formatTime,
   useUnsavedGuard,
@@ -16,7 +18,7 @@ import {
 } from '../core/dom.js';
 import { renderDiff, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
-import { emptyState } from '../core/widgets.js';
+import { emptyState, errorCard, createOverflowMenu } from '../core/widgets.js';
 
 export function isArchiveFilename(name) {
   const s = String(name || '').toLowerCase();
@@ -29,38 +31,10 @@ function parentPathOf(dir) {
   return parts.join('/');
 }
 
-function uploadFileWithProgress(formData, onProgress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/v1/files/upload', true);
-    xhr.withCredentials = true;
-    xhr.upload.addEventListener('progress', (e) => {
-      if (e.lengthComputable && e.total > 0 && onProgress) {
-        onProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    });
-    xhr.addEventListener('load', () => {
-      let parsed = null;
-      try { parsed = JSON.parse(xhr.responseText || '{}'); } catch { parsed = null; }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        if (parsed && parsed.ok === false) {
-          reject(new Error(parsed.error?.message || `HTTP ${xhr.status}`));
-          return;
-        }
-        resolve(parsed?.data ?? parsed);
-        return;
-      }
-      reject(new Error(parsed?.error?.message || `HTTP ${xhr.status}`));
-    });
-    xhr.addEventListener('error', () => reject(new Error('network error')));
-    xhr.addEventListener('abort', () => reject(new Error('aborted')));
-    xhr.send(formData);
-  });
-}
-
 export async function mount(el, ctx) {
   const t = ctx.t;
   const rootsResp = await keelAPI.fileRoots(ctx.scope.signal).catch(() => null);
+  if (ctx.scope.signal.aborted) return;
   const roots = asArray(rootsResp).length ? asArray(rootsResp) : [{ id: 'data', label: 'data' }];
   let curRoot = ctx.route.params?.root || (typeof roots[0] === 'string' ? roots[0] : roots[0].id || roots[0].name || '');
   let curDir = ctx.route.params?.path || '';
@@ -68,17 +42,30 @@ export async function mount(el, ctx) {
   let selected = new Set();
   let lastEntries = [];
   let sortCtrl = null;
+  let editorOverflow = null;
   let uploadQueue = []; // { name, pct, status: 'pending'|'uploading'|'done'|'error', err }
 
-  const stopUnsavedGuard = useUnsavedGuard(() => Boolean(activeFile?.dirty));
+  const unsavedGuard = useUnsavedGuard(() => Boolean(activeFile?.dirty));
   ctx.scope.onCleanup(() => {
-    stopUnsavedGuard();
-    if (sortCtrl?.destroy) sortCtrl.destroy();
+    unsavedGuard.dispose();
+    if (sortCtrl?.destroy) {
+      sortCtrl.destroy();
+      sortCtrl = null;
+    }
+    if (editorOverflow?.destroy) {
+      editorOverflow.destroy();
+      editorOverflow = null;
+    }
   });
 
   const confirmDiscard = async () => {
     if (!activeFile?.dirty) return true;
-    return confirmDialog({ title: t('common.unsavedChanges'), message: t('filesUnsavedWarn'), danger: true });
+    return confirmDialog({
+      title: t('common.unsavedChanges'),
+      message: t('filesUnsavedWarn'),
+      confirmLabel: t('common.discardBtn'),
+      danger: true,
+    });
   };
 
   const paintBatchBar = () => {
@@ -131,19 +118,21 @@ export async function mount(el, ctx) {
   };
 
   const openDestModal = (title, actionLabel, defaultVal, onSubmit) => {
-    openModal({
+    formModal({
       title,
       size: 'sm',
-      bodyHTML: `<div class="field"><label for="fm-dest-in">${esc(t('filesDestLabel'))}</label><input class="input mono" id="fm-dest-in" value="${esc(defaultVal)}" /></div>`,
-      footerHTML: `<button type="button" class="btn btn-primary" id="fm-dest-go">${esc(actionLabel)}</button>`,
-      onMount: (root, close) => {
-        root.querySelector('#fm-dest-go')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            const dest = root.querySelector('#fm-dest-in').value.trim();
-            if (!dest) return;
-            await onSubmit(dest, close);
-          })
-        );
+      submitLabel: actionLabel,
+      initialFocus: '#fm-dest-in',
+      bodyHTML: `<div class="field"><label for="fm-dest-in">${esc(t('filesDestLabel'))}</label><input class="input mono" id="fm-dest-in" name="dest" value="${esc(defaultVal)}" /></div>`,
+      onSubmit: async ({ form, setFieldError }) => {
+        const inp = form.querySelector('#fm-dest-in');
+        const dest = inp.value.trim();
+        if (!dest) {
+          setFieldError(inp, t('common.required'));
+          inp.focus();
+          return false;
+        }
+        await onSubmit(dest);
       },
     });
   };
@@ -156,63 +145,67 @@ export async function mount(el, ctx) {
       toast(err.message, 'error');
       return;
     }
+    if (ctx.scope.signal.aborted) return;
     const modeVal = String(info?.mode || '0644');
-    openModal({
+    const statTableHTML = `<div class="table-wrap"><table class="responsive-table">
+      <tbody>
+        <tr><th class="text-xs">${esc(t('files.statMode'))}</th><td class="mono text-xs">${esc(modeVal)}</td></tr>
+        <tr><th class="text-xs">${esc(t('files.statSize'))}</th><td class="num text-xs">${formatBytes(info?.size_bytes || 0)}</td></tr>
+        <tr><th class="text-xs">${esc(t('files.statMtime'))}</th><td class="num text-xs">${info?.mod_time ? formatTime(info.mod_time, ctx.lang()) : '-'}</td></tr>
+        ${info?.owner ? `<tr><th class="text-xs">${esc(t('files.statOwner'))}</th><td class="mono text-xs">${esc(info.owner)}</td></tr>` : ''}
+        ${info?.group ? `<tr><th class="text-xs">${esc(t('files.statGroup'))}</th><td class="mono text-xs">${esc(info.group)}</td></tr>` : ''}
+      </tbody>
+    </table></div>`;
+
+    if (info?.protected) {
+      openModal({
+        title: t('files.chmodTitle', { name: info?.name || filePath }),
+        size: 'sm',
+        bodyHTML: `<div class="stack-v">${statTableHTML}</div>`,
+      });
+      return;
+    }
+
+    formModal({
       title: t('files.chmodTitle', { name: info?.name || filePath }),
       size: 'sm',
+      submitLabel: t('save'),
+      initialFocus: '#fm-chmod-in',
       bodyHTML: `<div class="stack-v">
-        <div class="table-wrap"><table class="responsive-table">
-          <tbody>
-            <tr><th class="text-xs">${esc(t('files.statMode'))}</th><td class="mono text-xs">${esc(modeVal)}</td></tr>
-            <tr><th class="text-xs">${esc(t('files.statSize'))}</th><td class="num text-xs">${formatBytes(info?.size_bytes || 0)}</td></tr>
-            <tr><th class="text-xs">${esc(t('files.statMtime'))}</th><td class="num text-xs">${info?.mod_time ? formatTime(info.mod_time, ctx.lang()) : '-'}</td></tr>
-            ${info?.owner ? `<tr><th class="text-xs">${esc(t('files.statOwner'))}</th><td class="mono text-xs">${esc(info.owner)}</td></tr>` : ''}
-            ${info?.group ? `<tr><th class="text-xs">${esc(t('files.statGroup'))}</th><td class="mono text-xs">${esc(info.group)}</td></tr>` : ''}
-          </tbody>
-        </table></div>
+        ${statTableHTML}
         <div class="field">
           <label for="fm-chmod-in">${esc(t('files.chmodMode'))}</label>
-          <input class="input mono" id="fm-chmod-in" value="${esc(modeVal)}" maxlength="4" placeholder="0644"${info?.protected ? ' disabled' : ''} />
+          <input class="input mono" id="fm-chmod-in" name="mode" value="${esc(modeVal)}" maxlength="4" placeholder="0644" />
         </div>
       </div>`,
-      footerHTML: `<button type="button" class="btn btn-primary" id="fm-chmod-save"${info?.protected ? ' disabled' : ''}>${esc(t('save'))}</button>`,
-      onMount: (root, close) => {
-        root.querySelector('#fm-chmod-save')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            const mode = root.querySelector('#fm-chmod-in').value.trim();
-            try {
-              await keelAPI.fileChmod({ root: curRoot, path: filePath, mode });
-              toast(t('files.chmodSaved'), 'ok');
-              close();
-              await renderDir();
-            } catch (err) {
-              toast(err.message, 'error');
-            }
-          })
-        );
+      onSubmit: async ({ form, setFieldError }) => {
+        const inp = form.querySelector('#fm-chmod-in');
+        const mode = inp.value.trim();
+        if (!mode) {
+          setFieldError(inp, t('common.required'));
+          inp.focus();
+          return false;
+        }
+        await keelAPI.fileChmod({ root: curRoot, path: filePath, mode });
+        toast(t('files.chmodSaved'), 'ok');
+        await renderDir();
       },
     });
   };
 
   const openExtractModal = (filePath) => {
     const defaultDest = curDir || '';
-    openModal({
+    formModal({
       title: `${t('filesExtract')}: ${filePath}`,
       size: 'sm',
-      bodyHTML: `<div class="field"><label for="fm-ext-dest">${esc(t('filesExtractDest'))}</label><input class="input mono" id="fm-ext-dest" value="${esc(defaultDest)}" placeholder="." /></div>`,
-      footerHTML: `<button type="button" class="btn btn-primary" id="fm-ext-go">${esc(t('filesExtract'))}</button>`,
-      onMount: (root, close) => {
-        root.querySelector('#fm-ext-go')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            try {
-              const dest = root.querySelector('#fm-ext-dest').value.trim();
-              await keelAPI.fileExtract({ root: curRoot, path: filePath, dest });
-              toast(filePath, 'ok');
-              close();
-              await renderDir();
-            } catch (err) { toast(err.message, 'error'); }
-          })
-        );
+      submitLabel: t('filesExtract'),
+      initialFocus: '#fm-ext-dest',
+      bodyHTML: `<div class="field"><label for="fm-ext-dest">${esc(t('filesExtractDest'))}</label><input class="input mono" id="fm-ext-dest" name="dest" value="${esc(defaultDest)}" placeholder="." /></div>`,
+      onSubmit: async ({ form }) => {
+        const dest = form.querySelector('#fm-ext-dest').value.trim();
+        await keelAPI.fileExtract({ root: curRoot, path: filePath, dest });
+        toast(filePath, 'ok');
+        await renderDir();
       },
     });
   };
@@ -223,6 +216,7 @@ export async function mount(el, ctx) {
       const resp = await keelAPI.fileTrash(curRoot, ctx.scope.signal);
       items = Array.isArray(resp) ? resp : asArray(resp?.items);
     } catch (err) { toast(err.message, 'error'); return; }
+    if (ctx.scope.signal.aborted) return;
 
     openModal({
       title: `${t('files.trashTitle')} (${items.length})`,
@@ -278,28 +272,50 @@ export async function mount(el, ctx) {
   };
 
   const openFetchModal = () => {
-    openModal({
+    formModal({
       title: t('filesRemoteFetch'),
       size: 'sm',
+      submitLabel: t('download'),
+      initialFocus: '#fm-url',
       bodyHTML: `
-        <div class="field"><label for="fm-url">${esc(t('filesRemoteURL'))}</label><input class="input mono" id="fm-url" placeholder="https://example.com/archive.tar.gz" /></div>
-        <div class="field"><label for="fm-fetch-dest">${esc(t('filesRemoteDest'))}</label><input class="input mono" id="fm-fetch-dest" value="${esc(curDir)}" placeholder="downloads/file.tar.gz" /></div>
+        <div class="field"><label for="fm-url">${esc(t('filesRemoteURL'))}</label><input class="input mono" id="fm-url" name="url" placeholder="https://example.com/archive.tar.gz" /></div>
+        <div class="field"><label for="fm-fetch-dest">${esc(t('filesRemoteDest'))}</label><input class="input mono" id="fm-fetch-dest" name="dest" value="${esc(curDir)}" placeholder="downloads/file.tar.gz" /></div>
       `,
-      footerHTML: `<button type="button" class="btn btn-primary" id="fm-fetch-go">${esc(t('download'))}</button>`,
-      onMount: (root, close) => {
-        root.querySelector('#fm-fetch-go')?.addEventListener('click', (e) =>
-          withBusy(e.currentTarget, async () => {
-            const url = root.querySelector('#fm-url').value.trim();
-            const dest = root.querySelector('#fm-fetch-dest').value.trim();
-            if (!url) return;
-            try {
-              await keelAPI.fileFetch({ root: curRoot, url, dest });
-              toast(dest || url, 'ok');
-              close();
-              await renderDir();
-            } catch (err) { toast(err.message, 'error'); }
-          })
-        );
+      onSubmit: async ({ form, setFieldError }) => {
+        const urlIn = form.querySelector('#fm-url');
+        const url = urlIn.value.trim();
+        const dest = form.querySelector('#fm-fetch-dest').value.trim();
+        if (!url) {
+          setFieldError(urlIn, t('common.required'));
+          urlIn.focus();
+          return false;
+        }
+        await keelAPI.fileFetch({ root: curRoot, url, dest });
+        toast(dest || url, 'ok');
+        await renderDir();
+      },
+    });
+  };
+
+  const openRenameModal = (filePath) => {
+    formModal({
+      title: t('files.renameTitle'),
+      size: 'sm',
+      submitLabel: t('save'),
+      initialFocus: '#fr-to',
+      bodyHTML: `<div class="field"><label for="fr-to">${esc(t('files.newName'))}</label><input class="input mono" id="fr-to" name="to" value="${esc(filePath)}" /></div>`,
+      onSubmit: async ({ form, setFieldError }) => {
+        const inp = form.querySelector('#fr-to');
+        const to = inp.value.trim();
+        if (!to) {
+          setFieldError(inp, t('common.required'));
+          inp.focus();
+          return false;
+        }
+        await keelAPI.fileRename({ root: curRoot, from: filePath, to });
+        toast(to, 'ok');
+        activeFile = null;
+        await renderDir();
       },
     });
   };
@@ -324,6 +340,17 @@ export async function mount(el, ctx) {
     pager.innerHTML = `<button type="button" class="btn btn-sm" id="fm-prev"${curPage === 0 ? ' disabled' : ''}>${esc(t('audit.prevPage'))}</button>
       <span class="mono text-xs subtle">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page, pages }))}</span>
       <button type="button" class="btn btn-sm" id="fm-next"${to >= total ? ' disabled' : ''}>${esc(t('audit.nextPage'))}</button>`;
+  };
+
+  const syncActiveRowHighlight = () => {
+    const tbody = el.querySelector('#fm-tbody');
+    if (!tbody) return;
+    tbody.querySelectorAll('tr').forEach((tr) => {
+      const btn = tr.querySelector('.file-item[data-dir="0"]');
+      const on = Boolean(btn && activeFile?.path && btn.dataset.fp === activeFile.path);
+      tr.classList.toggle('active', on);
+      if (btn) btn.classList.toggle('active', on);
+    });
   };
 
   const paintFileRows = (rows, { keepPage = false } = {}) => {
@@ -373,12 +400,51 @@ export async function mount(el, ctx) {
     paintPager(rows.length, start, pageRows.length);
   };
 
+  const renderPageHeaderHTML = () => `<header class="page-header">
+    <div>
+      <h1 class="page-title">${esc(t('filesTitle'))}</h1>
+      <p class="page-subtitle">${esc(t('pageSub_files'))}</p>
+    </div>
+    <div class="page-actions">
+      <select class="select toolbar-select mono" id="fm-root" aria-label="${esc(t('files.rootsLabel'))}">
+        ${roots.map((r) => { const v = typeof r === 'string' ? r : r.id || r.name || ''; const lbl = typeof r === 'string' ? r : r.label || v; return `<option value="${esc(v)}"${v === curRoot ? ' selected' : ''}>${esc(lbl)}</option>`; }).join('')}
+      </select>
+      <button type="button" class="btn btn-sm" id="fm-fetch">${icon('download', 13)}<span>${esc(t('filesRemoteFetch'))}</span></button>
+      <button type="button" class="btn btn-sm" id="fm-trash">${icon('trash', 13)}<span>${esc(t('files.trashTitle'))}</span></button>
+      <button type="button" class="btn btn-sm" id="fm-new-file">${icon('filePlus', 13)}<span>${esc(t('filesNewFile'))}</span></button>
+      <button type="button" class="btn btn-sm btn-primary" id="fm-new-dir">${icon('folderPlus', 13)}<span>${esc(t('filesNewFolder'))}</span></button>
+    </div>
+  </header>`;
+
   const renderDir = async () => {
     if (sortCtrl?.destroy) {
       sortCtrl.destroy();
       sortCtrl = null;
     }
-    const entries = asArray(await keelAPI.fileList(curRoot, curDir, ctx.scope.signal));
+    if (editorOverflow?.destroy) {
+      editorOverflow.destroy();
+      editorOverflow = null;
+    }
+    let entries;
+    try {
+      entries = asArray(await keelAPI.fileList(curRoot, curDir, ctx.scope.signal));
+    } catch (err) {
+      if (ctx.scope.signal.aborted) return;
+      el.innerHTML = `<div class="stack-v">
+        ${renderPageHeaderHTML()}
+        ${errorCard({ message: err.message, code: err.code || 'ERROR', retryLabel: t('common.retry') })}
+      </div>`;
+      el.querySelector('[data-retry-view]')?.addEventListener('click', () => renderDir());
+      el.querySelector('#fm-root')?.addEventListener('change', (e) => {
+        curRoot = e.target.value;
+        curDir = '';
+        activeFile = null;
+        selected.clear();
+        renderDir();
+      });
+      return;
+    }
+    if (ctx.scope.signal.aborted) return;
     lastEntries = entries;
     selected = new Set([...selected].filter((p) => entries.some((e) => e.path === p)));
 
@@ -393,21 +459,7 @@ export async function mount(el, ctx) {
       .join('');
 
     el.innerHTML = `<div class="stack-v">
-      <div class="page-header">
-        <div>
-          <h2 class="page-title">${esc(t('filesTitle'))}</h2>
-          <p class="page-sub">${esc(t('pageSub_files'))}</p>
-        </div>
-        <div class="toolbar-inline">
-          <select class="select toolbar-select mono" id="fm-root" aria-label="${esc(t('files.rootsLabel'))}">
-            ${roots.map((r) => { const v = typeof r === 'string' ? r : r.id || r.name || ''; const lbl = typeof r === 'string' ? r : r.label || v; return `<option value="${esc(v)}"${v === curRoot ? ' selected' : ''}>${esc(lbl)}</option>`; }).join('')}
-          </select>
-          <button type="button" class="btn btn-sm" id="fm-fetch">${icon('download', 13)}<span>${esc(t('filesRemoteFetch'))}</span></button>
-          <button type="button" class="btn btn-sm" id="fm-trash">${icon('trash', 13)}<span>${esc(t('files.trashTitle'))}</span></button>
-          <button type="button" class="btn btn-sm" id="fm-new-file">${icon('filePlus', 13)}<span>${esc(t('filesNewFile'))}</span></button>
-          <button type="button" class="btn btn-sm btn-primary" id="fm-new-dir">${icon('folderPlus', 13)}<span>${esc(t('filesNewFolder'))}</span></button>
-        </div>
-      </div>
+      ${renderPageHeaderHTML()}
       <div class="card">
         <div class="card-body stack-v">
           <div class="row-between">
@@ -488,11 +540,11 @@ export async function mount(el, ctx) {
       }
       const itemBtn = e.target.closest('.file-item');
       if (!itemBtn) return;
+      if (!(await confirmDiscard())) return;
       if (inSearchMode) {
         await openFile(itemBtn.dataset.fp);
         return;
       }
-      if (!(await confirmDiscard())) return;
       if (itemBtn.dataset.dir === '1') {
         curDir = itemBtn.dataset.fp;
         activeFile = null;
@@ -513,6 +565,7 @@ export async function mount(el, ctx) {
     });
 
     sortCtrl = bindTableSort(el.querySelector('#fm-table'), entries, (rows) => paintFileRows(rows), { initialKey: 'name', initialDir: 'asc' });
+    sortCtrl.setRows(entries);
     paintUploadQueue();
 
     el.querySelector('#fm-root')?.addEventListener('change', async (e) => {
@@ -550,57 +603,53 @@ export async function mount(el, ctx) {
     });
 
     el.querySelector('#fm-b-copy')?.addEventListener('click', () => {
-      openDestModal(t('filesBatchCopy'), t('filesBatchCopy'), curDir, async (dest, close) => {
-        try {
-          await keelAPI.fileBatch({ action: 'copy', root: curRoot, paths: [...selected], dest });
-          toast(t('files.batchDone'), 'ok');
-          selected.clear();
-          close();
-          await renderDir();
-        } catch (err) { toast(err.message, 'error'); }
+      openDestModal(t('filesBatchCopy'), t('filesBatchCopy'), curDir, async (dest) => {
+        await keelAPI.fileBatch({ action: 'copy', root: curRoot, paths: [...selected], dest });
+        toast(t('files.batchDone'), 'ok');
+        selected.clear();
+        await renderDir();
       });
     });
 
     el.querySelector('#fm-b-move')?.addEventListener('click', () => {
-      openDestModal(t('filesBatchMove'), t('filesBatchMove'), curDir, async (dest, close) => {
-        try {
-          await keelAPI.fileBatch({ action: 'move', root: curRoot, paths: [...selected], dest });
-          toast(t('files.batchDone'), 'ok');
-          selected.clear();
-          close();
-          await renderDir();
-        } catch (err) { toast(err.message, 'error'); }
+      openDestModal(t('filesBatchMove'), t('filesBatchMove'), curDir, async (dest) => {
+        await keelAPI.fileBatch({ action: 'move', root: curRoot, paths: [...selected], dest });
+        toast(t('files.batchDone'), 'ok');
+        selected.clear();
+        await renderDir();
       });
     });
 
     el.querySelector('#fm-b-zip')?.addEventListener('click', () => {
       const prefix = curDir ? `${curDir}/` : '';
-      openModal({
+      formModal({
         title: t('filesBatchCompress'),
         size: 'sm',
+        submitLabel: t('filesBatchCompress'),
+        initialFocus: '#arc-out',
         bodyHTML: `
-          <div class="field"><label for="arc-out">${esc(t('filesArchiveOutLabel'))}</label><input class="input mono" id="arc-out" value="${esc(prefix)}bundle.tar.gz" /></div>
-          <div class="field"><label for="arc-fmt">${esc(t('filesArchiveFormat'))}</label><select class="select" id="arc-fmt"><option value=".tar.gz">.tar.gz</option><option value=".zip">.zip</option></select></div>
+          <div class="field"><label for="arc-out">${esc(t('filesArchiveOutLabel'))}</label><input class="input mono" id="arc-out" name="output" value="${esc(prefix)}bundle.tar.gz" /></div>
+          <div class="field"><label for="arc-fmt">${esc(t('filesArchiveFormat'))}</label><select class="select" id="arc-fmt" name="fmt"><option value=".tar.gz">.tar.gz</option><option value=".zip">.zip</option></select></div>
         `,
-        footerHTML: `<button type="button" class="btn btn-primary" id="arc-go">${esc(t('filesBatchCompress'))}</button>`,
-        onMount: (root, close) => {
-          const outIn = root.querySelector('#arc-out');
-          root.querySelector('#arc-fmt')?.addEventListener('change', (e) => {
+        onOpen: ({ form }) => {
+          const outIn = form.querySelector('#arc-out');
+          form.querySelector('#arc-fmt')?.addEventListener('change', (e) => {
             const base = outIn.value.replace(/\.(tar\.gz|tgz|zip)$/i, '') || 'bundle';
             outIn.value = base + e.target.value;
           });
-          root.querySelector('#arc-go')?.addEventListener('click', (e) =>
-            withBusy(e.currentTarget, async () => {
-              try {
-                const output = outIn.value.trim();
-                await keelAPI.fileArchive({ root: curRoot, paths: [...selected], output });
-                toast(output, 'ok');
-                selected.clear();
-                close();
-                await renderDir();
-              } catch (err) { toast(err.message, 'error'); }
-            })
-          );
+        },
+        onSubmit: async ({ form, setFieldError }) => {
+          const outIn = form.querySelector('#arc-out');
+          const output = outIn.value.trim();
+          if (!output) {
+            setFieldError(outIn, t('common.required'));
+            outIn.focus();
+            return false;
+          }
+          await keelAPI.fileArchive({ root: curRoot, paths: [...selected], output });
+          toast(output, 'ok');
+          selected.clear();
+          await renderDir();
         },
       });
     });
@@ -633,6 +682,7 @@ export async function mount(el, ctx) {
       paintUploadQueue();
       let doneCount = 0;
       for (let i = 0; i < files.length; i++) {
+        if (ctx.scope.signal.aborted) break;
         const f = files[i];
         uploadQueue[i].status = 'uploading';
         paintUploadQueue();
@@ -641,20 +691,28 @@ export async function mount(el, ctx) {
         fd.append('path', curDir);
         fd.append('file', f);
         try {
-          await uploadFileWithProgress(fd, (pct) => {
-            uploadQueue[i].pct = pct;
-            paintUploadQueue();
+          await keelAPI.fileUpload(fd, {
+            signal: ctx.scope.signal,
+            onProgress: (pct) => {
+              if (ctx.scope.signal.aborted) return;
+              if (uploadQueue[i] && uploadQueue[i].pct !== pct) {
+                uploadQueue[i].pct = pct;
+                paintUploadQueue();
+              }
+            },
           });
+          if (ctx.scope.signal.aborted) break;
           uploadQueue[i].pct = 100;
           uploadQueue[i].status = 'done';
           doneCount++;
         } catch (err) {
+          if (ctx.scope.signal.aborted || err?.name === 'AbortError') break;
           uploadQueue[i].status = 'error';
           uploadQueue[i].err = err.message;
         }
         paintUploadQueue();
       }
-      if (doneCount > 0) {
+      if (!ctx.scope.signal.aborted && doneCount > 0) {
         toast(t('files.uploadDone', { n: doneCount }), 'ok');
         await renderDir();
       }
@@ -667,41 +725,47 @@ export async function mount(el, ctx) {
     el.querySelector('#fm-upload')?.addEventListener('change', (e) => { doUpload(e.target.files); e.target.value = ''; });
 
     el.querySelector('#fm-new-dir')?.addEventListener('click', () => {
-      openModal({
+      formModal({
         title: t('files.createDirTitle'),
         size: 'sm',
-        bodyHTML: `<div class="field"><label for="md-name">${esc(t('files.colName'))}</label><input class="input mono" id="md-name" placeholder="new-folder" /></div>`,
-        footerHTML: `<button type="button" class="btn btn-primary" id="md-ok">${esc(t('create'))}</button>`,
-        onMount: (root, close) => {
-          root.querySelector('#md-ok')?.addEventListener('click', (e) =>
-            withBusy(e.currentTarget, async () => {
-              const name = root.querySelector('#md-name').value.trim();
-              if (!name) return;
-              const target = curDir ? `${curDir}/${name}` : name;
-              try { await keelAPI.fileMkdir({ root: curRoot, path: target }); toast(target, 'ok'); close(); await renderDir(); }
-              catch (err) { toast(err.message, 'error'); }
-            })
-          );
+        submitLabel: t('common.create'),
+        initialFocus: '#md-name',
+        bodyHTML: `<div class="field"><label for="md-name">${esc(t('files.colName'))}</label><input class="input mono" id="md-name" name="name" placeholder="new-folder" /></div>`,
+        onSubmit: async ({ form, setFieldError }) => {
+          const inp = form.querySelector('#md-name');
+          const name = inp.value.trim();
+          if (!name) {
+            setFieldError(inp, t('common.required'));
+            inp.focus();
+            return false;
+          }
+          const target = curDir ? `${curDir}/${name}` : name;
+          await keelAPI.fileMkdir({ root: curRoot, path: target });
+          toast(target, 'ok');
+          await renderDir();
         },
       });
     });
 
     el.querySelector('#fm-new-file')?.addEventListener('click', () => {
-      openModal({
+      formModal({
         title: t('files.createFileTitle'),
         size: 'sm',
-        bodyHTML: `<div class="field"><label for="mf-name">${esc(t('files.colName'))}</label><input class="input mono" id="mf-name" placeholder="notes.txt" /></div>`,
-        footerHTML: `<button type="button" class="btn btn-primary" id="mf-ok">${esc(t('create'))}</button>`,
-        onMount: (root, close) => {
-          root.querySelector('#mf-ok')?.addEventListener('click', (e) =>
-            withBusy(e.currentTarget, async () => {
-              const name = root.querySelector('#mf-name').value.trim();
-              if (!name) return;
-              const target = curDir ? `${curDir}/${name}` : name;
-              try { await keelAPI.fileSave({ root: curRoot, path: target, content: '' }); close(); await renderDir(); await openFile(target); }
-              catch (err) { toast(err.message, 'error'); }
-            })
-          );
+        submitLabel: t('common.create'),
+        initialFocus: '#mf-name',
+        bodyHTML: `<div class="field"><label for="mf-name">${esc(t('files.colName'))}</label><input class="input mono" id="mf-name" name="name" placeholder="notes.txt" /></div>`,
+        onSubmit: async ({ form, setFieldError }) => {
+          const inp = form.querySelector('#mf-name');
+          const name = inp.value.trim();
+          if (!name) {
+            setFieldError(inp, t('common.required'));
+            inp.focus();
+            return false;
+          }
+          const target = curDir ? `${curDir}/${name}` : name;
+          await keelAPI.fileSave({ root: curRoot, path: target, content: '' });
+          await renderDir();
+          await openFile(target);
         },
       });
     });
@@ -711,6 +775,7 @@ export async function mount(el, ctx) {
       if (!q) return renderDir();
       try {
         const hits = asArray(await keelAPI.fileSearch(curRoot, q, curDir, ctx.scope.signal));
+        if (ctx.scope.signal.aborted) return;
         const tbody = el.querySelector('#fm-tbody');
         if (!tbody) return;
         inSearchMode = true;
@@ -727,14 +792,21 @@ export async function mount(el, ctx) {
   const openFile = async (filePath) => {
     const ed = el.querySelector('#fm-editor');
     if (!ed) return;
+    if (editorOverflow?.destroy) {
+      editorOverflow.destroy();
+      editorOverflow = null;
+    }
+    ed.innerHTML = `<div class="card"><div class="card-body"><div class="subtle text-sm">${esc(t('common.loading'))}</div></div></div>`;
     try {
       const f = await keelAPI.fileContent(curRoot, filePath, ctx.scope.signal);
+      if (ctx.scope.signal.aborted) return;
       activeFile = { path: f.path || filePath, sha256: f.sha256 || '', content: f.content || '', dirty: false };
+      syncActiveRowHighlight();
       const dlURL = keelAPI.fileDownloadURL(curRoot, activeFile.path);
       const dlName = String(activeFile.path).split('/').pop() || 'download';
       const isArc = isArchiveFilename(activeFile.path);
       if (f.binary) {
-        ed.innerHTML = `<div class="card"><div class="card-body stack-v"><div class="row-between"><strong class="mono">${esc(activeFile.path)}</strong><div class="row gap-xs">${isArc ? `<button type="button" class="btn btn-sm btn-primary" id="fm-ed-ext">${esc(t('filesExtract'))}</button>` : ''}<button type="button" class="btn btn-sm" id="fm-ed-chmod">${esc(t('files.chmodBtn'))}</button><button type="button" class="btn btn-sm" id="fm-dl-btn">${icon('download', 13)}<span>${esc(t('download'))}</span></button></div></div><div class="badge warn">${esc(t('filesBinaryWarn'))}</div></div></div>`;
+        ed.innerHTML = `<div class="card"><div class="card-body stack-v"><div class="row-between"><strong class="mono">${esc(activeFile.path)}</strong><div class="action-group">${isArc ? `<button type="button" class="btn btn-sm btn-primary" id="fm-ed-ext">${esc(t('filesExtract'))}</button>` : ''}<button type="button" class="btn btn-sm" id="fm-ed-chmod">${esc(t('files.chmodBtn'))}</button><button type="button" class="btn btn-sm" id="fm-dl-btn">${icon('download', 13)}<span>${esc(t('download'))}</span></button></div></div><div class="badge warn">${esc(t('filesBinaryWarn'))}</div></div></div>`;
         ed.querySelector('#fm-ed-ext')?.addEventListener('click', () => openExtractModal(activeFile.path));
         ed.querySelector('#fm-ed-chmod')?.addEventListener('click', () => openStatChmodModal(activeFile.path));
         ed.querySelector('#fm-dl-btn')?.addEventListener('click', (e) => withBusy(e.currentTarget, () => apiDownload(dlURL, dlName).catch((err) => toast(err.message, 'error'))));
@@ -742,15 +814,11 @@ export async function mount(el, ctx) {
       }
       ed.innerHTML = `<div class="card"><div class="card-body stack-v">
         <div class="row-between">
-          <div class="row gap-xs"><strong class="mono text-sm">${esc(activeFile.path)}</strong><span class="badge mono text-xs">${esc(activeFile.sha256.slice(0, 10))}</span><span class="badge warn" id="fm-dirty" hidden>●</span></div>
-          <div class="row gap-xs">
-            ${isArc ? `<button type="button" class="btn btn-sm" id="fm-ed-ext">${esc(t('filesExtract'))}</button>` : ''}
-            <button type="button" class="btn btn-sm btn-ghost" id="fm-ed-chmod" title="${esc(t('files.chmodBtn'))}">${esc(t('files.chmodBtn'))}</button>
-            <button type="button" class="btn btn-sm btn-ghost" id="fm-dl-btn" aria-label="${esc(t('download'))}" title="${esc(t('download'))}">${icon('download', 13)}</button>
-            <button type="button" class="btn btn-sm" id="fm-rename">${esc(t('files.renameBtn'))}</button>
-            <button type="button" class="btn btn-sm btn-danger" id="fm-del">${esc(t('delete'))}</button>
+          <div class="row gap-xs"><strong class="mono text-sm">${esc(activeFile.path)}</strong><span class="badge mono text-xs" id="fm-sha">${esc(activeFile.sha256.slice(0, 10))}</span><span class="badge warn" id="fm-dirty" hidden>●</span></div>
+          <div class="action-group">
             <button type="button" class="btn btn-sm" id="fm-prev">${esc(t('files.previewDiffBtn'))}</button>
             <button type="button" class="btn btn-sm btn-primary" id="fm-save"${f.readonly ? ' disabled' : ''}>${esc(t('files.saveBtn'))}</button>
+            <span id="fm-ed-more"></span>
           </div>
         </div>
         <textarea class="textarea ta-lg mono" id="fm-ta"${f.readonly ? ' readonly' : ''}>${esc(activeFile.content)}</textarea>
@@ -760,6 +828,7 @@ export async function mount(el, ctx) {
 
       const ta = ed.querySelector('#fm-ta');
       const dirtyBadge = ed.querySelector('#fm-dirty');
+      const shaBadge = ed.querySelector('#fm-sha');
       const saveBtn = ed.querySelector('#fm-save');
       const doSave = async () => {
         if (!ta || f.readonly) return;
@@ -769,13 +838,75 @@ export async function mount(el, ctx) {
           activeFile.sha256 = res?.sha256 || activeFile.sha256;
           activeFile.dirty = false;
           dirtyBadge.hidden = true;
+          if (shaBadge) shaBadge.textContent = activeFile.sha256.slice(0, 10);
           toast(t('files.saved'), 'ok');
         } catch (err) { toast(err.message, 'error'); }
       };
 
-      ed.querySelector('#fm-ed-ext')?.addEventListener('click', () => openExtractModal(activeFile.path));
-      ed.querySelector('#fm-ed-chmod')?.addEventListener('click', () => openStatChmodModal(activeFile.path));
-      ed.querySelector('#fm-dl-btn')?.addEventListener('click', (e) => withBusy(e.currentTarget, () => apiDownload(dlURL, dlName).catch((err) => toast(err.message, 'error'))));
+      const moreItems = [
+        {
+          icon: 'download',
+          label: t('download'),
+          onClick: () => apiDownload(dlURL, dlName).catch((err) => toast(err.message, 'error')),
+        },
+        {
+          icon: 'copy',
+          label: t('files.copyPath'),
+          onClick: async () => {
+            try {
+              await copyText(activeFile.path);
+              toast(t('common.copied'), 'ok');
+            } catch (err) {
+              toast(err.message, 'error');
+            }
+          },
+        },
+        {
+          icon: 'lock',
+          label: t('files.chmodBtn'),
+          onClick: () => openStatChmodModal(activeFile.path),
+        },
+        {
+          icon: 'edit',
+          label: t('files.renameBtn'),
+          onClick: () => openRenameModal(activeFile.path),
+        },
+      ];
+      if (isArc) {
+        moreItems.push({
+          icon: 'files',
+          label: t('filesExtract'),
+          onClick: () => openExtractModal(activeFile.path),
+        });
+      }
+      moreItems.push(
+        { divider: true },
+        {
+          icon: 'trash',
+          label: t('delete'),
+          danger: true,
+          onClick: async () => {
+            const ok = await confirmDialog({
+              title: t('files.deleteConfirm', { name: activeFile.path }),
+              message: t('confirmDeleteReversible'),
+              danger: true,
+            });
+            if (!ok) return;
+            try {
+              await keelAPI.fileDelete(curRoot, activeFile.path);
+              toast(t('common.deleted'), 'ok');
+              activeFile = null;
+              await renderDir();
+            } catch (err) { toast(err.message, 'error'); }
+          },
+        }
+      );
+      const moreSlot = ed.querySelector('#fm-ed-more');
+      if (moreSlot) {
+        editorOverflow = createOverflowMenu(moreItems, { label: t('common.moreActions') });
+        moreSlot.replaceChildren(editorOverflow);
+      }
+
       ta?.addEventListener('input', () => {
         activeFile.dirty = ta.value !== activeFile.content;
         dirtyBadge.hidden = !activeFile.dirty;
@@ -805,30 +936,12 @@ export async function mount(el, ctx) {
         })
       );
       saveBtn?.addEventListener('click', (e) => withBusy(e.currentTarget, doSave));
-      ed.querySelector('#fm-rename')?.addEventListener('click', () => {
-        openModal({
-          title: t('files.renameTitle'),
-          size: 'sm',
-          bodyHTML: `<div class="field"><label for="fr-to">${esc(t('files.newName'))}</label><input class="input mono" id="fr-to" value="${esc(activeFile.path)}" /></div>`,
-          footerHTML: `<button type="button" class="btn btn-primary" id="fr-go">${esc(t('save'))}</button>`,
-          onMount: (root, close) => {
-            root.querySelector('#fr-go')?.addEventListener('click', (e) =>
-              withBusy(e.currentTarget, async () => {
-                const to = root.querySelector('#fr-to').value.trim();
-                try { await keelAPI.fileRename({ root: curRoot, from: activeFile.path, to }); toast(to, 'ok'); close(); activeFile = null; await renderDir(); }
-                catch (err) { toast(err.message, 'error'); }
-              })
-            );
-          },
-        });
-      });
-      ed.querySelector('#fm-del')?.addEventListener('click', async () => {
-        const ok = await confirmDialog({ title: t('files.deleteConfirm', { name: activeFile.path }), message: t('confirmDeleteReversible'), danger: true });
-        if (!ok) return;
-        try { await keelAPI.fileDelete(curRoot, activeFile.path); toast(t('common.deleted'), 'ok'); activeFile = null; await renderDir(); }
-        catch (err) { toast(err.message, 'error'); }
-      });
-    } catch (err) { toast(err.message, 'error'); }
+    } catch (err) {
+      if (ctx.scope.signal.aborted) return;
+      ed.innerHTML = errorCard({ message: err.message, code: err.code || 'ERROR', retryLabel: t('common.retry') });
+      ed.querySelector('[data-retry-view]')?.addEventListener('click', () => openFile(filePath));
+      toast(err.message, 'error');
+    }
   };
 
   await renderDir();

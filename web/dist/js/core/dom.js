@@ -136,8 +136,79 @@ export function platformShortcut(key = 'K') {
   return isApple ? `\u2318${key}` : `Ctrl ${key}`;
 }
 
-// === Toast Queue (deduplicated, capped at 4, manual close button, sticky/8s errors) ===
+// === Reduced-motion aware exit choreography (safe in headless / Node tests) ===
+const pendingHideMap = new WeakMap();
+
+export function prefersReducedMotion() {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return true;
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+}
+
+export function cancelAnimatedHide(node) {
+  if (!node) return;
+  const pending = pendingHideMap.get(node);
+  if (pending) {
+    pending.cancel();
+    pendingHideMap.delete(node);
+  }
+}
+
+export function animateHide(node, { cls = 'is-closing', fallbackMs = 180, remove = false, onDone = null } = {}) {
+  if (!node) {
+    if (typeof onDone === 'function') onDone();
+    return;
+  }
+  cancelAnimatedHide(node);
+  const finish = () => {
+    pendingHideMap.delete(node);
+    node.classList?.remove(cls);
+    if (remove) node.remove?.();
+    else node.hidden = true;
+    if (typeof onDone === 'function') onDone();
+  };
+  if (prefersReducedMotion() || typeof node.addEventListener !== 'function' || !node.isConnected) {
+    finish();
+    return;
+  }
+  let done = false;
+  let timer = null;
+  const onAnimEnd = (e) => {
+    if (e && e.target !== node && !node.contains?.(e.target)) return;
+    complete();
+  };
+  const complete = () => {
+    if (done) return;
+    done = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    node.removeEventListener('animationend', onAnimEnd);
+    finish();
+  };
+  const cancel = () => {
+    if (done) return;
+    done = true;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    node.removeEventListener('animationend', onAnimEnd);
+    node.classList?.remove(cls);
+  };
+  pendingHideMap.set(node, { cancel });
+  node.classList?.add(cls);
+  node.addEventListener('animationend', onAnimEnd);
+  timer = setTimeout(complete, Math.max(20, Number(fallbackMs) || 180));
+}
+
+// === Toast Queue (deduplicated, capped at 4, manual close button, sticky/8s errors, smooth exit) ===
 const recentToasts = new Map();
+const toastCleanups = new WeakMap();
 const MAX_TOASTS = 4;
 
 export function dismissibleToast(message, kind = 'ok', opts = {}) {
@@ -165,7 +236,10 @@ export function dismissibleToast(message, kind = 'ok', opts = {}) {
   }
 
   while (root.children.length >= MAX_TOASTS) {
-    root.firstElementChild?.remove();
+    const oldest = root.firstElementChild;
+    const evict = oldest ? toastCleanups.get(oldest) : null;
+    if (typeof evict === 'function') evict();
+    else oldest?.remove();
   }
 
   const node = document.createElement('div');
@@ -179,16 +253,29 @@ export function dismissibleToast(message, kind = 'ok', opts = {}) {
   node.appendChild(msgSpan);
 
   let timer = null;
+  let dismissed = false;
   const clearTimer = () => {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
   };
-  const dismiss = () => {
+  const dismissImmediate = () => {
+    if (dismissed) return;
+    dismissed = true;
     clearTimer();
+    cancelAnimatedHide(node);
+    toastCleanups.delete(node);
     node.remove();
   };
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    clearTimer();
+    toastCleanups.delete(node);
+    animateHide(node, { cls: 'is-leaving', fallbackMs: 180, remove: true });
+  };
+  toastCleanups.set(node, dismissImmediate);
 
   if (action && action.label && typeof action.onClick === 'function') {
     const actBtn = document.createElement('button');
@@ -216,6 +303,7 @@ export function dismissibleToast(message, kind = 'ok', opts = {}) {
     timer = setTimeout(dismiss, duration);
     node.addEventListener('mouseenter', clearTimer);
     node.addEventListener('mouseleave', () => {
+      if (dismissed) return;
       clearTimer();
       timer = setTimeout(dismiss, leaveDelay);
     });
@@ -341,7 +429,9 @@ export function hasUnsavedChanges() {
 }
 
 export function useUnsavedGuard(isDirtyFn) {
+  let active = true;
   const check = () => {
+    if (!active) return false;
     try {
       return Boolean(typeof isDirtyFn === 'function' && isDirtyFn());
     } catch {
@@ -358,12 +448,19 @@ export function useUnsavedGuard(isDirtyFn) {
     window.addEventListener('beforeunload', onBeforeUnload);
   }
   const cleanup = () => {
+    if (!active) return;
+    active = false;
     unsavedGuards.delete(check);
     if (typeof window !== 'undefined') {
       window.removeEventListener('beforeunload', onBeforeUnload);
     }
   };
-  return { check, cleanup, dispose: cleanup };
+  // Callable cleanup function with .check / .cleanup / .dispose methods so both call styles work cleanly.
+  const guard = () => cleanup();
+  guard.check = check;
+  guard.cleanup = cleanup;
+  guard.dispose = cleanup;
+  return guard;
 }
 
 // === Inline form field error helper ===
@@ -411,7 +508,7 @@ export function setFieldError(fieldEl, message = '') {
   return errEl;
 }
 
-// === Client-side sortable table helper (activates th.sortable) ===
+// === Client-side sortable table helper (activates th.sortable / th.is-sortable) ===
 function parseComparable(val, sortType) {
   if (val === null || val === undefined || val === '') return null;
   if (sortType === 'number') {
@@ -435,12 +532,13 @@ export function bindTableSort(tableEl, initialRows, renderRows, { initialKey = '
   let sortDir = initialDir === 'desc' ? 'desc' : 'asc';
   let sortType = '';
 
-  const headers = [...tableEl.querySelectorAll('th.sortable')];
+  const headers = [...tableEl.querySelectorAll('th.sortable, th.is-sortable')];
 
   const updateIndicators = () => {
     for (const th of headers) {
       const k = th.dataset.sort || th.dataset.sortKey || '';
       const active = Boolean(sortKey && k === sortKey);
+      th.classList.add('is-sortable');
       th.classList.toggle('sort-asc', active && sortDir === 'asc');
       th.classList.toggle('sort-desc', active && sortDir === 'desc');
       th.setAttribute('aria-sort', active ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
@@ -471,6 +569,7 @@ export function bindTableSort(tableEl, initialRows, renderRows, { initialKey = '
   for (const th of headers) {
     const k = th.dataset.sort || th.dataset.sortKey || '';
     if (!k) continue;
+    th.classList.add('is-sortable');
     th.setAttribute('tabindex', '0');
     th.setAttribute('role', 'button');
     const trigger = () => {
@@ -519,7 +618,7 @@ export function bindTableSort(tableEl, initialRows, renderRows, { initialKey = '
   };
 }
 
-// === Stacking Modal & Slide-Over Drawer Manager with Focus Trap & ARIA ===
+// === Stacking Modal & Slide-Over Drawer Manager with Focus Trap, ARIA & Graceful Exit ===
 const overlayStack = [];
 const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
@@ -539,7 +638,7 @@ function isVisibleFocusable(node) {
 
 function handleOverlayHashChange() {
   if (overlayStack.length > 0) {
-    closeAllOverlays({ restoreFocus: false });
+    closeAllOverlays({ restoreFocus: false, immediate: true });
   }
 }
 
@@ -591,12 +690,11 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
   const entry = {
     backdrop,
     dialog,
-    close({ restoreFocus = true } = {}) {
+    close({ restoreFocus = true, immediate = false } = {}) {
       if (closed) return;
       closed = true;
       const idx = overlayStack.indexOf(entry);
       if (idx >= 0) overlayStack.splice(idx, 1);
-      backdrop.remove();
       if (overlayStack.length === 0) {
         document.body.classList.remove('has-overlay');
         document.removeEventListener('keydown', handleGlobalOverlayKey, true);
@@ -608,6 +706,13 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
       if (restoreFocus && prevFocus && typeof prevFocus.focus === 'function') {
         try { prevFocus.focus(); } catch { /* ignore detached focus target */ }
       }
+      if (immediate || prefersReducedMotion() || !backdrop.isConnected) {
+        backdrop.remove();
+        return;
+      }
+      backdrop.setAttribute('aria-hidden', 'true');
+      dialog?.classList.add('is-closing');
+      animateHide(backdrop, { cls: 'is-closing', fallbackMs: 180, remove: true });
     },
   };
 
@@ -633,7 +738,7 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
   if (target && typeof target.focus === 'function') {
     target.focus();
   }
-  return () => entry.close();
+  return (opts) => entry.close(opts);
 }
 
 export function openModal(opts) {
@@ -653,10 +758,10 @@ export function closeTopOverlay(opts) {
   if (overlayStack.length > 0) overlayStack[overlayStack.length - 1].close(opts);
 }
 
-export function closeAllOverlays(opts = { restoreFocus: false }) {
+export function closeAllOverlays(opts = { restoreFocus: false, immediate: true }) {
   const snapshot = [...overlayStack].reverse();
   for (const entry of snapshot) {
-    entry.close(opts);
+    entry.close({ immediate: true, ...opts });
   }
 }
 
@@ -778,6 +883,7 @@ export function confirmDialog({
     openModal({
       title: title || labels.confirm,
       size: 'sm',
+      initialFocus: needInput ? `#${inputID}` : (danger ? '[data-cfm="no"]' : '[data-cfm="yes"]'),
       bodyHTML,
       footerHTML,
       onClose: () => finish(false),
@@ -788,6 +894,13 @@ export function confirmDialog({
           const inp = root.querySelector(`#${inputID}`);
           inp?.addEventListener('input', () => {
             yesBtn.disabled = inp.value.trim() !== requireText;
+          });
+          inp?.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && inp.value.trim() === requireText) {
+              e.preventDefault();
+              finish(true);
+              close();
+            }
           });
         }
         noBtn?.addEventListener('click', () => { finish(false); close(); });

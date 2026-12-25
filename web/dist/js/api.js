@@ -8,6 +8,10 @@ export function setCSRF(token) {
   csrfToken = token || '';
 }
 
+export function getCSRF() {
+  return csrfToken;
+}
+
 export function setUnauthorizedHandler(fn) {
   onUnauthorized = typeof fn === 'function' ? fn : null;
 }
@@ -76,7 +80,92 @@ export async function apiWithMeta(path, options = {}) {
 }
 
 export async function apiUpload(path, formData, options = {}) {
-  return api(path, { ...options, method: 'POST', body: formData });
+  const { onProgress, signal, headers = {}, skipAuthHook = false } = options || {};
+  if (typeof onProgress !== 'function' || typeof XMLHttpRequest === 'undefined') {
+    return api(path, { ...options, method: 'POST', body: formData });
+  }
+  return new Promise((resolve, reject) => {
+    const makeAbortError = () => {
+      const err = new Error('aborted');
+      err.name = 'AbortError';
+      err.code = 'aborted';
+      return err;
+    };
+    if (signal?.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', path, true);
+    xhr.withCredentials = true;
+    if (csrfToken) {
+      xhr.setRequestHeader('X-Keel-CSRF', csrfToken);
+    }
+    for (const [k, v] of Object.entries(headers || {})) {
+      if (v !== undefined && v !== null) xhr.setRequestHeader(k, String(v));
+    }
+
+    const onAbort = () => xhr.abort();
+    const cleanup = () => {
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (xhr.upload && typeof xhr.upload.addEventListener === 'function') {
+      xhr.upload.addEventListener('progress', (e) => {
+        if (e.lengthComputable && e.total > 0) {
+          onProgress(Math.round((e.loaded / e.total) * 100), e.loaded, e.total);
+        }
+      });
+    }
+
+    xhr.addEventListener('load', () => {
+      cleanup();
+      if (xhr.status === 401 && !skipAuthHook && onUnauthorized) {
+        onUnauthorized();
+      }
+      let payload = null;
+      try {
+        payload = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        payload = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (payload && payload.ok === false) {
+          const err = new Error(payload?.error?.message || `HTTP ${xhr.status}`);
+          err.status = xhr.status;
+          err.code = payload?.error?.code || 'http_error';
+          reject(err);
+          return;
+        }
+        resolve(payload && Object.prototype.hasOwnProperty.call(payload, 'data') ? payload.data : payload);
+        return;
+      }
+      const err = new Error(payload?.error?.message || `HTTP ${xhr.status}`);
+      err.status = xhr.status;
+      err.code = payload?.error?.code || 'http_error';
+      reject(err);
+    });
+
+    xhr.addEventListener('error', () => {
+      cleanup();
+      const err = new Error('network error');
+      err.code = 'network_error';
+      reject(err);
+    });
+
+    xhr.addEventListener('abort', () => {
+      cleanup();
+      reject(makeAbortError());
+    });
+
+    xhr.send(formData);
+  });
 }
 
 function parseDownloadFilename(disp, fallbackFilename) {
@@ -260,7 +349,7 @@ export const keelAPI = {
   fileChmod: (body) => api('/api/v1/files/chmod', { method: 'POST', body }),
   fileDelete: (root, path) => api(`/api/v1/files${buildQuery({ root, path })}`, { method: 'DELETE' }),
   fileSearch: (root, q, path = '', s) => api(`/api/v1/files/search${buildQuery({ root, q, path })}`, { signal: s }),
-  fileUpload: (formData) => apiUpload('/api/v1/files/upload', formData),
+  fileUpload: (formData, options) => apiUpload('/api/v1/files/upload', formData, options),
   fileDownloadURL: (root, path) => `/api/v1/files/download${buildQuery({ root, path })}`,
   fileBatch: (body) => api('/api/v1/files/batch', { method: 'POST', body }),
   fileTrash: (root, s) => api(`/api/v1/files/trash${buildQuery({ root })}`, { signal: s }),

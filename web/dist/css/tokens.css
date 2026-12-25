@@ -1,4 +1,4 @@
-/* Keel v1.3.0 Design Tokens — Minimalist Zinc + Crisp Teal (WCAG AA) */
+/* Keel Design Tokens — Minimalist Zinc + Crisp Teal (WCAG AA+) */
 /* Strict CSP: zero external fonts/CDNs, zero inline styles required. */
 
 :root {
@@ -8,44 +8,57 @@
   --bg: #f5f6f8;
   --surface: #ffffff;
   --surface-2: #eff1f4;
-  --surface-3: #e2e5ea;
+  --surface-3: #e4e7ec;
   --surface-elevated: #ffffff;
+  --surface-active: #ffffff;
   --scrim: rgba(15, 23, 42, 0.44);
 
   /* Hairline Borders */
-  --border: rgba(15, 23, 42, 0.07);
-  --border-strong: rgba(15, 23, 42, 0.13);
+  --border: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.14);
   --border-focus: #0f766e;
 
-  /* Typography Contrast (>= 4.5:1 on --surface, --surface-2, and --surface-3) */
+  /* Typography Contrast (>= 5.3:1 on --surface, --surface-2, and --surface-3) */
   --text: #09090b;
   --text-muted: #52525b;
-  --text-subtle: #63636e;
+  --text-subtle: #5c5c66;
 
-  /* Brand Accent (Crisp Teal — WCAG AA 5.47:1 with white text) */
-  --accent: #0f766e;
-  --accent-text: #115e59;
-  --accent-hover: #115e59;
-  --accent-soft: rgba(15, 118, 110, 0.10);
+  /* Brand Accent (Crisp Teal — WCAG AA+ 6.35:1 normal / 8.53:1 hover with white text) */
+  --accent: #0e6b64;
+  --accent-text: #0d5c56;
+  --accent-hover: #0b5650;
+  --accent-soft: rgba(14, 107, 100, 0.11);
+  --accent-border: rgba(14, 107, 100, 0.28);
   --accent-fg: #ffffff;
+  --accent-solid: #0e6b64;
+  --accent-solid-hover: #0b5650;
+  --accent-solid-border: #0e6b64;
+  --accent-solid-fg: #ffffff;
+  --focus-ring: 0 0 0 3px var(--accent-soft);
   --btn-primary-spinner-track: rgba(255, 255, 255, 0.35);
-  --shadow-accent: 0 1px 2px rgba(15, 118, 110, 0.25);
-  --shadow-accent-hover: 0 3px 8px rgba(15, 118, 110, 0.30);
+  --shadow-accent: 0 1px 2px rgba(14, 107, 100, 0.24);
+  --shadow-accent-hover: 0 3px 8px rgba(14, 107, 100, 0.28);
 
   /* Semantic Status Colors (WCAG AA foreground contrast) */
   --ok: #047857;
   --ok-soft: rgba(4, 120, 87, 0.10);
+  --ok-border: rgba(4, 120, 87, 0.24);
   --warn: #92400e;
   --warn-soft: rgba(146, 64, 14, 0.11);
+  --warn-border: rgba(146, 64, 14, 0.28);
   --danger: #b91c1c;
   --danger-solid: #b91c1c;
   --danger-solid-hover: #991b1b;
   --danger-fg: #ffffff;
   --danger-soft: rgba(185, 28, 28, 0.10);
-  --danger-border: rgba(185, 28, 28, 0.35);
+  --danger-border: rgba(185, 28, 28, 0.32);
   --danger-track: rgba(185, 28, 28, 0.16);
   --info: #1d4ed8;
   --info-soft: rgba(29, 78, 216, 0.10);
+  --info-border: rgba(29, 78, 216, 0.24);
+
+  /* Skeleton Shimmer */
+  --shimmer-highlight: rgba(255, 255, 255, 0.68);
 
   /* Diff Viewer */
   --diff-add-bg: rgba(16, 185, 129, 0.11);
@@ -97,6 +110,7 @@
   --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
   --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 14px -4px rgba(15, 23, 42, 0.06);
   --shadow-card-hover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 12px 24px -8px rgba(15, 23, 42, 0.10);
+  --shadow-popover: 0 10px 30px -6px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
   --shadow-md: 0 10px 28px -6px rgba(15, 23, 42, 0.12);
   --shadow-lg: 0 24px 56px -12px rgba(15, 23, 42, 0.20);
 
@@ -119,10 +133,15 @@
   --radius-lg: 16px;
   --radius-pill: 999px;
 
-  /* Motion */
-  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --dur-fast: 120ms;
-  --dur-base: 180ms;
+  /* Harmonious Motion Tokens (GPU-composited transform & opacity only) */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease: var(--ease-out);
+  --dur-micro: 100ms;
+  --dur-fast: 150ms;
+  --dur-base: 220ms;
+  --dur-slow: 300ms;
 
   /* Z-index Scale */
   --z-topbar: 20;
@@ -153,44 +172,57 @@
   --bg: #0a0b0e;
   --surface: #13151a;
   --surface-2: #1a1d24;
-  --surface-3: #252932;
-  --surface-elevated: #171a21;
+  --surface-3: #262b36;
+  --surface-elevated: #1c2029;
+  --surface-active: #262b36;
   --scrim: rgba(0, 0, 0, 0.66);
 
   /* Hairline Borders */
-  --border: rgba(255, 255, 255, 0.08);
+  --border: rgba(255, 255, 255, 0.085);
   --border-strong: rgba(255, 255, 255, 0.16);
   --border-focus: #14b8a6;
 
-  /* Typography Contrast (>= 5.7:1 on --surface-3) */
+  /* Typography Contrast (>= 5.8:1 on --surface-3 and --surface-elevated) */
   --text: #f4f4f5;
   --text-muted: #d4d4d8;
-  --text-subtle: #9ca3af;
+  --text-subtle: #a1a7b3;
 
-  /* Brand Accent (Crisp Teal — dark tuned) */
+  /* Brand Accent (Crisp Teal — bright indicator accent + rich 7.21:1 solid CTA with white text) */
   --accent: #14b8a6;
   --accent-text: #2dd4bf;
   --accent-hover: #2dd4bf;
-  --accent-soft: rgba(20, 184, 166, 0.14);
-  --accent-fg: #04201c;
-  --btn-primary-spinner-track: rgba(4, 32, 28, 0.30);
-  --shadow-accent: 0 1px 2px rgba(20, 184, 166, 0.25);
-  --shadow-accent-hover: 0 3px 10px rgba(20, 184, 166, 0.35);
+  --accent-soft: rgba(20, 184, 166, 0.16);
+  --accent-border: rgba(20, 184, 166, 0.34);
+  --accent-fg: #031a17;
+  --accent-solid: #0c625b;
+  --accent-solid-hover: #0e6f68;
+  --accent-solid-border: rgba(45, 212, 191, 0.36);
+  --accent-solid-fg: #ffffff;
+  --focus-ring: 0 0 0 3px var(--accent-soft);
+  --btn-primary-spinner-track: rgba(255, 255, 255, 0.32);
+  --shadow-accent: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --shadow-accent-hover: 0 3px 10px rgba(20, 184, 166, 0.24);
 
-  /* Semantic Status Colors (solid danger keeps 4.83:1 with #fff; text tokens stay bright) */
+  /* Semantic Status Colors (solid danger keeps 6.47:1 with #fff; text tokens stay bright) */
   --ok: #34d399;
   --ok-soft: rgba(52, 211, 153, 0.13);
+  --ok-border: rgba(52, 211, 153, 0.28);
   --warn: #fbbf24;
   --warn-soft: rgba(251, 191, 36, 0.14);
+  --warn-border: rgba(251, 191, 36, 0.30);
   --danger: #f87171;
-  --danger-solid: #dc2626;
-  --danger-solid-hover: #b91c1c;
+  --danger-solid: #b91c1c;
+  --danger-solid-hover: #991b1b;
   --danger-fg: #ffffff;
   --danger-soft: rgba(248, 113, 113, 0.14);
-  --danger-border: rgba(248, 113, 113, 0.45);
+  --danger-border: rgba(248, 113, 113, 0.42);
   --danger-track: rgba(248, 113, 113, 0.20);
   --info: #60a5fa;
   --info-soft: rgba(96, 165, 250, 0.13);
+  --info-border: rgba(96, 165, 250, 0.28);
+
+  /* Skeleton Shimmer */
+  --shimmer-highlight: rgba(255, 255, 255, 0.065);
 
   /* Diff Viewer */
   --diff-add-bg: rgba(52, 211, 153, 0.12);
@@ -214,6 +246,7 @@
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.50);
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.42), 0 6px 18px -6px rgba(0, 0, 0, 0.52);
   --shadow-card-hover: 0 4px 12px rgba(0, 0, 0, 0.50), 0 14px 28px -8px rgba(0, 0, 0, 0.62);
+  --shadow-popover: 0 16px 36px -4px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
   --shadow-md: 0 12px 32px rgba(0, 0, 0, 0.58);
   --shadow-lg: 0 28px 64px rgba(0, 0, 0, 0.72);
 }

@@ -21,6 +21,9 @@ import {
   withBusy,
   formatCountdown,
   bindCopyHandlers,
+  animateHide,
+  cancelAnimatedHide,
+  prefersReducedMotion,
 } from './core/dom.js';
 import { setDiffLabels, bindDiffControls } from './core/diff.js';
 import { keelLogo, errorCard, skeletonView } from './core/widgets.js';
@@ -48,13 +51,14 @@ const VIEW_LOADERS = {
 const CHORD_ROUTES = {
   o: 'overview',
   p: 'processes',
+  t: 'topology',
   l: 'logs',
   s: 'sites',
   c: 'containers',
   a: 'apps',
   d: 'databases',
   f: 'files',
-  t: 'terminal',
+  x: 'terminal',
   w: 'firewall',
   k: 'security',
   i: 'plans',
@@ -62,6 +66,15 @@ const CHORD_ROUTES = {
 };
 
 const NOTIF_POLL_MS = 25000;
+const SSE_BACKOFF_BASE_MS = 5000;
+const SSE_BACKOFF_MAX_MS = 60000;
+
+function safeStorageGet(k) {
+  try { return localStorage.getItem(k); } catch { return null; }
+}
+function safeStorageSet(k, v) {
+  try { localStorage.setItem(k, v); } catch { /* ignore */ }
+}
 
 function detectInitialLang() {
   const saved = safeStorageGet('keel_lang');
@@ -71,8 +84,33 @@ function detectInitialLang() {
   return navLang.toLowerCase().startsWith('zh') ? 'zh' : 'en';
 }
 
+function detectSystemTheme() {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    try {
+      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    } catch { /* ignore */ }
+  }
+  return 'light';
+}
+
+function detectInitialThemePref() {
+  const pref = safeStorageGet('keel_theme_pref');
+  if (pref === 'system' || pref === 'light' || pref === 'dark') return pref;
+  const legacy = safeStorageGet('keel_theme');
+  if (legacy === 'light' || legacy === 'dark') return legacy;
+  return 'system';
+}
+
+function resolveTheme(pref) {
+  if (pref === 'light' || pref === 'dark') return pref;
+  return detectSystemTheme();
+}
+
+const initialThemePref = detectInitialThemePref();
+
 const store = createStore({
-  theme: safeStorageGet('keel_theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
+  themePref: initialThemePref,
+  theme: resolveTheme(initialThemePref),
   lang: detectInitialLang(),
   sidebarCollapsed: safeStorageGet('keel_sidebar_collapsed') === '1',
   chartRange: safeStorageGet('keel_chart_range') || '1h',
@@ -86,6 +124,8 @@ const store = createStore({
 });
 
 let shellMounted = false;
+let backendOffline = false;
+let backendOfflineErr = null;
 let activeScope = null;
 let lastMountedView = '';
 let navGeneration = 0;
@@ -96,13 +136,6 @@ let notifTimer = null;
 let notifOpen = false;
 let chordPending = false;
 let chordTimer = null;
-
-function safeStorageGet(k) {
-  try { return localStorage.getItem(k); } catch { return null; }
-}
-function safeStorageSet(k, v) {
-  try { localStorage.setItem(k, v); } catch { /* ignore */ }
-}
 
 function t(key, params) {
   return createT(store.get('lang'))(key, params);
@@ -164,21 +197,40 @@ function syncLocale() {
   });
 }
 
-function applyTheme() {
-  const theme = store.get('theme');
-  document.documentElement.dataset.theme = theme;
-  safeStorageSet('keel_theme', theme);
+function applyTheme(nextPref = null) {
+  const pref = nextPref === 'system' || nextPref === 'light' || nextPref === 'dark'
+    ? nextPref
+    : (store.get('themePref') || 'system');
+  const resolved = resolveTheme(pref);
+  store.set({ themePref: pref, theme: resolved });
+  document.documentElement.dataset.theme = resolved;
+  safeStorageSet('keel_theme_pref', pref);
+  safeStorageSet('keel_theme', resolved);
   const btn = document.getElementById('btn-theme') || document.getElementById('auth-theme');
   if (btn) {
-    btn.innerHTML = icon(theme === 'dark' ? 'sun' : 'moon', 15);
+    btn.innerHTML = icon(resolved === 'dark' ? 'sun' : 'moon', 15);
     btn.setAttribute('aria-label', t('ariaToggleTheme'));
-    btn.title = t(theme === 'dark' ? 'toggleThemeLight' : 'toggleThemeDark');
+    btn.title = t(resolved === 'dark' ? 'toggleThemeLight' : 'toggleThemeDark');
+  }
+  if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent('keel:theme-change', { detail: { theme: resolved, pref } }));
   }
 }
 
 function toggleTheme() {
-  store.set({ theme: store.get('theme') === 'dark' ? 'light' : 'dark' });
-  applyTheme();
+  const next = store.get('theme') === 'dark' ? 'light' : 'dark';
+  applyTheme(next);
+}
+
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  try {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSysTheme = () => {
+      if (store.get('themePref') === 'system') applyTheme('system');
+    };
+    if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onSysTheme);
+    else if (typeof mq.addListener === 'function') mq.addListener(onSysTheme);
+  } catch { /* ignore */ }
 }
 
 let langSwitching = false;
@@ -186,7 +238,7 @@ function toggleLang() {
   if (langSwitching) return;
   langSwitching = true;
   try {
-    const savedAuth = !shellMounted
+    const savedAuth = !shellMounted && !backendOffline
       ? {
           user: document.getElementById('au-user')?.value,
           pass: document.getElementById('au-pass')?.value,
@@ -203,6 +255,8 @@ function toggleLang() {
     if (shellMounted) {
       updateShellText();
       loadActiveView({ skipSkeleton: true });
+    } else if (backendOffline) {
+      renderOfflineScreen(backendOfflineErr);
     } else {
       renderAuthScreen(savedAuth);
     }
@@ -212,11 +266,21 @@ function toggleLang() {
 }
 
 const router = createRouter({
-  shouldBlock: () => hasUnsavedChanges() && !window.confirm(t('common.discardLeave')),
+  shouldBlock: async () => {
+    if (!hasUnsavedChanges()) return false;
+    const discard = await confirmDialog({
+      title: t('common.unsavedChanges'),
+      message: t('common.discardLeave'),
+      confirmLabel: t('common.discardBtn'),
+      cancelLabel: t('cancel'),
+      danger: true,
+    });
+    return !discard;
+  },
   onChange: (next) => {
     store.set({ route: next });
     if (shellMounted) {
-      closeNotifPopover();
+      closeNotifPopover({ immediate: true });
       updateActiveNav();
       loadActiveView();
     }
@@ -225,8 +289,8 @@ const router = createRouter({
 
 function navigate(view, opts = {}) {
   closeMobileDrawer();
-  closeNotifPopover();
-  router.navigate(view, opts);
+  closeNotifPopover({ immediate: true });
+  return router.navigate(view, opts);
 }
 
 function closeMobileDrawer() {
@@ -244,12 +308,20 @@ function setConnStatus(ok) {
   dot.setAttribute('aria-label', label);
 }
 
-function closeNotifPopover() {
+function closeNotifPopover({ immediate = false } = {}) {
+  const wasOpen = notifOpen;
   notifOpen = false;
   const pop = document.getElementById('notif-popover');
   const btn = document.getElementById('btn-notif');
-  if (pop) pop.hidden = true;
   if (btn) btn.setAttribute('aria-expanded', 'false');
+  if (!pop) return;
+  if (immediate || !wasOpen) {
+    cancelAnimatedHide(pop);
+    pop.classList.remove('is-closing');
+    pop.hidden = true;
+  } else {
+    animateHide(pop, { cls: 'is-closing', fallbackMs: 140 });
+  }
 }
 
 function firingAlertsList() {
@@ -302,12 +374,11 @@ function renderNotifPopover() {
     ${items.length ? items.join('') : `<div class="subtle text-sm">${esc(t('common.noNotifications'))}</div>`}
   </div>`;
 
-  pop.querySelector('#notif-close')?.addEventListener('click', closeNotifPopover);
+  pop.querySelector('#notif-close')?.addEventListener('click', () => closeNotifPopover());
   pop.querySelectorAll('[data-notif-go]').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const [v, q] = String(btn.dataset.notifGo || '').split('?');
-      const params = q ? Object.fromEntries(new URLSearchParams(q)) : {};
-      navigate(v, { params });
+      const parsed = parseRoute(btn.dataset.notifGo || '#/overview');
+      navigate(parsed.view, { id: parsed.id, params: parsed.params });
     });
   });
 }
@@ -315,6 +386,8 @@ function renderNotifPopover() {
 let notifVisHandler = null;
 let eventsES = null;
 let eventsVisHandler = null;
+let eventsReconnectTimer = null;
+let eventsRetryAttempt = 0;
 let eventsConsecErrors = 0;
 let eventsLive = false;
 const EVENT_FALLBACK_THRESHOLD = 3;
@@ -341,6 +414,13 @@ function applyEventsState(payload) {
   if (notifOpen) renderNotifPopover();
 }
 
+function clearEventsReconnect() {
+  if (eventsReconnectTimer !== null) {
+    clearTimeout(eventsReconnectTimer);
+    eventsReconnectTimer = null;
+  }
+}
+
 function closeEventsSocket() {
   if (eventsES) {
     eventsES.close();
@@ -349,7 +429,24 @@ function closeEventsSocket() {
   eventsLive = false;
 }
 
+function scheduleEventsReconnect() {
+  clearEventsReconnect();
+  if (!store.get('auth')?.authenticated) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+  const base = Math.min(SSE_BACKOFF_MAX_MS, SSE_BACKOFF_BASE_MS * Math.pow(2, eventsRetryAttempt));
+  const jittered = Math.round(base * (0.85 + Math.random() * 0.3));
+  eventsRetryAttempt = Math.min(eventsRetryAttempt + 1, 6);
+  eventsReconnectTimer = setTimeout(() => {
+    eventsReconnectTimer = null;
+    if (!store.get('auth')?.authenticated) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    eventsConsecErrors = 0;
+    openEventsSocket();
+  }, jittered);
+}
+
 function openEventsSocket() {
+  clearEventsReconnect();
   closeEventsSocket();
   if (!store.get('auth')?.authenticated) return;
   if (typeof EventSource !== 'function') return;
@@ -357,16 +454,20 @@ function openEventsSocket() {
   try {
     const es = new EventSource('/api/v1/events');
     eventsES = es;
+    const markHealthy = () => {
+      eventsConsecErrors = 0;
+      eventsRetryAttempt = 0;
+      clearEventsReconnect();
+      eventsLive = true;
+    };
     es.onopen = () => {
       if (eventsES !== es) return;
-      eventsConsecErrors = 0;
-      eventsLive = true;
+      markHealthy();
       setConnStatus(true);
     };
     es.addEventListener('snapshot', (ev) => {
       if (eventsES !== es) return;
-      eventsConsecErrors = 0;
-      eventsLive = true;
+      markHealthy();
       try {
         const data = JSON.parse(ev.data);
         applyEventsState(data);
@@ -379,16 +480,14 @@ function openEventsSocket() {
     });
     es.addEventListener('state', (ev) => {
       if (eventsES !== es) return;
-      eventsConsecErrors = 0;
-      eventsLive = true;
+      markHealthy();
       try {
         applyEventsState(JSON.parse(ev.data));
       } catch { /* ignore malformed frame */ }
     });
     es.addEventListener('metric', (ev) => {
       if (eventsES !== es) return;
-      eventsConsecErrors = 0;
-      eventsLive = true;
+      markHealthy();
       try {
         const metric = JSON.parse(ev.data);
         for (const fn of [...liveMetricListeners]) {
@@ -406,16 +505,20 @@ function openEventsSocket() {
       eventsConsecErrors++;
       if (eventsConsecErrors >= EVENT_FALLBACK_THRESHOLD) {
         closeEventsSocket();
+        scheduleEventsReconnect();
       }
     };
   } catch {
     eventsLive = false;
+    scheduleEventsReconnect();
   }
 }
 
 function stopEventsStream() {
+  clearEventsReconnect();
   closeEventsSocket();
   eventsConsecErrors = 0;
+  eventsRetryAttempt = 0;
   if (eventsVisHandler && typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', eventsVisHandler);
     eventsVisHandler = null;
@@ -428,9 +531,11 @@ function startEventsStream() {
   if (typeof document !== 'undefined') {
     eventsVisHandler = () => {
       if (document.hidden) {
+        clearEventsReconnect();
         closeEventsSocket();
       } else {
         eventsConsecErrors = 0;
+        eventsRetryAttempt = 0;
         openEventsSocket();
       }
     };
@@ -475,8 +580,8 @@ setUnauthorizedHandler(() => {
   clearDeadmanTimer();
   stopEventsStream();
   stopNotifPoller();
-  closeNotifPopover();
-  closeAllOverlays({ restoreFocus: false });
+  closeNotifPopover({ immediate: true });
+  closeAllOverlays({ restoreFocus: false, immediate: true });
   disposeActiveView();
   lastMountedView = '';
   shellMounted = false;
@@ -557,7 +662,7 @@ function setDeadman(dm) {
 
   slot.querySelector('#dm-rollback')?.addEventListener('click', async (e) => {
     const btn = e.currentTarget;
-    const ok = await confirmDialog({ title: t('rollbackNow'), message: t('confirmDeleteIrreversible'), danger: true });
+    const ok = await confirmDialog({ title: t('rollbackNow'), message: t('fw.rollbackConfirm'), danger: true });
     if (!ok) return;
     withBusy(btn, async () => {
       try {
@@ -576,8 +681,45 @@ function setDeadman(dm) {
   updateNavBadges();
 }
 
+// === Backend Offline Boot State ===
+function renderOfflineScreen(err) {
+  backendOffline = true;
+  backendOfflineErr = err || null;
+  const app = document.getElementById('app');
+  if (!app) return;
+  app.className = 'auth-screen';
+  const detail = err?.message ? String(err.message) : '';
+  app.innerHTML = `<div class="auth-card boot-offline-card" role="alert">
+    <div class="auth-brand">
+      ${keelLogo(34)}
+      <div><h1>Keel</h1><div class="text-xs subtle">${esc(t('brandTag'))}</div></div>
+    </div>
+    <div class="auth-warning">${icon('alertTriangle', 15)}<span>${esc(t('backendOfflineTitle'))}</span></div>
+    <p class="auth-sub">${esc(t('backendOfflineDesc'))}</p>
+    ${detail ? `<pre class="code-block mb-md">${esc(detail)}</pre>` : ''}
+    <button type="button" class="btn btn-primary auth-submit" id="boot-retry">${icon('refresh', 14)}<span>${esc(t('retry'))}</span></button>
+    <div class="auth-foot">
+      <span>${esc(t('authFooter'))}</span>
+      <div class="row gap-xs">
+        <button type="button" class="btn btn-ghost btn-sm" id="auth-lang">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm" id="auth-theme" aria-label="${esc(t('ariaToggleTheme'))}">${icon(store.get('theme') === 'dark' ? 'sun' : 'moon', 15)}</button>
+      </div>
+    </div>
+  </div>`;
+
+  app.querySelector('#auth-lang')?.addEventListener('click', toggleLang);
+  app.querySelector('#auth-theme')?.addEventListener('click', toggleTheme);
+  app.querySelector('#boot-retry')?.addEventListener('click', (e) =>
+    withBusy(e.currentTarget, async () => {
+      await checkAuthAndBoot();
+    })
+  );
+}
+
 // === Auth & First-Run Setup Screen ===
 function renderAuthScreen(saved = null) {
+  backendOffline = false;
+  backendOfflineErr = null;
   const auth = store.get('auth') || {};
   const isSetup = !auth.initialized;
   const app = document.getElementById('app');
@@ -697,6 +839,8 @@ function buildNavHTML() {
 }
 
 function mountShell() {
+  backendOffline = false;
+  backendOfflineErr = null;
   const app = document.getElementById('app');
   const collapsed = store.get('sidebarCollapsed');
   const shortcutLabel = platformShortcut('K');
@@ -710,7 +854,7 @@ function mountShell() {
           <div class="brand-name">Keel</div>
           <div class="brand-tag" id="brand-tag">${esc(t('brandTag'))}</div>
         </div>
-        <button type="button" class="btn btn-ghost btn-icon sm sidebar-collapse-btn" id="btn-collapse" title="${esc(t(collapsed ? 'expandSidebar' : 'collapseSidebar'))}" aria-label="${esc(t(collapsed ? 'expandSidebar' : 'collapseSidebar'))}">${icon('sidebar', 14)}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm sidebar-collapse-btn" id="btn-collapse" aria-expanded="${collapsed ? 'false' : 'true'}" title="${esc(t(collapsed ? 'expandSidebar' : 'collapseSidebar'))}" aria-label="${esc(t(collapsed ? 'expandSidebar' : 'collapseSidebar'))}">${icon('sidebar', 14)}</button>
       </div>
       <nav class="nav" id="sidebar-nav">${buildNavHTML()}</nav>
       <div class="sidebar-foot">
@@ -723,7 +867,7 @@ function mountShell() {
         <button type="button" class="btn btn-ghost btn-icon sm menu-toggle" id="btn-menu" aria-label="${esc(t('ariaMenu'))}">${icon('menu', 18)}</button>
         <span class="topbar-brand-mini">${keelLogo(22)}</span>
         <div class="topbar-breadcrumb">
-          <h1 class="topbar-title" id="topbar-title">${esc(t('nav_' + store.get('route').view))}</h1>
+          <span class="topbar-title" id="topbar-title">${esc(t('nav_' + store.get('route').view))}</span>
           <span class="topbar-sub" id="topbar-sub"></span>
         </div>
         <div class="topbar-spacer"></div>
@@ -754,6 +898,7 @@ function mountShell() {
     const lbl = t(next ? 'expandSidebar' : 'collapseSidebar');
     e.currentTarget.title = lbl;
     e.currentTarget.setAttribute('aria-label', lbl);
+    e.currentTarget.setAttribute('aria-expanded', next ? 'false' : 'true');
   });
   app.querySelector('#sidebar-nav')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-nav]');
@@ -762,13 +907,19 @@ function mountShell() {
   app.querySelector('#btn-cmdk')?.addEventListener('click', openCommandPalette);
   app.querySelector('#btn-notif')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    notifOpen = !notifOpen;
     const pop = document.getElementById('notif-popover');
-    if (pop) {
-      pop.hidden = !notifOpen;
-      if (notifOpen) renderNotifPopover();
+    if (notifOpen) {
+      closeNotifPopover();
+      return;
     }
-    e.currentTarget.setAttribute('aria-expanded', notifOpen ? 'true' : 'false');
+    notifOpen = true;
+    if (pop) {
+      cancelAnimatedHide(pop);
+      pop.classList.remove('is-closing');
+      pop.hidden = false;
+      renderNotifPopover();
+    }
+    e.currentTarget.setAttribute('aria-expanded', 'true');
   });
   app.querySelector('#btn-lang')?.addEventListener('click', toggleLang);
   app.querySelector('#btn-theme')?.addEventListener('click', toggleTheme);
@@ -780,8 +931,8 @@ function mountShell() {
       clearDeadmanTimer();
       stopEventsStream();
       stopNotifPoller();
-      closeNotifPopover();
-      closeAllOverlays({ restoreFocus: false });
+      closeNotifPopover({ immediate: true });
+      closeAllOverlays({ restoreFocus: false, immediate: true });
       disposeActiveView();
       lastMountedView = '';
       setCSRF('');
@@ -821,9 +972,11 @@ function updateShellText() {
   if (logoutLbl) logoutLbl.textContent = t('logout');
   const colBtn = document.getElementById('btn-collapse');
   if (colBtn) {
-    const cLbl = t(store.get('sidebarCollapsed') ? 'expandSidebar' : 'collapseSidebar');
+    const collapsed = store.get('sidebarCollapsed');
+    const cLbl = t(collapsed ? 'expandSidebar' : 'collapseSidebar');
     colBtn.title = cLbl;
     colBtn.setAttribute('aria-label', cLbl);
+    colBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
   }
   setConnStatus(store.get('connOk'));
   if (notifOpen) renderNotifPopover();
@@ -897,16 +1050,26 @@ function updateNavBadges() {
   if (sub && store.get('version')) sub.textContent = `v${store.get('version')}`;
 }
 
+function playViewEnter(root) {
+  if (!root || prefersReducedMotion()) return;
+  root.classList.remove('view-enter');
+  void root.offsetWidth;
+  root.classList.add('view-enter');
+  root.addEventListener('animationend', () => root.classList.remove('view-enter'), { once: true });
+}
+
 async function loadActiveView({ skipSkeleton = false } = {}) {
   const root = document.getElementById('view-root');
   if (!root) return;
   const route = store.get('route');
   const myGen = ++navGeneration;
-  const showSkeleton = !skipSkeleton && lastMountedView !== route.view;
+  const isRouteSwitch = lastMountedView !== route.view;
+  const showSkeleton = !skipSkeleton && isRouteSwitch;
   disposeActiveView();
   activeScope = createViewScope();
   if (showSkeleton) {
-    root.innerHTML = skeletonView(route.view === 'overview' ? 'cards' : 'table');
+    const skelKind = route.view === 'overview' ? 'overview' : route.view === 'apps' ? 'grid' : 'table';
+    root.innerHTML = skeletonView(skelKind);
   }
 
   const ctx = {
@@ -917,6 +1080,7 @@ async function loadActiveView({ skipSkeleton = false } = {}) {
     navigate,
     refresh: () => loadActiveView({ skipSkeleton: true }),
     setDeadman,
+    setThemePref: (pref) => applyTheme(pref),
     updateMeta: (patch) => {
       if (patch?.counts) store.set({ counts: patch.counts });
       if (patch?.version) store.set({ version: patch.version });
@@ -937,6 +1101,7 @@ async function loadActiveView({ skipSkeleton = false } = {}) {
     await mod.mount(root, ctx);
     if (myGen !== navGeneration) return;
     lastMountedView = route.view;
+    if (isRouteSwitch || !skipSkeleton) playViewEnter(root);
     bindCopyHandlers(root);
     bindDiffControls(root);
   } catch (err) {
@@ -1114,13 +1279,14 @@ function openShortcutsModal() {
     [platformShortcut('K'), t('searchCmd')],
     ['g o', t('nav_overview')],
     ['g p', t('nav_processes')],
+    ['g t', t('nav_topology')],
     ['g l', t('nav_logs')],
     ['g s', t('nav_sites')],
     ['g c', t('nav_containers')],
     ['g a', t('nav_apps')],
     ['g d', t('nav_databases')],
     ['g f', t('nav_files')],
-    ['g t', t('nav_terminal')],
+    ['g x', t('nav_terminal')],
     ['g w', t('nav_firewall')],
     ['g k', t('nav_security')],
     ['g i', t('nav_plans')],
@@ -1135,6 +1301,13 @@ function openShortcutsModal() {
   });
 }
 
+function isTerminalFocused() {
+  const active = document.activeElement;
+  if (!active) return false;
+  if (active.classList?.contains('xterm-helper-textarea')) return true;
+  return Boolean(active.closest?.('.xterm, .term-xterm-wrap'));
+}
+
 document.addEventListener('click', (e) => {
   if (!notifOpen) return;
   if (!e.target.closest?.('#notif-wrap')) closeNotifPopover();
@@ -1147,8 +1320,9 @@ window.addEventListener('keydown', (e) => {
     return;
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    if (isTerminalFocused()) return;
     e.preventDefault();
-    closeNotifPopover();
+    closeNotifPopover({ immediate: true });
     if (!hasOpenOverlay()) openCommandPalette();
     return;
   }
@@ -1176,16 +1350,17 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-(async function boot() {
-  applyTheme();
-  syncLocale();
-  router.start();
+async function checkAuthAndBoot() {
   try {
     const auth = await keelAPI.authStatus();
+    backendOffline = false;
+    backendOfflineErr = null;
     store.set({ auth });
     setCSRF(auth.csrf_token);
   } catch (err) {
     toast(t('backendError', { msg: err.message }), 'error');
+    renderOfflineScreen(err);
+    return;
   }
   if (store.get('auth')?.authenticated) {
     mountShell();
@@ -1196,4 +1371,11 @@ window.addEventListener('keydown', (e) => {
   } else {
     renderAuthScreen();
   }
+}
+
+(async function boot() {
+  applyTheme();
+  syncLocale();
+  router.start();
+  await checkAuthAndBoot();
 })();
