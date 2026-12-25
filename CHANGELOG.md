@@ -2,33 +2,39 @@
 
 All notable changes to Keel are documented in this file.
 
-## [Unreleased] — Sprint 1–3 Hardening & Panel Parity
+## [Unreleased]
 
-Branch `feat/v113-sprint1-hardening` (still **zero third-party Go deps**, **zero runtime npm deps**, `CGO_ENABLED=0`):
+- Ongoing post-`v1.3.0` maintenance and improvements.
 
-- **Sprint 1 (`f2eb36c` — Hardening & Parity)**:
-  - Wired all optional MCP providers into `keel mcp` stdio (`cmd/keel/mcp_wire.go`, skipping `bm.StartScheduler()` to avoid racing `keel serve`) and added optional v1.1.0 tool probes (`mysql`/`mariadb`/`psql`/`redis-cli`/`sqlite3`/`sshd`/`fail2ban-client`) to `keel doctor`.
-  - Added bounded background alert evaluator loop (`internal/server/alerts_loop.go`) with `EvaluateTypes` isolating continuous rules from event-driven `backup_failed` alerts, cleanly stopped in `Server.Close()`.
-  - Moved Docker network/volume creation into `internal/runtime/docker_create.go`, replaced global syssec/snippet state with store-keyed registry (`cleanupSysSecState` on close), aligned snippet mutations (`POST/DELETE /terminal/snippets`) to `sessionOnly=true`, and hardened `AccessLogPath` validation & symlink checks (`internal/proxy/accesslog.go`).
-  - Upgraded `internal/mcp` recursive schema validation (lifting coverage `26.9% → 76.7%`), bumped default `1.0.1` version fallbacks → `1.1.2`, expanded CI `gofmt -l .` & macOS smoke tests, and synced docs.
-- **Sprint 2 (`68459d2` — Panel Parity)**:
-  - Expanded alert channels `4 → 9` (`dingtalk`, `feishu`, `wecom`, `bark`, `ntfy`) with HMAC-SHA256 signing, provider error checks, secret/`sign=` redaction, and matching Web UI (`target_url` parity).
-  - Expanded MCP resources `6 → 10` static (`keel://databases`, `keel://security`, `keel://alerts`, `keel://acme/orders`) and `4 → 6` templates (`keel://sites/{name}/access-stats`, `keel://services/{name}`) with strict secret redaction and stdio/HTTP parity.
-  - Replaced Nginx rate-limit comment stub with real `limit_req_zone` + `limit_req` (`burst=max(5,rps*2) nodelay`), updated Caddy comment honestly (`caddy-ratelimit`), and added one-click Security Headers / CORS / Block Sensitive Files presets in Sites UI.
-  - Expanded `/api/v1/search` (DBs, ACME orders, alert rules/channels, firewall rules, backup archives; 40-hit cap, secrets redacted; fixed schedule route to `automation?tab=cron`), added running Docker `container:<id>` log sources, and added Regex/Invert/Errors-only safe DOM highlighting in Logs UI.
-  - Added background ACME auto-renewal loop (`acme/auto_renew.json`, `GET /api/v1/acme/info` `auto_renew`, `PUT /api/v1/acme/auto-renew`).
-- **Sprint 3 (`1889e9d` + integration wiring — Engines, API, UI & MCP)**:
-  - **Audit Hash Chain**: SHA-256 tamper-evident chaining on `audit/events.jsonl` (`internal/store/audit_chain.go`), `keel audit verify [--data] [--json]` CLI (exit `0`/`2`), `GET /api/v1/audit/verify`, and Audit UI Integrity Verification bar.
-  - **DNS-01 Providers & ACME UI**: Pure-stdlib Aliyun DNS POP (`HMAC-SHA1`) and Tencent Cloud DNSPod v3 (`TC3-HMAC-SHA256`) DNS-01 providers with secret redaction, `GET /api/v1/acme/info` credential flags/`dns_providers`, and Sites ACME UI for AliDNS/DNSPod + Auto-Renew.
-  - **S3-Compatible Off-Site Backups**: Pure-stdlib AWS SigV4 streaming client (`internal/backup/s3.go`), vault-only secret refs, HTTPS enforcement, `GET/PUT /api/v1/backups/s3`, `POST /api/v1/backups/s3/{test,upload,prune}`, `GET /api/v1/backups/s3/objects`, and Backups S3 UI.
-  - **Active Uptime Probes**: `netguard`-guarded HTTP/HTTPS & TCP probe engine (`internal/probes`, metadata always blocked, TLS expiry days, lock-free transitions), `/api/v1/probes*` routes, and Overview Uptime Probes card.
-  - **Change Plans v2**: Extended Change Plans & MCP `keel_propose_change` to support `alert_rule`, `schedule`, and `hosts` with TOCTOU checks and LIFO mixed-batch rollback (`internal/plans/extended.go`, `internal/server/plans_appliers.go`).
-- **Wave 1 (`7c33b70` — UX Foundation, S3 DR, `probe_down`, DNS Creds & xterm.js)**:
-  - Added `GET /favicon.ico` inline SVG, bumped default version `1.1.2 → 1.3.0`, added `GET /api/v1/meta/doctor` (`read_only`), `POST /api/v1/drift/revert` (`sessionOnly`), and `PUT /api/v1/probes/{id}` (`sessionOnly`).
-  - Added `probe_down` alert rule type (9 total), `PUT/DELETE /api/v1/acme/dns-credentials/{provider}` (`sessionOnly`, zero secret echo), and canonical truthful cron task types `backup_site_config` & `clean_keel_logs` (legacy aliases preserved).
-  - Completed S3 round-trip DR: `GET /api/v1/backups/s3/objects/download`, `DELETE /api/v1/backups/s3/objects`, `POST /api/v1/backups/s3/restore` (`sessionOnly`), `auto_upload_s3`, and HTTP `400` on missing S3 config / invalid key (`502` on upstream error).
-  - Vendored `@xterm/xterm@6.0.0` + `addon-fit@0.11.0` under `web/dist/vendor/xterm/` (`style-src 'self' 'unsafe-inline'` solely for xterm.js dynamic styles; `script-src 'self'` strictly locked), added Linux `TIOCSWINSZ` PTY resize, and upgraded core frontend UX primitives (`api.js`, `dom.js`, `charts.js`, `router.js`, `i18n.js`).
-  - Expanded MCP static resources `10 → 13` (`keel://probes`, `keel://backups/s3` redacted, `keel://audit/verify`).
+## [1.3.0] - 2026-12-25
+
+Major reliability, performance, UX craft, testing, and release-engineering milestone — keeping **zero third-party Go dependencies**, **zero runtime npm dependencies**, `CGO_ENABLED=0`, and pure **Apache-2.0** (`24` Go packages).
+
+### UX Restraint, Modern Motion & Accessibility
+- **Restrained UI & GPU Motion System (`web/dist/css/{tokens,app}.css`)**: Added semantic motion tokens (`--ease-out`, `--ease-in`, `--ease-spring`, `--dur-*`), smooth GPU-composited view/tab entrance (`.view-enter`), modal/drawer/popover `.is-closing` exits, toast `.is-leaving` exits, GPU-composited skeleton shimmers, tactile button feedback, refined focus halos, `-webkit-backdrop-filter` Safari parity, `100dvh` mobile viewport support, `44px` coarse-pointer touch targets, and full `prefers-reduced-motion: reduce` support.
+- **P0/P1 Web UI Fixes**:
+  - Eliminated permanent sidebar collapse lockout (`.shell.is-collapsed .sidebar-collapse-btn` stays visible with synced `aria-expanded`), duplicate `<h1>` landmarks, `[object HTMLButtonElement]` copy button interpolation in Docker `.env` & `docker run` converter, invisible empty-state CTA buttons (`emptyState({ actionHTML })`), missing `X-Keel-CSRF` header on XHR file uploads, `useUnsavedGuard` teardown leak in Files, duplicate header listeners and search focus loss in Alerts & Audit, and non-functional Logs wrap toggle.
+  - Wired end-to-end cross-view workflows: canonical router alias resolution (`docker`, `stacks`, `processes`, `topology`), `sites?action=new`, pre-filled `Issue SSL` & `Add Probe`, `alerts?tab=rules&type=probe_down&target=<id>`, `security?tab=hosts`, backend-offline boot recovery card (`.boot-offline-card`), live `keel_theme_pref` (`system|light|dark`) sync across `prefers-color-scheme` and xterm.js, terminal `Ctrl+K` focus guard, SSE pause gating and jittered exponential backoff reconnect, and reusable `⋯` overflow menus + shared MCP Connect card + compact `.doctor-strip`.
+
+### Backend Performance & Hot-Path Engineering
+- **Server HTTP & Caching**: Bounded pre-serialized JSON + weak ETag `304` response cache on `/api/v1/overview` and `/api/v1/dashboard/snapshot` (**39x–72x faster**, **10.6x fewer allocs**), lock-free stack-formatted request IDs, pooled `gzipResponseWriter`, zero-alloc `queryParamFast`, cached `ListSites` & `loadCertMeta` validated by `store.MutationGen()`, embedded `Server.searchIndex` (fixing `*Server` leak), capped `64` SSE subscribers (`429`), coalesced WebSocket frames, and fixed terminal WS mode data race & goroutine joins.
+- **Engine Speedups**: O(1) bitmask cron `NextRun` matcher (eliminating 527k-iteration brute-force stepping & impossible-date CPU DoS), pooled HTTP/1.1 keep-alive `/var/run/docker.sock` client with `sync.Pool` buffers, single-pass Linux `/proc` process scanner, zero-regex byte-slice Nginx/Caddy access-log parsers, `internal/store` stat-fingerprint cache + manifest WAL + incremental audit hash-chain verification, and pre-compressed `gzip-9` static asset serving.
+
+### Reliability & Cross-Platform Compatibility
+- **P0/P1 Operational Fixes**:
+  - Fixed live HTTP-01 self-deadlock in `internal/acme` (separated `http01Mu` and released `m.mu` around network/DNS calls) + bounded `acme/renewals.jsonl` rotation.
+  - Fixed silent `256 KiB` DB dump truncation in `internal/dbmgr` by streaming `StdoutPipe()` directly into `gzip.Writer` with atomic rename.
+  - Fixed `internal/firewall` `iptables` renderer (`RenderIPTablesSave` for `iptables-restore`) and Linux `CAP_NET_ADMIN` effective-capability detection inside unprivileged containers.
+  - Fixed `internal/tlsinfo` Let's Encrypt symlink resolution (`filepath.EvalSymlinks` + 60s TTL cache + macOS paths), `internal/syssec` non-root `sshd -t` fallback / bind-mounted `/etc/hosts` `EBUSY` handling / `/etc/localtime` timezone parsing, `runtime.IsSystemdLive()` detection, and `internal/alerts` in-memory event ring buffer.
+
+### Panel Parity & Core Capabilities (Sprint 1–3 & Wave 1)
+- **Audit Hash Chain**: SHA-256 tamper-evident chaining on `audit/events.jsonl` (`internal/store/audit_chain.go`), `keel audit verify [--data] [--full] [--json]` CLI, `GET /api/v1/audit/verify`, and Audit UI integrity verification.
+- **Alerting, Uptime Probes & DNS-01 ACME**: Expanded alert rules to `9` types (adding `probe_down`) across `9` channels (`webhook`, `slack`, `discord`, `telegram`, `dingtalk`, `feishu`, `wecom`, `bark`, `ntfy`), added active `netguard`-guarded HTTP/TCP uptime probes (`internal/probes`), added pure-stdlib AliDNS POP & Tencent DNSPod TC3 DNS-01 providers + background ACME auto-renewal, and added real Nginx `limit_req_zone`/`limit_req` + site security presets.
+- **S3 Off-Site DR & Extended Change Plans**: Pure-stdlib AWS SigV4 S3 off-site backup/download/delete/restore DR (`internal/backup/s3.go`), `backup_site_config` / `clean_keel_logs` cron tasks, Change Plans v2 (`alert_rule`, `schedule`, `hosts` + LIFO rollback), vendored `@xterm/xterm@6.0.0` + Linux `TIOCSWINSZ` PTY resize, `GET /api/v1/meta/doctor`, `POST /api/v1/drift/revert`, and MCP expansion to **20 tools**, **13 static resources**, **6 URI templates**, and **6 prompts**.
+
+### Verification, CI/CD & Packaging
+- **Zero-Dep Simulation & E2E Harness**: Added `internal/testsim` (in-process fake Docker Unix socket, S3 SigV4, RFC 8555 ACME/DNS, Webhook/Probe servers, and stateful PATH shims), `scripts/sim-shims/`, `tests/e2e/browser_e2e.py` (Playwright Chrome E2E across all views, dark/light, EN/ZH, mobile, and soak), and zero-dep Node DOM test suite (`web/tests/*.test.mjs`, **56/56 pass**, **79.6% V8 line coverage** across all 17 views).
+- **Hardened Packaging & Enterprise CI/CD**: Fixed `Dockerfile` `TARGETVARIANT` ARMv7 builds, env-respecting `ENTRYPOINT ["/usr/local/bin/keel"]` + `CMD ["serve"]`, non-root `runtime-minimal` (UID `10001`), hardened `docker-compose.yml` (log rotation, limits, opt-in `--profile docker-proxy`), upgraded `scripts/install.sh` (`--upgrade` atomic swap + restart + healthcheck + auto-rollback, `--rollback`, `--addr`, non-root `--service none`, optional `-/etc/caddy -/etc/nginx`), and hardened `.github/workflows/{ci,release,pages}.yml` (Node-24 SHA-pinned actions, `govulncheck`, ARM64 + macOS test matrix, multi-arch GHCR publishing, SPDX SBOM & SLSA provenance attestations, `.github/release.yml`, and `.github/dependabot.yml`).
 
 ## [1.1.2] - 2026-12-19
 

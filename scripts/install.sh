@@ -2,13 +2,15 @@
 set -eu
 
 # Keel installer (POSIX sh) — supports GitHub Release download with strict
-# SHA-256 verification, --from-file, --upgrade, hardened systemd unit setup,
-# --dry-run, and non-destructive --uninstall (preserves all managed configs).
-# Never forces cloud login or sends telemetry.
+# SHA-256 verification, atomic binary installation, --from-file, --upgrade
+# (with service restart, healthcheck & automatic rollback), --rollback,
+# hardened systemd unit setup, --dry-run, and non-destructive --uninstall
+# (preserves all managed configs). Never forces cloud login or sends telemetry.
 
 REPO="Bistutu/keel"
 INSTALL_DIR="/usr/local/bin"
 DATA_DIR="/etc/keel"
+ADDR="127.0.0.1:8090"
 VERSION="latest"
 FROM_FILE=""
 SERVICE_MODE="auto"
@@ -17,6 +19,7 @@ NO_START=0
 DRY_RUN=0
 UNINSTALL=0
 UPGRADE=0
+ROLLBACK=0
 REMOVE_UNIT=0
 
 usage() {
@@ -24,17 +27,19 @@ usage() {
 Usage: install.sh [options]
 
 Options:
-  --version <tag|latest>       Release version to install (default: latest)
+  --version <tag|latest>       Release version to install (default: latest; accepts 1.3.0 or v1.3.0)
   --from-file <path>           Install from a local binary (skips download)
   --install-dir <dir>          Binary destination (default: /usr/local/bin)
   --data-dir <dir>             Config-as-Source data dir (default: /etc/keel)
-  --service <auto|systemd|launchd|none>
+  --addr <host:port>           Listen address for service unit & healthcheck (default: 127.0.0.1:8090)
+  --service <auto|systemd|openrc|launchd|none>
                                Init service integration (default: auto)
   --profile <safe|operator>    systemd privilege profile (default: safe)
-  --no-start                   Install unit file without starting service
-  --upgrade                    Upgrade existing binary, keeping .prev backup
+  --no-start                   Install unit file without starting/restarting service
+  --upgrade                    Upgrade existing binary (saves .prev, restarts service & auto-rollbacks if unhealthy)
+  --rollback                   Restore previous binary from keel.prev and restart service if active
   --uninstall                  Stop/disable Keel service & remove binary only
-  --remove-unit                With --uninstall, also remove systemd unit file
+  --remove-unit                With --uninstall, also remove systemd unit / launchd plist
   --dry-run                    Print actions without modifying the system
   --help                       Show this help
 EOF
@@ -45,6 +50,7 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --upgrade) UPGRADE=1 ;;
+    --rollback) ROLLBACK=1 ;;
     --no-start) NO_START=1 ;;
     --remove-unit) REMOVE_UNIT=1 ;;
     --version)
@@ -67,9 +73,14 @@ while [ $# -gt 0 ]; do
       [ $# -gt 0 ] || { echo "Error: --data-dir requires a directory" >&2; exit 1; }
       DATA_DIR="$1"
       ;;
+    --addr)
+      shift
+      [ $# -gt 0 ] || { echo "Error: --addr requires host:port" >&2; exit 1; }
+      ADDR="$1"
+      ;;
     --service)
       shift
-      [ $# -gt 0 ] || { echo "Error: --service requires auto|systemd|launchd|none" >&2; exit 1; }
+      [ $# -gt 0 ] || { echo "Error: --service requires auto|systemd|openrc|launchd|none" >&2; exit 1; }
       SERVICE_MODE="$1"
       ;;
     --profile)
@@ -83,12 +94,37 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# Reject embedded newlines in unit-interpolated parameters.
+case "${INSTALL_DIR}${DATA_DIR}${ADDR}" in
+  *'
+'*)
+    echo "Error: --install-dir, --data-dir, and --addr must not contain newlines" >&2
+    exit 1
+    ;;
+esac
+
 run() {
   if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] $*"
   else
     "$@"
   fi
+}
+
+has_systemd() {
+  command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+
+is_openrc() {
+  [ -x /sbin/openrc-run ] || command -v rc-service >/dev/null 2>&1
+}
+
+normalize_version() {
+  case "$1" in
+    ""|latest) printf '%s\n' "latest" ;;
+    v*) printf '%s\n' "$1" ;;
+    *) printf 'v%s\n' "$1" ;;
+  esac
 }
 
 detect_platform() {
@@ -102,13 +138,25 @@ detect_platform() {
   case "$RAW_ARCH" in
     x86_64|amd64) ARCH="amd64" ;;
     aarch64|arm64) ARCH="arm64" ;;
-    armv7l|armv7|armhf) ARCH="armv7" ;;
+    armv7l|armv7|armhf|armv8l) ARCH="armv7" ;;
     *) echo "Unsupported architecture: ${RAW_ARCH} (supported: amd64, arm64, armv7)" >&2; exit 1 ;;
   esac
 
   if [ "$OS" = "darwin" ] && [ "$ARCH" = "armv7" ]; then
     echo "Unsupported platform: darwin/armv7" >&2
     exit 1
+  fi
+}
+
+detect_nologin() {
+  if [ -x /usr/sbin/nologin ]; then
+    printf '%s\n' "/usr/sbin/nologin"
+  elif [ -x /sbin/nologin ]; then
+    printf '%s\n' "/sbin/nologin"
+  elif [ -x /bin/false ]; then
+    printf '%s\n' "/bin/false"
+  else
+    printf '%s\n' "/sbin/nologin"
   fi
 }
 
@@ -126,14 +174,63 @@ sha256_file() {
 download_file() {
   url="$1"
   out="$2"
+  case "$url" in
+    https://*) ;;
+    *) echo "Error: refusing non-HTTPS download URL: ${url}" >&2; exit 1 ;;
+  esac
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 "$url" -o "$out"
+    curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 120 "$url" -o "$out"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$out" "$url"
+    if wget --help 2>&1 | grep -q -- '--tries'; then
+      wget -q --https-only --secure-protocol=TLSv1_2 --tries=3 --timeout=15 -O "$out" "$url"
+    else
+      wget -q -T 15 -O "$out" "$url"
+    fi
   else
     echo "Error: neither curl nor wget is installed." >&2
     exit 1
   fi
+}
+
+resolve_latest_tag() {
+  latest_url="https://github.com/${REPO}/releases/latest"
+  resolved=""
+  if command -v curl >/dev/null 2>&1; then
+    effective=$(curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 30 -o /dev/null -w '%{url_effective}' "$latest_url" 2>/dev/null || true)
+    case "$effective" in
+      */releases/tag/*)
+        resolved=$(printf '%s\n' "$effective" | sed 's#.*/releases/tag/##; s#[?#].*##')
+        ;;
+    esac
+  elif command -v wget >/dev/null 2>&1; then
+    resolved=$(wget --spider -S "$latest_url" 2>&1 | awk '/[Ll]ocation:.*\/releases\/tag\//{sub(/.*\/releases\/tag\//,"",$2); sub(/[?#].*/,"",$2); gsub(/\r/,"",$2); print $2; exit}' || true)
+  else
+    echo "Error: neither curl nor wget is installed." >&2
+    exit 1
+  fi
+
+  case "$resolved" in
+    ""|*/*|*" "*)
+      echo "Error: could not resolve latest release tag from ${latest_url}" >&2
+      exit 1
+      ;;
+  esac
+  printf '%s\n' "$resolved"
+}
+
+wait_healthcheck() {
+  bin_path="$1"
+  probe_addr="$2"
+  attempts="$3"
+  i=0
+  while [ "$i" -lt "$attempts" ]; do
+    if "$bin_path" healthcheck --addr "$probe_addr" --timeout 2s >/dev/null 2>&1; then
+      return 0
+    fi
+    i=$((i + 1))
+    sleep 1
+  done
+  return 1
 }
 
 write_systemd_unit() {
@@ -148,7 +245,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-ExecStart=${INSTALL_DIR}/keel serve --data ${DATA_DIR} --addr 127.0.0.1:8090
+EnvironmentFile=-/etc/keel.env
+ExecStart=${INSTALL_DIR}/keel serve --data ${DATA_DIR} --addr ${ADDR}
 WorkingDirectory=${DATA_DIR}
 Restart=on-failure
 RestartSec=5
@@ -156,7 +254,7 @@ TimeoutStopSec=15
 UMask=0027
 PrivateTmp=true
 ProtectSystem=full
-ReadWritePaths=${DATA_DIR} /etc/systemd/system /etc/caddy /etc/nginx
+ReadWritePaths=${DATA_DIR} /etc/systemd/system -/etc/caddy -/etc/nginx
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_KILL
 LockPersonality=true
 LimitNOFILE=65536
@@ -176,7 +274,8 @@ Wants=network-online.target
 Type=simple
 User=keel
 Group=keel
-ExecStart=${INSTALL_DIR}/keel serve --data ${DATA_DIR} --addr 127.0.0.1:8090
+EnvironmentFile=-/etc/keel.env
+ExecStart=${INSTALL_DIR}/keel serve --data ${DATA_DIR} --addr ${ADDR}
 WorkingDirectory=${DATA_DIR}
 Restart=on-failure
 RestartSec=5
@@ -212,7 +311,7 @@ Alpine / OpenRC detected (no systemd). To run Keel as a service, save /etc/init.
   #!/sbin/openrc-run
   name="keel"
   command="${INSTALL_DIR}/keel"
-  command_args="serve --data ${DATA_DIR} --addr 127.0.0.1:8090"
+  command_args="serve --data ${DATA_DIR} --addr ${ADDR}"
   command_user="keel:keel"
   supervisor="supervise-daemon"
   depend() { need net; }
@@ -221,18 +320,54 @@ EOF
 }
 
 print_launchd_hint() {
+  UID_NUM=$(id -u)
   cat <<EOF
 macOS launchd hint: save ~/Library/LaunchAgents/com.keel.panel.plist with:
-  ProgramArguments: [${INSTALL_DIR}/keel, serve, --data, ${DATA_DIR}, --addr, 127.0.0.1:8090]
+  Label: com.keel.panel
+  ProgramArguments: [${INSTALL_DIR}/keel, serve, --data, ${DATA_DIR}, --addr, ${ADDR}]
   RunAtLoad: true, KeepAlive: { SuccessfulExit: false }
-Then run: launchctl load ~/Library/LaunchAgents/com.keel.panel.plist
+Then start with:
+  launchctl bootstrap "gui/${UID_NUM}" ~/Library/LaunchAgents/com.keel.panel.plist
+To stop/remove later:
+  launchctl bootout "gui/${UID_NUM}/com.keel.panel"
 EOF
 }
 
+# ---- Rollback to previous binary ----
+if [ "$ROLLBACK" -eq 1 ]; then
+  PREV_BIN="${INSTALL_DIR}/keel.prev"
+  TARGET_BIN="${INSTALL_DIR}/keel"
+  if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$PREV_BIN" ]; then
+    echo "Error: previous binary not found at ${PREV_BIN}" >&2
+    exit 1
+  fi
+  echo "Rolling back ${TARGET_BIN} from ${PREV_BIN} ..."
+  RB_TMP="${INSTALL_DIR}/keel.rollback.$$"
+  run install -m 0755 "$PREV_BIN" "$RB_TMP"
+  run mv -f "$RB_TMP" "$TARGET_BIN"
+  if has_systemd; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "[dry-run] systemctl restart keel.service (if active)"
+      echo "[dry-run] ${TARGET_BIN} healthcheck --addr ${ADDR}"
+    elif systemctl is-active --quiet keel.service || systemctl is-enabled --quiet keel.service 2>/dev/null; then
+      systemctl restart keel.service
+      if wait_healthcheck "$TARGET_BIN" "$ADDR" 10; then
+        echo "Rollback verified: keel.service is healthy on ${ADDR}"
+      else
+        echo "Warning: keel.service restarted after rollback, but healthcheck on ${ADDR} did not pass within 10s" >&2
+        exit 1
+      fi
+    fi
+  fi
+  echo "Rollback complete."
+  exit 0
+fi
+
 # ---- Uninstall (non-destructive) ----
 if [ "$UNINSTALL" -eq 1 ]; then
+  OS=$(uname -s | tr '[:upper:]' '[:lower:]')
   echo "Uninstalling Keel binary only. Managed configs in ${DATA_DIR} are preserved."
-  if command -v systemctl >/dev/null 2>&1; then
+  if has_systemd; then
     if [ "$DRY_RUN" -eq 1 ]; then
       echo "[dry-run] systemctl stop keel.service || true"
       echo "[dry-run] systemctl disable keel.service || true"
@@ -244,8 +379,16 @@ if [ "$UNINSTALL" -eq 1 ]; then
       run rm -f /etc/systemd/system/keel.service
       run systemctl daemon-reload
     fi
-  elif [ -f /etc/init.d/keel ] && command -v rc-service >/dev/null 2>&1; then
+  elif [ "$REMOVE_UNIT" -eq 1 ] && [ -f /etc/systemd/system/keel.service ]; then
+    run rm -f /etc/systemd/system/keel.service
+  elif is_openrc && [ -f /etc/init.d/keel ]; then
     echo "OpenRC service detected: run 'rc-service keel stop && rc-update del keel default'"
+  elif [ "$OS" = "darwin" ] && [ -f "${HOME}/Library/LaunchAgents/com.keel.panel.plist" ]; then
+    UID_NUM=$(id -u)
+    echo "launchd agent detected: run 'launchctl bootout \"gui/${UID_NUM}/com.keel.panel\"'"
+    if [ "$REMOVE_UNIT" -eq 1 ]; then
+      run rm -f "${HOME}/Library/LaunchAgents/com.keel.panel.plist"
+    fi
   fi
   run rm -f "${INSTALL_DIR}/keel" "${INSTALL_DIR}/keel.prev"
   echo "Done. All Caddy/Nginx/Docker/systemd workloads and ${DATA_DIR} remain untouched."
@@ -257,17 +400,47 @@ case "$PROFILE" in
   *) echo "Error: --profile must be safe or operator" >&2; exit 1 ;;
 esac
 
+case "$SERVICE_MODE" in
+  auto|systemd|openrc|launchd|none) ;;
+  *) echo "Error: --service must be auto|systemd|openrc|launchd|none" >&2; exit 1 ;;
+esac
+
+VERSION=$(normalize_version "$VERSION")
 detect_platform
+
+# Resolve service integration mode upfront so privilege & user setup checks are accurate.
+EFFECTIVE_SERVICE="$SERVICE_MODE"
+if [ "$EFFECTIVE_SERVICE" = "auto" ]; then
+  if [ "$OS" = "linux" ] && has_systemd; then
+    EFFECTIVE_SERVICE="systemd"
+  elif [ "$OS" = "linux" ] && is_openrc; then
+    EFFECTIVE_SERVICE="openrc"
+  elif [ "$OS" = "darwin" ]; then
+    EFFECTIVE_SERVICE="launchd"
+  else
+    EFFECTIVE_SERVICE="none"
+  fi
+fi
+
+if [ "$EFFECTIVE_SERVICE" = "systemd" ] && [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+  echo "Error: --service systemd requires root privileges (re-run with sudo, or use --service none --install-dir ~/.local/bin --data-dir ~/.keel)." >&2
+  exit 1
+fi
+
 BIN_NAME="keel-${OS}-${ARCH}"
 echo "Preparing Keel (${VERSION}) for ${OS}/${ARCH}"
-echo "Default listen address: 127.0.0.1:8090 (access via SSH tunnel, Tailscale, or WireGuard)"
+echo "Listen address: ${ADDR} (default loopback; access remotely via SSH tunnel, Tailscale, or WireGuard)"
 echo "Data root (Config-as-Source): ${DATA_DIR}"
 echo "Install target: ${INSTALL_DIR}/keel"
 
 TMP_DIR=""
+TMP_TARGET=""
 cleanup() {
   if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
     rm -rf "$TMP_DIR"
+  fi
+  if [ "$DRY_RUN" -eq 0 ] && [ -n "$TMP_TARGET" ] && [ -f "$TMP_TARGET" ]; then
+    rm -f "$TMP_TARGET"
   fi
 }
 trap cleanup EXIT
@@ -282,6 +455,7 @@ if [ -n "$FROM_FILE" ]; then
   echo "Using local binary: ${SRC_BIN}"
 elif [ "$DRY_RUN" -eq 1 ]; then
   if [ "$VERSION" = "latest" ]; then
+    echo "[dry-run] resolve latest release tag via https://github.com/${REPO}/releases/latest"
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
   else
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
@@ -292,22 +466,23 @@ elif [ "$DRY_RUN" -eq 1 ]; then
   SRC_BIN="./${BIN_NAME}"
 else
   TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/keel-install.XXXXXX")
-  if [ "$VERSION" = "latest" ]; then
-    BASE_URL="https://github.com/${REPO}/releases/latest/download"
-  else
-    BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
+  RESOLVED_VER="$VERSION"
+  if [ "$RESOLVED_VER" = "latest" ]; then
+    RESOLVED_VER=$(resolve_latest_tag)
+    echo "Resolved latest release: ${RESOLVED_VER}"
   fi
+  BASE_URL="https://github.com/${REPO}/releases/download/${RESOLVED_VER}"
   echo "Downloading ${BASE_URL}/${BIN_NAME} ..."
   download_file "${BASE_URL}/${BIN_NAME}" "${TMP_DIR}/${BIN_NAME}"
   echo "Downloading ${BASE_URL}/SHA256SUMS.txt ..."
   download_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
 
-  EXPECTED=$(awk -v f="${BIN_NAME}" '$2 == f || $2 == "*"f {print $1; exit}' "${TMP_DIR}/SHA256SUMS.txt")
+  EXPECTED=$(awk -v f="${BIN_NAME}" '$2 == f || $2 == "*"f {print tolower($1); exit}' "${TMP_DIR}/SHA256SUMS.txt")
   if [ -z "$EXPECTED" ]; then
     echo "Error: checksum entry for ${BIN_NAME} not found in SHA256SUMS.txt" >&2
     exit 1
   fi
-  ACTUAL=$(sha256_file "${TMP_DIR}/${BIN_NAME}")
+  ACTUAL=$(sha256_file "${TMP_DIR}/${BIN_NAME}" | tr '[:upper:]' '[:lower:]')
   if [ "$EXPECTED" != "$ACTUAL" ]; then
     echo "Error: SHA-256 mismatch for ${BIN_NAME}! expected=${EXPECTED} actual=${ACTUAL}" >&2
     exit 1
@@ -317,55 +492,100 @@ else
 fi
 
 run mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
-if [ "$UPGRADE" -eq 1 ] && [ -f "${INSTALL_DIR}/keel" ]; then
+
+WAS_INSTALLED=0
+if [ -f "${INSTALL_DIR}/keel" ]; then
+  WAS_INSTALLED=1
+fi
+if [ "$UPGRADE" -eq 1 ] && [ "$WAS_INSTALLED" -eq 1 ]; then
   run cp -f "${INSTALL_DIR}/keel" "${INSTALL_DIR}/keel.prev"
   echo "Backed up previous binary to ${INSTALL_DIR}/keel.prev"
-fi
-run install -m 0755 "${SRC_BIN}" "${INSTALL_DIR}/keel"
-
-if [ "$DRY_RUN" -eq 0 ] && [ "$PROFILE" = "safe" ] && [ "$OS" = "linux" ]; then
-  if ! id keel >/dev/null 2>&1 && command -v useradd >/dev/null 2>&1; then
-    run useradd --system --no-create-home --shell /usr/sbin/nologin keel
-  elif ! id keel >/dev/null 2>&1 && command -v adduser >/dev/null 2>&1; then
-    run adduser -D -H -s /sbin/nologin keel
-  fi
-  if id keel >/dev/null 2>&1; then
-    run chown -R keel:keel "${DATA_DIR}"
-  fi
+elif [ "$UPGRADE" -eq 1 ] && [ "$DRY_RUN" -eq 1 ]; then
+  echo "[dry-run] cp -f ${INSTALL_DIR}/keel ${INSTALL_DIR}/keel.prev (if existing)"
 fi
 
-# Resolve service integration mode.
-EFFECTIVE_SERVICE="$SERVICE_MODE"
-if [ "$EFFECTIVE_SERVICE" = "auto" ]; then
-  if [ "$OS" = "linux" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-    EFFECTIVE_SERVICE="systemd"
-  elif [ "$OS" = "darwin" ]; then
-    EFFECTIVE_SERVICE="launchd"
+# Atomic binary replacement avoids ETXTBSY when keel.service is running.
+TMP_TARGET="${INSTALL_DIR}/keel.new.$$"
+run install -m 0755 "${SRC_BIN}" "${TMP_TARGET}"
+run mv -f "${TMP_TARGET}" "${INSTALL_DIR}/keel"
+TMP_TARGET=""
+
+# System user & ownership setup applies ONLY to Linux systemd safe profile (never non-root --service none).
+if [ "$PROFILE" = "safe" ] && [ "$OS" = "linux" ] && [ "$EFFECTIVE_SERVICE" = "systemd" ]; then
+  NOLOGIN_SHELL=$(detect_nologin)
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] ensure system user/group keel (shell=${NOLOGIN_SHELL}) and chown -R keel:keel ${DATA_DIR}"
   else
-    EFFECTIVE_SERVICE="none"
+    if ! id keel >/dev/null 2>&1; then
+      if command -v useradd >/dev/null 2>&1; then
+        useradd -r -U -M -s "${NOLOGIN_SHELL}" keel
+      elif command -v adduser >/dev/null 2>&1; then
+        if command -v addgroup >/dev/null 2>&1; then
+          addgroup -S keel >/dev/null 2>&1 || true
+        fi
+        adduser -D -H -G keel -s "${NOLOGIN_SHELL}" keel
+      fi
+    fi
+    if id keel >/dev/null 2>&1; then
+      chown -R keel:keel "${DATA_DIR}"
+    fi
   fi
 fi
 
 case "$EFFECTIVE_SERVICE" in
   systemd)
     if [ "$DRY_RUN" -eq 1 ]; then
-      echo "[dry-run] write /etc/systemd/system/keel.service (profile=${PROFILE})"
+      echo "[dry-run] write /etc/systemd/system/keel.service (profile=${PROFILE}, addr=${ADDR})"
+      echo "[dry-run] systemctl daemon-reload"
       if [ "$NO_START" -eq 0 ]; then
-        echo "[dry-run] systemctl daemon-reload && systemctl enable --now keel.service"
+        if [ "$UPGRADE" -eq 1 ]; then
+          echo "[dry-run] systemctl enable keel.service && systemctl restart keel.service"
+          echo "[dry-run] ${INSTALL_DIR}/keel healthcheck --addr ${ADDR} (auto-rollback to keel.prev on failure)"
+        else
+          echo "[dry-run] systemctl enable --now keel.service (or restart if already active)"
+        fi
       fi
     else
-      write_systemd_unit > /etc/systemd/system/keel.service
+      SERVICE_WAS_ACTIVE=0
+      if systemctl is-active --quiet keel.service; then
+        SERVICE_WAS_ACTIVE=1
+      fi
+      UNIT_TMP="/etc/systemd/system/keel.service.new.$$"
+      write_systemd_unit > "$UNIT_TMP"
+      mv -f "$UNIT_TMP" /etc/systemd/system/keel.service
       systemctl daemon-reload
       if [ "$NO_START" -eq 0 ]; then
-        systemctl enable --now keel.service
+        if [ "$UPGRADE" -eq 1 ] || [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
+          systemctl enable keel.service
+          systemctl restart keel.service
+          if wait_healthcheck "${INSTALL_DIR}/keel" "${ADDR}" 10; then
+            echo "Verified keel.service is healthy on ${ADDR}"
+          else
+            echo "Error: keel.service failed healthcheck on ${ADDR} after upgrade!" >&2
+            if [ -f "${INSTALL_DIR}/keel.prev" ]; then
+              echo "Auto-rolling back to ${INSTALL_DIR}/keel.prev ..." >&2
+              RB_TMP="${INSTALL_DIR}/keel.rollback.$$"
+              install -m 0755 "${INSTALL_DIR}/keel.prev" "$RB_TMP"
+              mv -f "$RB_TMP" "${INSTALL_DIR}/keel"
+              systemctl restart keel.service || true
+              echo "Rollback complete. Check logs: journalctl -u keel.service -n 50 --no-pager" >&2
+            fi
+            exit 1
+          fi
+        else
+          systemctl enable --now keel.service
+        fi
       fi
     fi
+    ;;
+  openrc)
+    print_openrc_hint
     ;;
   launchd)
     print_launchd_hint
     ;;
   none)
-    if [ "$OS" = "linux" ] && [ -d /etc/init.d ]; then
+    if [ "$OS" = "linux" ] && is_openrc; then
       print_openrc_hint
     fi
     ;;
@@ -376,5 +596,5 @@ case "$EFFECTIVE_SERVICE" in
 esac
 
 echo "Keel installation complete. Next steps:"
-echo "  ${INSTALL_DIR}/keel doctor --data ${DATA_DIR}"
-echo "  ssh -L 8090:127.0.0.1:8090 user@your-server  # open http://127.0.0.1:8090"
+echo "  ${INSTALL_DIR}/keel doctor --data ${DATA_DIR} --addr ${ADDR}"
+echo "  ssh -L 8090:${ADDR} user@your-server  # open http://127.0.0.1:8090"

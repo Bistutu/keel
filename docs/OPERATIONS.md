@@ -19,7 +19,7 @@ keel service print-unit --data /etc/keel --addr 127.0.0.1:8090 --profile operato
 | Profile | User | Writable Paths | Capabilities / Hardening | Best For |
 | :--- | :--- | :--- | :--- | :--- |
 | **`safe`** (default) | `keel:keel` | `/etc/keel` only | `NoNewPrivileges=true`, `ProtectSystem=strict`, `ProtectHome=true`, `MemoryMax=256M`, `RestrictSUIDSGID=true`, `SystemCallArchitectures=native` | Config-as-Source authoring, MCP `propose_only`, reverse-proxy config rendering, Docker via filtered proxy |
-| **`operator`** | `root` | `/etc/keel`, `/etc/systemd/system`, `/etc/caddy`, `/etc/nginx` | `ProtectSystem=full`, `PrivateTmp=true`, `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_KILL` | Live `nft`/`ufw`/`iptables` firewall rules, system Caddy/Nginx reloads, `systemd` unit installation |
+| **`operator`** | `root` | `/etc/keel`, `/etc/systemd/system`, `-/etc/caddy`, `-/etc/nginx` (`-` optional prefix) | `ProtectSystem=full`, `PrivateTmp=true`, `EnvironmentFile=-/etc/keel.env`, `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_OVERRIDE CAP_KILL` | Live `nft`/`ufw`/`iptables` firewall rules, system Caddy/Nginx reloads, `systemd` unit installation |
 
 ### Hardened Unit Example (`safe` profile)
 
@@ -34,6 +34,7 @@ Wants=network-online.target
 Type=simple
 User=keel
 Group=keel
+EnvironmentFile=-/etc/keel.env
 ExecStart=/usr/local/bin/keel serve --data /etc/keel --addr 127.0.0.1:8090
 WorkingDirectory=/etc/keel
 Restart=on-failure
@@ -75,16 +76,11 @@ sudo journalctl -u keel.service -n 100 --no-pager
 keel healthcheck --addr 127.0.0.1:8090
 ```
 
-To supply optional environment variables such as `KEEL_SETUP_TOKEN` or `KEEL_BACKUP_KEY`, use a `systemd` drop-in (`sudo systemctl edit keel.service`) pointing to a root-only `0600` file rather than editing the unit directly:
-
-```ini
-[Service]
-EnvironmentFile=-/etc/keel.env
-```
+To supply optional environment variables such as `KEEL_SETUP_TOKEN` or `KEEL_BACKUP_KEY`, place them in a root-only `0600` `/etc/keel.env` file (loaded automatically via `EnvironmentFile=-/etc/keel.env`) or a `systemd` drop-in (`sudo systemctl edit keel.service`).
 
 ## Running Under Docker Compose
 
-Using the repository's hardened [`docker-compose.yml`](../docker-compose.yml):
+Using the repository's hardened [`docker-compose.yml`](../docker-compose.yml) (backed by multi-arch `ghcr.io/bistutu/keel:latest` and non-root UID `10001` `runtime-minimal` scratch images, with `ENTRYPOINT ["/usr/local/bin/keel"]` + `CMD ["serve"]`):
 
 ```bash
 # Check status and healthcheck
@@ -95,7 +91,10 @@ docker compose logs --tail=100 keel
 docker compose pull keel
 docker compose up -d keel
 
-# Run CLI commands inside the container
+# Optional: enable the built-in filtered Docker socket proxy profile
+docker compose --profile docker-proxy up -d
+
+# Run CLI commands directly via the container entrypoint
 docker compose exec keel /usr/local/bin/keel doctor --data /data
 docker compose exec keel /usr/local/bin/keel status --data /data
 ```
@@ -103,42 +102,50 @@ docker compose exec keel /usr/local/bin/keel status --data /data
 Key operational reminders for containerized deployments:
 - Keep host port binding on `127.0.0.1:8090:8090` unless behind a trusted VPN or firewall.
 - Back up the `keel_data` named volume regularly (see below).
-- For Docker management from inside the Keel container, use a filtered socket proxy (e.g. `DOCKER_HOST=tcp://docker-proxy:2375` on an internal network) rather than exposing port `2375` or mounting `/var/run/docker.sock` unless you explicitly accept host-root equivalence.
+- For Docker management from inside the Keel container, prefer the built-in `--profile docker-proxy` service (`DOCKER_HOST=tcp://docker-proxy:2375` on an `internal: true` network) rather than exposing port `2375` or mounting `/var/run/docker.sock` unless you explicitly accept host-root equivalence.
 
 ## Upgrading & Safe Rollback
 
-### Binary Upgrade (`keel upgrade`)
+### Binary Upgrade (`keel upgrade` or `install.sh --upgrade`)
 
 Always preview first with `--dry-run`, and verify a recent backup exists before upgrading:
 
 ```bash
 keel backup --data /etc/keel --policy pol-default
 keel upgrade --dry-run
-sudo keel upgrade --version v1.1.2 --install-dir /usr/local/bin
+sudo keel upgrade --version v1.3.0 --install-dir /usr/local/bin
 sudo systemctl restart keel.service
 keel healthcheck --addr 127.0.0.1:8090
 keel version --verbose
 ```
 
-`keel upgrade` downloads `keel-<os>-<arch>` and `SHA256SUMS.txt` over TLS 1.2+, verifies the SHA-256 hash, preserves the previous binary at `/usr/local/bin/keel.prev`, and performs an atomic rename.
+Both `keel upgrade` and `scripts/install.sh` resolve `latest` once (avoiding TOCTOU drift between binary and checksum downloads), normalize missing `v` version prefixes, verify SHA-256 over TLS 1.2+, preserve the previous binary at `<install-dir>/keel.prev`, and swap atomically.
 
-Alternatively, re-run `scripts/install.sh` with `--upgrade`:
+Alternatively, upgrade in one step with `scripts/install.sh --upgrade` (which automatically restarts an active `keel.service`, runs `keel healthcheck --addr`, and **auto-rolls back to `keel.prev`** if the healthcheck fails):
 
 ```bash
-sudo sh scripts/install.sh --upgrade --version v1.1.2 --service systemd --profile safe
+sudo sh scripts/install.sh --upgrade --version v1.3.0 --service systemd --profile safe --addr 127.0.0.1:8090
+```
+
+Non-root installs without `systemd` are supported via `--service none`:
+
+```bash
+sh scripts/install.sh --service none --install-dir "$HOME/.local/bin" --data-dir "$HOME/.keel"
 ```
 
 ### Instant Binary Rollback
 
-If an upgrade misbehaves, restore `.prev` and restart:
+Restore `.prev` and restart via `install.sh --rollback` (or manually):
 
 ```bash
+sudo sh scripts/install.sh --rollback --install-dir /usr/local/bin --service systemd
+# Or manually:
 sudo mv /usr/local/bin/keel.prev /usr/local/bin/keel
 sudo systemctl restart keel.service
 keel healthcheck --addr 127.0.0.1:8090
 ```
 
-Configuration files remain plain JSON/YAML/text and are backward-compatible across `v1.0.x`–`v1.1.x` (Keel reads legacy `KEELENC1` encrypted backups in addition to writing `KEELENC2`).
+Configuration files remain plain JSON/YAML/text and are backward-compatible across `v1.0.x`–`v1.3.x` (Keel reads legacy `KEELENC1` encrypted backups in addition to writing `KEELENC2`).
 
 ## Encrypted Backups (`KEELENC2`) & Disaster Recovery
 

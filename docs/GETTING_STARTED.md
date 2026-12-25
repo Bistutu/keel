@@ -55,10 +55,11 @@ If you need Keel to apply live firewall rules (`nft`/`ufw`/`iptables`), reload s
 curl -fsSL https://raw.githubusercontent.com/Bistutu/keel/main/scripts/install.sh | sudo sh -s -- --service systemd --profile operator
 ```
 
-To pin a version or install from a local binary you copied over:
+To pin a version, customize listen address, install non-root (`--service none`), or install from a local binary:
 
 ```bash
-sudo sh scripts/install.sh --version v1.1.2 --data-dir /etc/keel
+sudo sh scripts/install.sh --version v1.3.0 --data-dir /etc/keel --addr 127.0.0.1:8090
+sh scripts/install.sh --service none --install-dir "$HOME/.local/bin" --data-dir "$HOME/.keel"
 sudo sh scripts/install.sh --from-file ./keel-linux-amd64 --service systemd --profile safe
 ```
 
@@ -67,7 +68,7 @@ sudo sh scripts/install.sh --from-file ./keel-linux-amd64 --service systemd --pr
 Download the binary (or `.tar.gz` archive) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Bistutu/keel/releases):
 
 ```bash
-VER="v1.1.2"
+VER="v1.3.0"
 ARCH="linux-amd64"   # or linux-arm64, linux-armv7, darwin-amd64, darwin-arm64
 BASE="https://github.com/Bistutu/keel/releases/download/${VER}"
 
@@ -79,9 +80,11 @@ sudo install -m 0755 "keel-${ARCH}" /usr/local/bin/keel
 keel version --verbose
 ```
 
-### Option 3: Docker Compose
+### Option 3: Docker Compose & GHCR Multi-Arch Images
 
-Keel publishes a reference hardened `docker-compose.yml` (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, host port bound to `127.0.0.1:8090`).
+Keel publishes multi-arch images (`linux/amd64`, `linux/arm64`, `linux/arm/v7`) to `ghcr.io/bistutu/keel` for both `runtime-alpine` (default, UID `10001`) and non-root scratch `runtime-minimal` (`:1.3.0-minimal`, `:minimal`, UID `10001`). Both targets use `ENTRYPOINT ["/usr/local/bin/keel"]` + `CMD ["serve"]` so `KEEL_DATA_DIR` / `KEEL_BIND_ADDR` env vars and CLI subcommands (`docker run ... doctor|version|reset-password`) work directly.
+
+Using the reference hardened `docker-compose.yml` (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, host port bound to `127.0.0.1:8090`, log rotation):
 
 ```bash
 git clone https://github.com/Bistutu/keel.git
@@ -89,10 +92,12 @@ cd keel
 
 # Review ports, environment, and optional Docker socket proxy settings before starting
 docker compose up -d
+# Optional: enable the built-in filtered Docker socket proxy profile
+docker compose --profile docker-proxy up -d
 docker compose ps
 ```
 
-Inside the container, Keel binds `0.0.0.0:8090` so Docker port publishing works, while the host side stays restricted to `127.0.0.1:8090`. To manage host Docker containers safely, prefer a filtered socket proxy (`DOCKER_HOST=tcp://docker-proxy:2375`) rather than mounting `/var/run/docker.sock` directly. See [Configuration Reference](./CONFIGURATION.md#environment-variables) and [Day-2 Operations](./OPERATIONS.md#running-under-docker-compose).
+Inside the container, Keel binds `0.0.0.0:8090` so Docker port publishing works, while the host side stays restricted to `127.0.0.1:8090`. To manage host Docker containers safely, prefer the built-in `docker-proxy` profile (`DOCKER_HOST=tcp://docker-proxy:2375` on an internal network) rather than mounting `/var/run/docker.sock` directly. See [Configuration Reference](./CONFIGURATION.md#environment-variables) and [Day-2 Operations](./OPERATIONS.md#running-under-docker-compose).
 
 ### Option 4: Build from Source
 

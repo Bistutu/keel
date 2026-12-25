@@ -18,7 +18,7 @@ An open-source server control plane built on plain files — no database lock-in
 
 </div>
 
-Keel **v1.1.2** ships as a single static Go binary (`CGO_ENABLED=0`) with **zero third-party Go dependencies** and **zero runtime npm dependencies**. You don't need Postgres, Redis, Python, or background daemons just to run your control panel. Every site, Compose stack, `systemd` unit, firewall rule set, and scheduled task lives as plain, human-readable files on disk — **uninstall Keel anytime and your services keep running**.
+Keel **v1.3.0** ships as a single static Go binary (`CGO_ENABLED=0`) with **zero third-party Go dependencies** and **zero runtime npm dependencies**. You don't need Postgres, Redis, Python, or background daemons just to run your control panel. Every site, Compose stack, `systemd` unit, firewall rule set, and scheduled task lives as plain, human-readable files on disk — **uninstall Keel anytime and your services keep running**.
 
 <div align="center">
 <table>
@@ -37,7 +37,7 @@ Keel **v1.1.2** ships as a single static Go binary (`CGO_ENABLED=0`) with **zero
 
 ## Why Keel?
 
-| Dimension | Legacy Panels / Heavy PaaS | **Keel v1.1.2** |
+| Dimension | Legacy Panels / Heavy PaaS | **Keel v1.3.0** |
 | :--- | :--- | :--- |
 | **Source of truth** | Opaque internal database; hard to migrate | **Plain files on disk** + optional local Git sync |
 | **Manual SSH edits** | Silently overwritten on the next save | **SHA-256 drift detection** with one-click Adopt or Rollback |
@@ -52,16 +52,16 @@ Keel **v1.1.2** ships as a single static Go binary (`CGO_ENABLED=0`) with **zero
 - **Zero lock-in, plain files first**: Reverse-proxy configs (`Caddyfile` / Nginx server blocks), Docker Compose stacks, `systemd` units, firewall rules, and cron schedules are stored as standard files you can inspect, edit over SSH, or sync to local Git.
 - **Safe and reversible changes**: Changes validate before applying (`caddy validate`, `nginx -t`, `nft -c`, `sshd -t -f`), produce unified diffs, save content-addressed revision snapshots, and write atomically. Manual SSH edits are flagged via SHA-256 drift detection so you can adopt or revert them without surprises.
 - **Built-in lock-out protection**: Firewall updates enforce protected management ports (default `[22, 8090]`), guard published Docker ports via `keel_docker_guard`, and arm a persisted 60-second Deadman timer that automatically restores prior rules if you lose connectivity.
-- **AI-agent ready with human guardrails**: Dual-transport MCP server (`keel mcp` stdio + `POST /mcp` HTTP) exposes **20 scoped tools**, **6 resources**, **4 URI templates**, and **6 prompts**. Agents default to `propose_only` — secrets (`read_sensitive`) stay isolated, high-risk approvals require explicit confirmation, and multi-step Change Plans roll back in strict LIFO order on failure.
+- **AI-agent ready with human guardrails**: Dual-transport MCP server (`keel mcp` stdio + `POST /mcp` HTTP) exposes **20 scoped tools**, **13 static resources**, **6 URI templates**, and **6 prompts**. Agents default to `propose_only` — secrets (`read_sensitive`) stay isolated, high-risk approvals require explicit confirmation, and multi-step Change Plans roll back in strict LIFO order on failure.
 - **Complete day-1 to day-2 server workflows**:
-  - **Sites & HTTPS**: Caddy/Nginx reverse proxy with multi-upstream LB, redirects, IP allow/deny, `basic_auth`, gzip, rate limiting, access-log analytics, and Let's Encrypt v2 ACME (`http-01` / `dns-01`, defaulting to staging until you opt into production).
-  - **Containers, Apps & Services**: Docker Compose stack management, Docker Explorer (containers, images, volumes, networks, `df`, `prune`), `docker run` → Compose converter, native `systemd` units, and **24 offline embedded app templates** across 10 categories.
-  - **Databases**: MySQL, MariaDB, PostgreSQL, Redis, and SQLite with vaulted passwords, read-only query workbench by default, DB-scoped user creation, and `0600` gzip + SHA-256 dumps.
-  - **Security & Access**: `sshd_config` diff/backup/`sshd -t`, `authorized_keys` CRUD, Fail2ban status & unban, active host sessions, `/etc/hosts` editor, multi-user RBAC (`admin`/`operator`/`viewer`), TOTP 2FA, and `sessionOnly` boundaries on sensitive API routes.
-  - **Operations & Recovery**: 6 built-in cron task types (`shell`, `backup_site`, `backup_db`, `url_curl`, `clean_logs`, `renew_ssl`), streaming encrypted `KEELENC2` backups (reads legacy `KEELENC1`) with two-pass restore safety, tiered host metrics, **8** alert rule types across **4** channels (Webhook, Slack, Discord, Telegram), jailed file manager (`.keel-trash`, batch ops, archive/extract), allow-list diagnostic console, gated WebSocket terminal, and live SSE logs.
+  - **Sites & HTTPS**: Caddy/Nginx reverse proxy with multi-upstream LB, redirects, IP allow/deny, `basic_auth`, gzip, real Nginx rate limiting, access-log analytics, and Let's Encrypt v2 ACME (`http-01` / `dns-01` via Cloudflare, AliDNS, or DNSPod, defaulting to staging until you opt into production) with background auto-renewal.
+  - **Containers, Apps & Services**: Direct `/var/run/docker.sock` HTTP/1.1 client with CLI fallback, Docker Compose stack management, Docker Explorer (containers, images, volumes, networks, `df`, `prune`), `docker run` → Compose converter, native `systemd` units, and **24 offline embedded app templates** across 10 categories.
+  - **Databases**: MySQL, MariaDB, PostgreSQL, Redis, and SQLite with vaulted passwords, read-only query workbench by default, DB-scoped user creation, and streaming `0600` gzip + SHA-256 dumps.
+  - **Security & Access**: `sshd_config` diff/backup/`sshd -t`, `authorized_keys` CRUD, Fail2ban status & unban, active host sessions, `/etc/hosts` editor, multi-user RBAC (`admin`/`operator`/`viewer`), TOTP 2FA, tamper-evident SHA-256 audit hash chain, and `sessionOnly` boundaries on sensitive API routes.
+  - **Operations & Recovery**: 6 built-in cron task types (`shell`, `backup_site_config`, `backup_db`, `url_curl`, `clean_keel_logs`, `renew_ssl`), streaming encrypted `KEELENC2` backups (reads legacy `KEELENC1`) with S3-compatible off-site DR and two-pass restore safety, tiered host metrics, active HTTP/TCP uptime probes, **9** alert rule types across **9** notification channels (Webhook, Slack, Discord, Telegram, DingTalk, Feishu, WeCom, Bark, Ntfy), jailed file manager (`.keel-trash`, batch ops, archive/extract), allow-list diagnostic console, gated `xterm.js` WebSocket PTY terminal, and live SSE logs.
 - **Honest driver detection**: When optional OS tools (`caddy`, `nginx`, `docker`, `nft`, `ufw`, `iptables`, `systemctl`, DB CLIs) aren't installed, Keel explicitly reports `dry_run: true` instead of simulating success.
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for internal technical specifications (embedded asset sizes, `KEELENC2` binary layout, SSRF dialer, and package breakdown).
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for internal technical specifications (embedded asset sizes, `KEELENC2` binary layout, SSRF dialer, local simulation harness, and package breakdown).
 
 ## Quick Start
 
@@ -104,27 +104,29 @@ Open `http://127.0.0.1:8090` to create your admin account (no weak default passw
 }
 ```
 
-See [docs/MCP.md](./docs/MCP.md) for HTTP Bearer token setup, client configs, all **20 tools**, **6 resources**, **4 URI templates**, and **6 prompts**.
+See [docs/MCP.md](./docs/MCP.md) for HTTP Bearer token setup, client configs, all **20 tools**, **13 static resources**, **6 URI templates**, and **6 prompts**.
 
 ### Docker
 
 ```bash
-# Default Alpine runtime (ca-certificates, tzdata, git; non-root UID 10001)
-docker build -t keel:local .
-docker run -d --name keel -p 127.0.0.1:8090:8090 -v keel-data:/data keel:local
+# Pull published multi-arch GHCR image (linux/amd64, linux/arm64, linux/arm/v7; non-root UID 10001)
+docker run -d --name keel -p 127.0.0.1:8090:8090 -v keel-data:/data ghcr.io/bistutu/keel:latest
 
-# Minimal scratch target
+# Or build locally (runtime-alpine default, or non-root scratch runtime-minimal)
+docker build -t keel:local .
 docker build --target runtime-minimal -t keel:minimal .
 ```
 
-See [docker-compose.yml](./docker-compose.yml) for a hardened compose example (`read_only: true`, `cap_drop: [ALL]`, loopback bind).
+See [docker-compose.yml](./docker-compose.yml) for a hardened compose setup (`read_only: true`, `cap_drop: [ALL]`, loopback bind, log rotation, and opt-in `--profile docker-proxy`).
 
 ### Installer Script (Linux / macOS)
 
 ```bash
 sh scripts/install.sh --dry-run
 sh scripts/install.sh --service systemd --profile safe --dry-run
-sh scripts/install.sh --uninstall   # preserves managed data and running services
+sudo sh scripts/install.sh --upgrade --service systemd --profile safe   # auto-restarts, healthchecks & rolls back on failure
+sudo sh scripts/install.sh --rollback                                   # instant restore of keel.prev
+sh scripts/install.sh --uninstall                                       # preserves managed data and running services
 ```
 
 For complete installation and reverse-proxy setup, read [docs/GETTING_STARTED.md](./docs/GETTING_STARTED.md) and [docs/CONFIGURATION.md](./docs/CONFIGURATION.md).
@@ -145,6 +147,7 @@ keel revisions      [--data ./data] [--target ...]
 keel rollback       <revision-id> [--data ./data]
 keel drift          [--data ./data]
 keel backup         [--data ./data] [--policy pol-default] [--passphrase-env KEEL_BACKUP_KEY]
+keel audit          verify [--data ./data] [--full] [--json]
 keel token          create|list|revoke [--data ./data] [--name n] [--scope s] [--ttl 0] [id]
 keel seed           [--data ./data]
 keel version        [--verbose|--json]
@@ -153,12 +156,13 @@ keel version        [--verbose|--json]
 ## Testing & Verification
 
 ```bash
-# Full regression suite (0-dep audit, CSP/link audit, gofmt, vet, -race tests, web tests, install.sh dry-runs, cross-compile)
+# Full regression suite (0-dep audit, CSP/link/docs audit, gofmt, vet, -race tests, web tests, install.sh dry-runs, cross-compile)
 ./scripts/regression.sh
 ```
 
-- **Go packages**: `22` packages (`cmd/keel`, `web`, and `20` `internal/*` packages) tested with `-race` and zero external dependencies.
-- **Web unit tests**: `node --test --test-concurrency=1 web/tests/*.test.mjs`
+- **Go packages**: `24` packages (`cmd/keel`, `web`, and `22` `internal/*` packages including `internal/testsim`) tested with `-race` and zero third-party Go dependencies.
+- **Web unit & view tests**: `node --test --test-concurrency=1 web/tests/*.test.mjs`
+- **Local simulation & browser E2E**: `make test-sim`, `make test-e2e`
 - **Benchmarks**: `make bench`
 
 ## Documentation
@@ -170,7 +174,7 @@ Browse online on the [Keel Docs Portal](https://bistutu.github.io/keel/docs.html
 - [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) — CLI flags, env vars, storage layout & reverse proxies
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Config-as-Source design, pipeline, `KEELENC2`, package map & technical specs
 - [docs/API.md](./docs/API.md) — Complete REST, SSE & WebSocket API reference
-- [docs/MCP.md](./docs/MCP.md) — MCP setup, 20 tools, 6 resources, 4 URI templates & 6 prompts
+- [docs/MCP.md](./docs/MCP.md) — MCP setup, 20 tools, 13 static resources, 6 URI templates & 6 prompts
 - [docs/SECURITY.md](./docs/SECURITY.md) — Security model, `sessionOnly` boundary, SSRF guard & threat model
 - [docs/OPERATIONS.md](./docs/OPERATIONS.md) — `systemd`, upgrades, encrypted backups, drift & alerts runbook
 - [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md) — Diagnostics, common issues & FAQ

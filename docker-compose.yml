@@ -2,13 +2,20 @@
 # NOTE: Keel listens on 0.0.0.0:8090 *inside* the container so Docker port
 # publishing works; the host port below stays bound to 127.0.0.1 by default.
 # Access remotely via SSH tunnel, Tailscale, WireGuard, or a TLS reverse proxy.
+#
+# Pull prebuilt multi-arch images from GHCR (published on release tags):
+#   docker compose pull && docker compose up -d
+# Or build locally from source:
+#   docker compose up -d --build
+# Enable the optional read-only Docker socket proxy on an internal network:
+#   docker compose --profile docker-proxy up -d
 
 services:
   keel:
+    image: ghcr.io/bistutu/keel:latest
     build:
       context: .
       target: runtime-alpine
-    image: ghcr.io/bistutu/keel:latest
     container_name: keel
     restart: unless-stopped
     # Bind strictly to host loopback. Change only if behind a trusted VPN/proxy.
@@ -16,20 +23,23 @@ services:
       - "127.0.0.1:8090:8090"
     environment:
       - TZ=UTC
+      - HOME=/data
       - KEEL_DATA_DIR=/data
       - KEEL_BIND_ADDR=0.0.0.0:8090
       # Optional first-run setup guard for non-loopback deployments:
       # - KEEL_SETUP_TOKEN=replace-with-random-token
       # Optional full interactive shell opt-in (keep false unless required):
       - KEEL_ALLOW_SHELL=false
+      # When using `--profile docker-proxy`, uncomment to point Keel at the proxy:
+      # - DOCKER_HOST=tcp://docker-proxy:2375
     volumes:
       - keel_data:/data
       # ------------------------------------------------------------------
       # Optional Docker management (choose ONE):
       #
-      # Option A (RECOMMENDED): read-only/filtered socket proxy container.
-      #   Run tecnativa/docker-socket-proxy on an internal network and set
-      #   DOCKER_HOST=tcp://docker-proxy:2375 (never expose port 2375!).
+      # Option A (RECOMMENDED): enable the built-in `docker-proxy` profile below
+      #   (`docker compose --profile docker-proxy up -d`) and uncomment
+      #   DOCKER_HOST=tcp://docker-proxy:2375 above (never expose port 2375!).
       #
       # Option B (DIRECT): mounting docker.sock grants effective HOST ROOT
       #   equivalent permissions. Uncomment only if you accept that risk:
@@ -37,6 +47,9 @@ services:
     # If using Option B with non-root UID 10001, add your host docker GID:
     # group_add:
     #   - "999"
+    networks:
+      - default
+      - keel_proxy
     read_only: true
     tmpfs:
       - /tmp:size=64m,noexec,nosuid,nodev
@@ -44,12 +57,60 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
-      test: ["CMD", "/usr/local/bin/keel", "healthcheck", "--addr", "http://127.0.0.1:8090"]
+      test: ["CMD", "/usr/local/bin/keel", "healthcheck"]
       interval: 30s
       timeout: 3s
       retries: 3
       start_period: 5s
+
+  # Optional filtered Docker socket proxy isolated on an internal-only network.
+  # Start with: docker compose --profile docker-proxy up -d
+  docker-proxy:
+    profiles: ["docker-proxy"]
+    image: tecnativa/docker-socket-proxy:0.3
+    container_name: keel-docker-proxy
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /run
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      - CONTAINERS=1
+      - IMAGES=1
+      - INFO=1
+      - NETWORKS=1
+      - VOLUMES=1
+      - PING=1
+      - VERSION=1
+      # Keep POST=0 for read-only Docker inspection; set POST=1 only if you
+      # intentionally allow Keel to start/stop/restart containers via the proxy.
+      - POST=0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - keel_proxy
+
+networks:
+  keel_proxy:
+    internal: true
 
 volumes:
   keel_data:
