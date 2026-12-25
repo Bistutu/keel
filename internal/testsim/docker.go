@@ -116,11 +116,18 @@ type DockerServer struct {
 	closed     bool
 }
 
-// NewDockerServer starts a stateful fake Docker Engine Unix socket server in t.TempDir()
+// NewDockerServer starts a stateful fake Docker Engine Unix socket server in a short
+// temporary directory (staying well under macOS's 104-byte sockaddr_un.sun_path limit)
 // and registers automatic cleanup.
 func NewDockerServer(t testing.TB) *DockerServer {
 	t.Helper()
-	sockPath := filepath.Join(t.TempDir(), "docker.sock")
+	dir, err := os.MkdirTemp("/tmp", "kds-*")
+	if err != nil {
+		dir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	}
+	sockPath := filepath.Join(dir, "d.sock")
 	srv, err := StartDockerServer(sockPath)
 	if err != nil {
 		t.Fatalf("testsim.StartDockerServer: %v", err)

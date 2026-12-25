@@ -194,7 +194,7 @@ jobs:
           diff -rq docs/assets site/assets
           export PATH="$HOME/go/bin:$PATH"
           if ! command -v govulncheck >/dev/null 2>&1; then
-            (cd /tmp && GOBIN="$HOME/go/bin" go install golang.org/x/vuln/cmd/govulncheck@latest)
+            (cd /tmp && GOBIN="$HOME/go/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.1.4)
           fi
           govulncheck ./...
 

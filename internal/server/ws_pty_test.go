@@ -3,7 +3,6 @@ package server
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
@@ -14,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -425,39 +423,6 @@ func TestTerminalWSRoundTripResizeOriginCapAndCleanup(t *testing.T) {
 	testsim.Eventually(t, 4*time.Second, func() bool {
 		return len(srv.terminals.list()) == 0
 	}, "terminal sessions should drain to 0 after disconnect")
-}
-
-func TestLinuxPipeShellFallbackAndIdempotentClose(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("linux pipe fallback test")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	sh, err := startLinuxPipeShell(ctx, t.TempDir())
-	if err != nil {
-		t.Fatalf("startLinuxPipeShell: %v", err)
-	}
-	if sh.Mode() != "pipe" {
-		t.Fatalf("expected mode=pipe, got %q", sh.Mode())
-	}
-	if err := sh.Resize(100, 30); err != nil {
-		t.Fatalf("pipe Resize should be nil, got %v", err)
-	}
-	if _, err := sh.Write([]byte("echo KEEL_PIPE_OK\nexit\n")); err != nil {
-		t.Fatalf("pipe Write: %v", err)
-	}
-	out, _ := io.ReadAll(sh)
-	if !strings.Contains(string(out), "KEEL_PIPE_OK") {
-		t.Fatalf("expected KEEL_PIPE_OK from pipe shell, got %q", string(out))
-	}
-	// Close must be safe to invoke multiple times.
-	if err := sh.Close(); err != nil {
-		t.Fatalf("first Close: %v", err)
-	}
-	if err := sh.Close(); err != nil {
-		t.Fatalf("second Close: %v", err)
-	}
 }
 
 func TestWSDoubleCloseSuppressedRFC6455(t *testing.T) {

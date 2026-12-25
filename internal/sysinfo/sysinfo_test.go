@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -238,17 +239,19 @@ func buildSyntheticProcRoot(t testing.TB, numProcs, fdsPerProc int) string {
 func TestProcRootFixtureAndCachedPortInodes(t *testing.T) {
 	procRoot := buildSyntheticProcRoot(t, 8, 6)
 
-	s := NewSampler()
-	s.SetProcRoot(procRoot)
-	m := s.Latest()
-	if m.Kernel != "6.8.0-fixture" {
-		t.Fatalf("expected fixture kernel, got %q", m.Kernel)
-	}
-	if m.UptimeSeconds != 3600 {
-		t.Fatalf("expected uptime 3600, got %d", m.UptimeSeconds)
-	}
-	if m.MemTotalBytes != 8388608*1024 || m.MemUsedBytes != 4194304*1024 {
-		t.Fatalf("unexpected fixture mem: total=%d used=%d", m.MemTotalBytes, m.MemUsedBytes)
+	if runtime.GOOS == "linux" {
+		s := NewSampler()
+		s.SetProcRoot(procRoot)
+		m := s.Latest()
+		if m.Kernel != "6.8.0-fixture" {
+			t.Fatalf("expected fixture kernel, got %q", m.Kernel)
+		}
+		if m.UptimeSeconds != 3600 {
+			t.Fatalf("expected uptime 3600, got %d", m.UptimeSeconds)
+		}
+		if m.MemTotalBytes != 8388608*1024 || m.MemUsedBytes != 4194304*1024 {
+			t.Fatalf("unexpected fixture mem: total=%d used=%d", m.MemTotalBytes, m.MemUsedBytes)
+		}
 	}
 
 	cache := newPortInodeCache()

@@ -15,9 +15,19 @@ import (
 	"github.com/Bistutu/keel/internal/store"
 )
 
+func shortUnixTempDir(tb testing.TB) string {
+	tb.Helper()
+	dir, err := os.MkdirTemp("/tmp", "kds-*")
+	if err != nil {
+		return tb.TempDir()
+	}
+	tb.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
 func startMockDockerSocket(t *testing.T, handler http.Handler) string {
 	t.Helper()
-	sockPath := filepath.Join(t.TempDir(), "docker.sock")
+	sockPath := filepath.Join(shortUnixTempDir(t), "d.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen unix %s: %v", sockPath, err)
@@ -502,7 +512,7 @@ func TestDockerSockInfoInspectLogsCacheAndDiscovery(t *testing.T) {
 	}
 
 	// 5. Auto-discovery across rootless XDG_RUNTIME_DIR / Podman / macOS paths
-	xdgDir := t.TempDir()
+	xdgDir := shortUnixTempDir(t)
 	podmanDir := filepath.Join(xdgDir, "podman")
 	if err := os.MkdirAll(podmanDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -577,7 +587,7 @@ func BenchmarkDockerSockInfo(b *testing.B) {
 	mux.HandleFunc("/info", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"ServerVersion":"27.3.1","OperatingSystem":"Ubuntu 24.04","Architecture":"x86_64","NCPU":4,"MemTotal":8589934592,"Containers":2,"ContainersRunning":2,"ContainersStopped":0,"Images":4}`))
 	})
-	sockPath := filepath.Join(b.TempDir(), "docker.sock")
+	sockPath := filepath.Join(shortUnixTempDir(b), "d.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		b.Fatal(err)
@@ -613,7 +623,7 @@ func BenchmarkListContainersCached(b *testing.B) {
 	mux.HandleFunc("/containers/json", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`[{"Id":"abcdef1234567890","Names":["/web"],"Image":"nginx:alpine","State":"running","Status":"Up 1h","Created":1766246400,"Labels":{"com.docker.compose.project":"keel-web"},"Ports":[{"IP":"127.0.0.1","PrivatePort":80,"PublicPort":8080,"Type":"tcp"}]}]`))
 	})
-	sockPath := filepath.Join(b.TempDir(), "docker.sock")
+	sockPath := filepath.Join(shortUnixTempDir(b), "d.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		b.Fatal(err)
