@@ -1,5 +1,5 @@
 // View 17: Security, SSH Hardening, Fail2ban, Active Logins & System Toolbox (#/security).
-// Uses keelAPI directly, de-boxed header + tabs-underline synced via syncTabParam,
+// Uses keelAPI directly, de-boxed header + tabs-underline synced via syncTabParam + wireTablist,
 // security?tab=hosts deep-link support, useUnsavedGuard, zero inline styles/handlers, 100% i18n.
 
 import { api, keelAPI } from '../api.js';
@@ -14,18 +14,31 @@ import {
   nextID,
   useUnsavedGuard,
   prefersReducedMotion,
+  wireTablist,
+  setFieldError,
 } from '../core/dom.js';
 import { renderDiff, bindDiffControls } from '../core/diff.js';
 import { syncTabParam } from '../core/router.js';
 import { icon } from '../icons.js';
 import { emptyState, errorCard, skeletonView } from '../core/widgets.js';
 
-function triggerTabEnter(node) {
-  if (!node) return;
-  node.classList.remove('view-enter');
-  void node.offsetWidth;
-  node.classList.add('view-enter');
-  node.addEventListener('animationend', () => node.classList.remove('view-enter'), { once: true });
+function isValidIP(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  if (s.includes('.')) {
+    const parts = s.split('.');
+    return parts.length === 4 && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255);
+  }
+  if (s.includes(':') && /^[0-9a-fA-F:]+$/.test(s)) {
+    const dbl = s.split('::');
+    if (dbl.length > 2) return false;
+    const left = dbl[0] ? dbl[0].split(':') : [];
+    const right = dbl.length === 2 && dbl[1] ? dbl[1].split(':') : [];
+    const groups = [...left, ...right];
+    if (!groups.every((g) => /^[0-9a-fA-F]{1,4}$/.test(g))) return false;
+    return dbl.length === 2 ? groups.length < 8 : groups.length === 8;
+  }
+  return false;
 }
 
 export async function mount(el, ctx) {
@@ -49,12 +62,21 @@ export async function mount(el, ctx) {
   ];
 
   let renderSeq = 0;
+  let skelTimer = null;
   let tabIsDirty = () => false;
   const setDirtyChecker = (fn) => {
     tabIsDirty = typeof fn === 'function' ? fn : () => false;
   };
+  const clearSkelTimer = () => {
+    if (skelTimer !== null) {
+      clearTimeout(skelTimer);
+      skelTimer = null;
+    }
+  };
+
   const unsavedGuard = useUnsavedGuard(() => tabIsDirty());
   ctx.scope.onCleanup(() => {
+    clearSkelTimer();
     tabIsDirty = () => false;
     unsavedGuard.dispose();
   });
@@ -68,49 +90,56 @@ export async function mount(el, ctx) {
     </header>
     <div class="tabs-underline" role="tablist" id="sec-tabs">
       ${tabs
-        .map(
-          (tb) => `<button type="button" class="tab-btn${tb.id === tab ? ' active' : ''}" role="tab" aria-selected="${tb.id === tab ? 'true' : 'false'}" data-tab="${esc(tb.id)}">${icon(tb.icon, 14)}<span>${esc(tb.label)}</span></button>`
-        )
+        .map((tb) => {
+          const on = tb.id === tab;
+          return `<button type="button" class="tab-btn${on ? ' active' : ''}" role="tab" aria-selected="${on ? 'true' : 'false'}" tabindex="${on ? '0' : '-1'}" aria-controls="sec-body" data-tab="${esc(tb.id)}" data-text="${esc(tb.label)}">${icon(tb.icon, 14)}<span>${esc(tb.label)}</span></button>`;
+        })
         .join('')}
     </div>
-    <div class="card" id="sec-body"></div>
+    <div class="stack-v" id="sec-body" role="tabpanel"></div>
   </div>`;
 
-  const syncTabsUI = () => {
-    el.querySelectorAll('#sec-tabs .tab-btn').forEach((b) => {
-      const active = b.dataset.tab === tab;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-  };
+  const tabsEl = el.querySelector('#sec-tabs');
+  const body = el.querySelector('#sec-body');
 
-  const renderTab = async ({ animate = false } = {}) => {
+  const renderTab = async () => {
     const seq = ++renderSeq;
     const isStale = () => ctx.scope.signal.aborted || seq !== renderSeq;
+    clearSkelTimer();
     setDirtyChecker(() => false);
-    syncTabsUI();
+    tabCtl.sync(tab);
 
-    const body = el.querySelector('#sec-body');
     if (!body) return;
-    body.innerHTML = `<div class="card-body">${skeletonView('cards')}</div>`;
-    if (animate) triggerTabEnter(body);
+    skelTimer = setTimeout(() => {
+      skelTimer = null;
+      if (!isStale()) {
+        body.innerHTML = skeletonView('cards');
+      }
+    }, 140);
 
-    const reload = () => renderTab({ animate: false });
-    if (tab === 'fail2ban') {
-      await renderFail2ban(body, ctx, { reload, isStale, banPrefill });
-    } else if (tab === 'toolbox') {
-      const shouldFocusHosts = focusHosts;
-      focusHosts = false;
-      await renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focusHosts: shouldFocusHosts });
-    } else {
-      await renderSSH(body, ctx, { reload, isStale, setDirtyChecker });
+    const reload = () => renderTab();
+    try {
+      if (tab === 'fail2ban') {
+        await renderFail2ban(body, ctx, { reload, isStale, banPrefill, clearSkelTimer });
+      } else if (tab === 'toolbox') {
+        const shouldFocusHosts = focusHosts;
+        focusHosts = false;
+        await renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focusHosts: shouldFocusHosts, clearSkelTimer });
+      } else {
+        await renderSSH(body, ctx, { reload, isStale, setDirtyChecker, clearSkelTimer });
+      }
+    } finally {
+      if (seq === renderSeq) clearSkelTimer();
     }
   };
 
-  el.querySelectorAll('#sec-tabs .tab-btn').forEach((b) =>
-    b.addEventListener('click', async () => {
-      const nextTab = b.dataset.tab;
-      if (!nextTab || nextTab === tab) return;
+  const tabCtl = wireTablist(
+    tabsEl,
+    async (nextTab) => {
+      if (!nextTab || !valid.includes(nextTab) || nextTab === tab) {
+        tabCtl.sync(tab);
+        return;
+      }
       if (tabIsDirty()) {
         const ok = await confirmDialog({
           title: t('common.unsavedChanges'),
@@ -118,15 +147,19 @@ export async function mount(el, ctx) {
           confirmLabel: t('common.discardBtn'),
           danger: true,
         });
-        if (!ok) return;
+        if (!ok || ctx.scope.signal.aborted) {
+          tabCtl.sync(tab);
+          return;
+        }
       }
       tab = nextTab;
       syncTabParam(tab);
-      await renderTab({ animate: true });
-    })
+      await renderTab();
+    },
+    { scope: ctx.scope }
   );
 
-  await renderTab({ animate: false });
+  await renderTab();
 }
 
 function yesNoOptions(current, t, allowProhibit = false) {
@@ -142,15 +175,15 @@ function yesNoOptions(current, t, allowProhibit = false) {
 }
 
 function renderTabError(body, t, err, reload) {
-  body.innerHTML = `<div class="card-body">${errorCard({
+  body.innerHTML = errorCard({
     message: err?.message || t('common.error'),
     code: err?.code || 'ERROR',
     retryLabel: t('common.retry'),
-  })}</div>`;
+  });
   body.querySelector('[data-retry-view]')?.addEventListener('click', () => reload());
 }
 
-async function renderSSH(body, ctx, { reload, isStale, setDirtyChecker }) {
+async function renderSSH(body, ctx, { reload, isStale, setDirtyChecker, clearSkelTimer }) {
   const t = ctx.t;
   let sshResp;
   let keysResp = [];
@@ -171,50 +204,59 @@ async function renderSSH(body, ctx, { reload, isStale, setDirtyChecker }) {
     }
   } catch (err) {
     if (isStale()) return;
+    clearSkelTimer();
     renderTabError(body, t, err, reload);
     return;
   }
 
+  clearSkelTimer();
   const s = sshResp?.settings || sshResp || {};
   const dryRun = Boolean(sshResp?.dry_run);
   let keys = asArray(Array.isArray(keysResp) ? keysResp : keysResp?.keys);
 
   body.innerHTML = `
-    <div class="card-head">
-      <div>
-        <h2 class="card-title">${esc(t('secSSHTitle'))}</h2>
-        <div class="card-sub">${esc(t('sec.sshBackupNote'))}</div>
-      </div>
-      <div class="row gap-xs">
-        <span class="badge warn" id="ssh-dirty-badge" hidden>${esc(t('common.unsavedChanges'))}</span>
-        ${dryRun ? `<span class="badge warn">${esc(t('dryRunBadge'))}</span>` : ''}
-      </div>
-    </div>
-    <div class="card-body stack-v">
-      <div class="auth-warning">${icon('alertTriangle', 14)}<span>${esc(t('sec.sshRiskWarn'))}</span></div>
-      <div class="form-row-3" id="ssh-form-grid">
-        <div class="field"><label for="ssh-port">${esc(t('db.connPort'))}</label><input class="input num" type="number" id="ssh-port" min="1" max="65535" value="${esc(s.port || '')}" placeholder="${esc(s.port || 22)}" /></div>
-        <div class="field"><label for="ssh-root">${esc(t('secSSHRootLogin'))}</label><select class="select" id="ssh-root">${yesNoOptions(s.permit_root_login, t, true)}</select></div>
-        <div class="field"><label for="ssh-pw">${esc(t('secSSHPasswordAuth'))}</label><select class="select" id="ssh-pw">${yesNoOptions(s.password_authentication, t)}</select></div>
-        <div class="field"><label for="ssh-pk">${esc(t('secSSHPubkeyAuth'))}</label><select class="select" id="ssh-pk">${yesNoOptions(s.pubkey_authentication, t)}</select></div>
-        <div class="field"><label for="ssh-tries">${esc(t('secSSHMaxAuthTries'))}</label><input class="input num" type="number" id="ssh-tries" min="1" max="20" value="${esc(s.max_auth_tries || '')}" placeholder="6" /></div>
-        <div class="field"><label for="ssh-x11">${esc(t('secSSHX11'))}</label><select class="select" id="ssh-x11">${yesNoOptions(s.x11_forwarding, t)}</select></div>
-        <div class="field"><label for="ssh-grace">${esc(t('secSSHLoginGrace'))}</label><input class="input num" type="number" id="ssh-grace" min="1" max="600" value="${esc(s.login_grace_time || '')}" placeholder="120" /></div>
-        <div class="field"><label for="ssh-alive">${esc(t('secSSHClientAlive'))}</label><input class="input num" type="number" id="ssh-alive" min="0" max="3600" value="${esc(s.client_alive_interval || '')}" placeholder="300" /></div>
-        <div class="field"><label for="ssh-cnt">${esc(t('secSSHClientAliveMax'))}</label><input class="input num" type="number" id="ssh-cnt" min="0" max="20" value="${esc(s.client_alive_count_max || '')}" placeholder="3" /></div>
-      </div>
-      <div class="row-between">
-        <span class="text-xs subtle">${esc(t('sec.sshDeadmanNote'))}</span>
-        <div class="action-group">
-          <button type="button" class="btn" id="ssh-prev">${esc(t('sec.sshPreviewBtn'))}</button>
-          <button type="button" class="btn btn-primary" id="ssh-save">${esc(t('sec.sshSaveBtn'))}</button>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">${esc(t('secSSHTitle'))}</h2>
+          <div class="card-sub">${esc(t('sec.sshBackupNote'))}</div>
+        </div>
+        <div class="row gap-xs">
+          <span class="badge warn" id="ssh-dirty-badge" hidden>${esc(t('common.unsavedChanges'))}</span>
+          ${dryRun ? `<span class="badge warn">${esc(t('dryRunBadge'))}</span>` : ''}
         </div>
       </div>
-      <div id="ssh-diff-box"></div>
+      <div class="card-body stack-v">
+        <div class="inline-alert warn">${icon('alert-triangle', 15)}<span>${esc(t('sec.sshRiskWarn'))}</span></div>
+        <div class="form-row-3" id="ssh-form-grid">
+          <div class="field"><label for="ssh-port">${esc(t('db.connPort'))}</label><input class="input num" type="number" id="ssh-port" min="1" max="65535" value="${esc(s.port || '')}" placeholder="${esc(s.port || 22)}" /></div>
+          <div class="field"><label for="ssh-root">${esc(t('secSSHRootLogin'))}</label><select class="select" id="ssh-root">${yesNoOptions(s.permit_root_login, t, true)}</select></div>
+          <div class="field"><label for="ssh-pw">${esc(t('secSSHPasswordAuth'))}</label><select class="select" id="ssh-pw">${yesNoOptions(s.password_authentication, t)}</select></div>
+          <div class="field"><label for="ssh-pk">${esc(t('secSSHPubkeyAuth'))}</label><select class="select" id="ssh-pk">${yesNoOptions(s.pubkey_authentication, t)}</select></div>
+          <div class="field"><label for="ssh-tries">${esc(t('secSSHMaxAuthTries'))}</label><input class="input num" type="number" id="ssh-tries" min="1" max="20" value="${esc(s.max_auth_tries || '')}" placeholder="6" /></div>
+          <div class="field"><label for="ssh-x11">${esc(t('secSSHX11'))}</label><select class="select" id="ssh-x11">${yesNoOptions(s.x11_forwarding, t)}</select></div>
+          <div class="field"><label for="ssh-grace">${esc(t('secSSHLoginGrace'))}</label><input class="input num" type="number" id="ssh-grace" min="1" max="600" value="${esc(s.login_grace_time || '')}" placeholder="120" /></div>
+          <div class="field"><label for="ssh-alive">${esc(t('secSSHClientAlive'))}</label><input class="input num" type="number" id="ssh-alive" min="0" max="3600" value="${esc(s.client_alive_interval || '')}" placeholder="300" /></div>
+          <div class="field"><label for="ssh-cnt">${esc(t('secSSHClientAliveMax'))}</label><input class="input num" type="number" id="ssh-cnt" min="0" max="20" value="${esc(s.client_alive_count_max || '')}" placeholder="3" /></div>
+        </div>
+        <div class="row-between">
+          <span class="text-xs subtle">${esc(t('sec.sshDeadmanNote'))}</span>
+          <div class="action-group">
+            <button type="button" class="btn" id="ssh-prev">${esc(t('sec.sshPreviewBtn'))}</button>
+            <button type="button" class="btn btn-primary" id="ssh-save">${esc(t('sec.sshSaveBtn'))}</button>
+          </div>
+        </div>
+        <div id="ssh-diff-box"></div>
+      </div>
+    </div>
 
-      <div class="row-between mt-md">
-        <h2 class="card-title" id="ssh-keys-heading">${esc(t('secSSHKeysTitle'))} (${keys.length})</h2>
-        <button type="button" class="btn btn-primary btn-sm" id="ssh-key-add">${icon('plus', 13)}<span>${esc(t('secSSHKeyAdd'))}</span></button>
+    <div class="card">
+      <div class="card-head">
+        <div class="row gap-xs">
+          <h2 class="card-title" id="ssh-keys-heading">${esc(t('secSSHKeysTitle'))}</h2>
+          <span class="badge num" id="ssh-keys-count">${keys.length}</span>
+        </div>
+        <button type="button" class="btn btn-sm" id="ssh-key-add">${icon('plus', 13)}<span>${esc(t('secSSHKeyAdd'))}</span></button>
       </div>
       <div class="table-wrap is-cards"><table class="responsive-table">
         <thead><tr><th>${esc(t('common.type'))}</th><th>SSH-2</th><th>${esc(t('sec.sshKeyName'))}</th><th>${esc(t('colActions'))}</th></tr></thead>
@@ -260,8 +302,8 @@ async function renderSSH(body, ctx, { reload, isStale, setDirtyChecker }) {
   formGrid?.addEventListener('change', syncSSHDirty);
 
   const paintKeys = () => {
-    const heading = body.querySelector('#ssh-keys-heading');
-    if (heading) heading.textContent = `${t('secSSHKeysTitle')} (${keys.length})`;
+    const countBadge = body.querySelector('#ssh-keys-count');
+    if (countBadge) countBadge.textContent = String(keys.length);
     const tbody = body.querySelector('#ssh-keys-body');
     if (!tbody) return;
     tbody.innerHTML =
@@ -350,11 +392,11 @@ async function renderSSH(body, ctx, { reload, isStale, setDirtyChecker }) {
       submitLabel: t('save'),
       initialFocus: '#sk-pub',
       bodyHTML: `<div class="field"><label for="sk-pub">${esc(t('secSSHKeyLabel'))}</label><textarea class="textarea ta-sm mono" id="sk-pub" name="public_key" placeholder="ssh-ed25519 AAAA..."></textarea></div>`,
-      onSubmit: async ({ form, setFieldError }) => {
+      onSubmit: async ({ form, setFieldError: setModalFieldError }) => {
         const ta = form.querySelector('#sk-pub');
         const pub = ta.value.trim();
         if (!pub) {
-          setFieldError(ta, t('common.required'));
+          setModalFieldError(ta, t('common.required'));
           ta.focus();
           return false;
         }
@@ -366,7 +408,7 @@ async function renderSSH(body, ctx, { reload, isStale, setDirtyChecker }) {
   });
 }
 
-async function renderFail2ban(body, ctx, { reload, isStale, banPrefill = '' }) {
+async function renderFail2ban(body, ctx, { reload, isStale, banPrefill = '', clearSkelTimer }) {
   const t = ctx.t;
   let f2b = { available: false, dry_run: true, jails: [] };
   let sessionsResp = [];
@@ -391,63 +433,80 @@ async function renderFail2ban(body, ctx, { reload, isStale, banPrefill = '' }) {
     }
   } catch (err) {
     if (isStale()) return;
+    clearSkelTimer();
     renderTabError(body, t, err, reload);
     return;
   }
 
-  const jails = asArray(f2b?.jails);
+  clearSkelTimer();
   const sessions = asArray(Array.isArray(sessionsResp) ? sessionsResp : sessionsResp?.sessions);
-  const defaultJail = jails[0]?.name || 'sshd';
+  const initialJails = asArray(f2b?.jails);
+  const defaultJail = initialJails[0]?.name || 'sshd';
+
+  const buildJailsRowsHTML = (jails) =>
+    jails.length === 0
+      ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'shield', title: t('secF2BEmpty') })}</td></tr>`
+      : jails
+          .map((j) => {
+            const ips = asArray(j.banned_ips);
+            return `<tr>
+              <td class="col-primary mono fw-500">${esc(j.name)}</td>
+              <td class="num text-xs" data-label="${esc(t('status.failed'))}">${esc(j.currently_failed || 0)} / ${esc(j.total_failed || 0)}</td>
+              <td class="num text-xs" data-label="${esc(t('sec.f2bBannedCount'))}">${esc(j.currently_banned || 0)} / ${esc(j.total_banned || 0)}</td>
+              <td data-label="${esc(t('sec.f2bIP'))}">${
+                ips.length === 0
+                  ? '-'
+                  : `<div class="row gap-xs">${ips
+                      .map(
+                        (ip) => `<button type="button" class="chip mono num" data-unban-jail="${esc(j.name)}" data-unban-ip="${esc(ip)}" title="${esc(t('secF2BUnban'))}" aria-label="${esc(t('secF2BUnban'))} ${esc(ip)}"><span>${esc(ip)}</span>${icon('x', 12)}</button>`
+                      )
+                      .join('')}</div>`
+              }</td>
+            </tr>`;
+          })
+          .join('');
 
   body.innerHTML = `
-    <div class="card-head">
-      <div>
-        <h2 class="card-title">${esc(t('secF2BTitle'))}</h2>
-        <div class="card-sub">${esc(f2b?.message || t('sec.f2bUnavailable'))}</div>
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">${esc(t('secF2BTitle'))}</h2>
+          <div class="card-sub" id="f2b-sub-msg">${esc(f2b?.message || t('sec.f2bUnavailable'))}</div>
+        </div>
+        <span class="badge ${f2b?.available && f2b?.active ? 'ok' : f2b?.dry_run ? 'warn' : ''}" id="f2b-status-badge">${esc(f2b?.available && f2b?.active ? t('status.active') : f2b?.dry_run ? t('dryRunBadge') : t('common.off'))}</span>
       </div>
-      <span class="badge ${f2b?.available && f2b?.active ? 'ok' : f2b?.dry_run ? 'warn' : ''}">${esc(f2b?.available && f2b?.active ? t('status.active') : f2b?.dry_run ? t('dryRunBadge') : t('common.off'))}</span>
-    </div>
-    <div class="card-body stack-v">
-      <div class="stack-v gap-sm">
-        <div class="form-row">
+      <div class="card-body stack-v">
+        <div class="form-row-3">
           <div class="field">
             <label for="f2b-ban-jail">${esc(t('sec.f2bJail'))}</label>
             <input class="input mono" id="f2b-ban-jail" value="${esc(defaultJail)}" placeholder="sshd" />
           </div>
           <div class="field">
             <label for="f2b-ban-ip">${esc(t('sec.f2bManualBan'))}</label>
-            <input class="input mono" id="f2b-ban-ip" value="${esc(banPrefill)}" placeholder="203.0.113.10" />
+            <input class="input mono num" id="f2b-ban-ip" value="${esc(banPrefill)}" placeholder="203.0.113.10" />
+          </div>
+          <div class="field">
+            <label class="sr-only" for="f2b-ban-btn">${esc(t('sec.f2bBanBtn'))}</label>
+            <div class="row mt-md">
+              <button type="button" class="btn btn-danger btn-sm" id="f2b-ban-btn">${icon('shield', 13)}<span>${esc(t('sec.f2bBanBtn'))}</span></button>
+            </div>
           </div>
         </div>
-        <div class="row">
-          <button type="button" class="btn btn-danger btn-sm" id="f2b-ban-btn">${icon('shield', 13)}<span>${esc(t('sec.f2bBanBtn'))}</span></button>
+
+        <div class="table-wrap is-cards"><table class="responsive-table">
+          <thead><tr><th>${esc(t('sec.f2bJail'))}</th><th>${esc(t('status.failed'))}</th><th>${esc(t('sec.f2bBannedCount'))}</th><th>${esc(t('sec.f2bIP'))}</th></tr></thead>
+          <tbody id="f2b-jails-body">${buildJailsRowsHTML(initialJails)}</tbody>
+        </table></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="row gap-xs">
+          <h2 class="card-title">${esc(t('secLoginsTitle'))}</h2>
+          <span class="badge num">${sessions.length}</span>
         </div>
       </div>
-
-      <div class="table-wrap is-cards"><table class="responsive-table">
-        <thead><tr><th>${esc(t('sec.f2bJail'))}</th><th>${esc(t('status.failed'))}</th><th>${esc(t('sec.f2bBannedCount'))}</th><th>${esc(t('sec.f2bIP'))}</th></tr></thead>
-        <tbody id="f2b-jails-body">${
-          jails.length === 0
-            ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'shield', title: t('secF2BEmpty') })}</td></tr>`
-            : jails
-                .map((j) => {
-                  const ips = asArray(j.banned_ips);
-                  return `<tr>
-                    <td class="col-primary mono fw-500">${esc(j.name)}</td>
-                    <td class="num text-xs" data-label="${esc(t('status.failed'))}">${esc(j.currently_failed || 0)} / ${esc(j.total_failed || 0)}</td>
-                    <td class="num text-xs" data-label="${esc(t('sec.f2bBannedCount'))}">${esc(j.currently_banned || 0)} / ${esc(j.total_banned || 0)}</td>
-                    <td data-label="${esc(t('sec.f2bIP'))}">${
-                      ips.length === 0
-                        ? '-'
-                        : `<div class="row gap-xs">${ips.map((ip) => `<button type="button" class="btn btn-sm" data-unban-jail="${esc(j.name)}" data-unban-ip="${esc(ip)}">${esc(ip)} · ${esc(t('secF2BUnban'))}</button>`).join('')}</div>`
-                    }</td>
-                  </tr>`;
-                })
-                .join('')
-        }</tbody>
-      </table></div>
-
-      <h2 class="card-title mt-md">${esc(t('secLoginsTitle'))} (${sessions.length})</h2>
       <div class="table-wrap is-cards"><table class="responsive-table">
         <thead><tr><th>${esc(t('sec.loginsColUser'))}</th><th>${esc(t('sec.loginsColTTY'))}</th><th>${esc(t('sec.loginsColHost'))}</th><th>${esc(t('sec.loginsColSince'))}</th></tr></thead>
         <tbody>${
@@ -455,7 +514,7 @@ async function renderFail2ban(body, ctx, { reload, isStale, banPrefill = '' }) {
             ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'users', title: t('secLoginsEmpty') })}</td></tr>`
             : sessions
                 .map(
-                  (s) => `<tr><td class="col-primary mono fw-500">${esc(s.user)}</td><td class="mono text-xs" data-label="${esc(t('sec.loginsColTTY'))}">${esc(s.terminal)}</td><td class="mono text-xs" data-label="${esc(t('sec.loginsColHost'))}">${esc(s.host || '-')}</td><td class="num text-xs" data-label="${esc(t('sec.loginsColSince'))}">${esc(s.login_at || '-')}</td></tr>`
+                  (s) => `<tr><td class="col-primary mono fw-500">${esc(s.user)}</td><td class="mono text-xs" data-label="${esc(t('sec.loginsColTTY'))}">${esc(s.terminal)}</td><td class="mono num text-xs" data-label="${esc(t('sec.loginsColHost'))}">${esc(s.host || '-')}</td><td class="num text-xs nowrap" data-label="${esc(t('sec.loginsColSince'))}">${esc(s.login_at || '-')}</td></tr>`
                 )
                 .join('')
         }</tbody>
@@ -463,15 +522,42 @@ async function renderFail2ban(body, ctx, { reload, isStale, banPrefill = '' }) {
     </div>
   `;
 
+  const refreshJailsInPlace = async () => {
+    try {
+      const next = await keelAPI.fail2ban(ctx.scope.signal);
+      if (isStale()) return;
+      f2b = next || f2b;
+      const tbody = body.querySelector('#f2b-jails-body');
+      if (tbody) tbody.innerHTML = buildJailsRowsHTML(asArray(f2b?.jails));
+      const subEl = body.querySelector('#f2b-sub-msg');
+      if (subEl) subEl.textContent = f2b?.message || t('sec.f2bUnavailable');
+      const badgeEl = body.querySelector('#f2b-status-badge');
+      if (badgeEl) {
+        const cls = f2b?.available && f2b?.active ? 'ok' : f2b?.dry_run ? 'warn' : '';
+        badgeEl.className = `badge${cls ? ' ' + cls : ''}`;
+        badgeEl.textContent = f2b?.available && f2b?.active ? t('status.active') : f2b?.dry_run ? t('dryRunBadge') : t('common.off');
+      }
+    } catch (err) {
+      if (!isStale() && err?.name !== 'AbortError') toast(err.message, 'error');
+    }
+  };
+
   const doBan = (btn) => {
     const jail = body.querySelector('#f2b-ban-jail').value.trim() || 'sshd';
-    const ip = body.querySelector('#f2b-ban-ip').value.trim();
-    if (!ip) { toast(t('sec.hostsInvalidIP'), 'error'); return; }
+    const ipEl = body.querySelector('#f2b-ban-ip');
+    const ip = ipEl.value.trim();
+    if (!isValidIP(ip)) {
+      setFieldError(ipEl, t('sec.hostsInvalidIP'));
+      ipEl.focus();
+      return;
+    }
+    setFieldError(ipEl, '');
     withBusy(btn, async () => {
       try {
         await api('/api/v1/security/fail2ban/ban', { method: 'POST', body: { jail, ip } });
         toast(t('sec.f2bBanned', { ip }), 'ok');
-        reload();
+        ipEl.value = '';
+        await refreshJailsInPlace();
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -496,13 +582,13 @@ async function renderFail2ban(body, ctx, { reload, isStale, banPrefill = '' }) {
       try {
         await keelAPI.fail2banUnban(b.dataset.unbanJail, b.dataset.unbanIp);
         toast(t('sec.f2bUnbanned', { ip: b.dataset.unbanIp }), 'ok');
-        reload();
+        await refreshJailsInPlace();
       } catch (err) { toast(err.message, 'error'); }
     });
   });
 }
 
-async function renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focusHosts = false }) {
+async function renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focusHosts = false, clearSkelTimer }) {
   const t = ctx.t;
   let info = {};
   let hostsResp = [];
@@ -527,74 +613,117 @@ async function renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focu
     }
   } catch (err) {
     if (isStale()) return;
+    clearSkelTimer();
     renderTabError(body, t, err, reload);
     return;
   }
 
+  clearSkelTimer();
   const initialHosts = Array.isArray(hostsResp) ? hostsResp : asArray(hostsResp?.entries);
-  let working = initialHosts.map((e) => ({
-    id: nextID('he'),
-    ip: e.ip || '',
-    hostnames: asArray(e.hostnames),
-    comment: e.comment || '',
-    enabled: e.enabled !== false,
-  }));
+  const cloneEntries = (src) =>
+    src.map((e) => ({
+      id: nextID('he'),
+      ip: e.ip || '',
+      hostnames: asArray(e.hostnames),
+      comment: e.comment || '',
+      enabled: e.enabled !== false,
+    }));
+
+  let baseHosts = cloneEntries(initialHosts);
+  let working = cloneEntries(baseHosts);
 
   const payloadEntries = () => working.map(({ ip, hostnames, comment, enabled }) => ({ ip, hostnames, comment, enabled }));
   let savedSnap = JSON.stringify(payloadEntries());
   const isHostsDirty = () => JSON.stringify(payloadEntries()) !== savedSnap;
   setDirtyChecker(isHostsDirty);
 
+  const dnsText = asArray(info?.dns_servers).join(', ') || '-';
+  const swapText = info?.swap_total_bytes ? formatBytes(info.swap_total_bytes) : '0 B';
+  const kernelText = info?.kernel_version || '-';
+  const osMeta = [info?.os, info?.arch].filter(Boolean).join(' · ');
+
   body.innerHTML = `
-    <div class="card-head">
-      <div>
-        <h2 class="card-title">${esc(t('secToolboxTitle'))}</h2>
-        <div class="card-sub">${esc(t('secToolboxSub'))}</div>
+    <div class="grid-4">
+      <div class="metric">
+        <div class="metric-label"><span>${esc(t('sec.toolboxHostname'))}</span></div>
+        <div class="card-title mono truncate mt-sm" title="${esc(info?.hostname || '-')}">${esc(info?.hostname || '-')}</div>
+        ${osMeta ? `<div class="metric-foot truncate mt-sm" title="${esc(osMeta)}">${esc(osMeta)}</div>` : ''}
+      </div>
+      <div class="metric">
+        <div class="metric-label"><span>UTC / TZ</span></div>
+        <div class="card-title mono truncate mt-sm" title="${esc(info?.timezone || '-')}">${esc(info?.timezone || '-')}</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label"><span>${esc(t('sec.toolboxDNS'))}</span></div>
+        <div class="card-title mono num truncate mt-sm" title="${esc(dnsText)}">${esc(dnsText)}</div>
+      </div>
+      <div class="metric">
+        <div class="metric-label"><span>${esc(t('sec.toolboxSwap'))}</span></div>
+        <div class="card-title mono num mt-sm">${esc(swapText)}</div>
+        <div class="metric-foot mono num truncate mt-sm" title="${esc(kernelText)}">${esc(t('sec.toolboxKernel'))}: ${esc(kernelText)}</div>
       </div>
     </div>
-    <div class="card-body stack-v">
-      <div class="grid-4">
-        <div class="metric"><div class="metric-label"><span>${esc(t('sec.toolboxHostname'))}</span></div><div class="metric-foot mono bold">${esc(info?.hostname || '-')}</div></div>
-        <div class="metric"><div class="metric-label"><span>UTC / TZ</span></div><div class="metric-foot mono bold">${esc(info?.timezone || '-')}</div></div>
-        <div class="metric"><div class="metric-label"><span>${esc(t('sec.toolboxDNS'))}</span></div><div class="metric-foot mono">${asArray(info?.dns_servers).map(esc).join(', ') || '-'}</div></div>
-        <div class="metric"><div class="metric-label"><span>${esc(t('sec.toolboxSwap'))} / ${esc(t('sec.toolboxKernel'))}</span></div><div class="metric-foot mono num">${info?.swap_total_bytes ? formatBytes(info.swap_total_bytes) : '0 B'} · ${esc(info?.kernel_version || '-')}</div></div>
-      </div>
 
-      <section class="stack-v mt-md" id="sec-hosts-panel" tabindex="-1">
-        <div class="row-between">
+    <section class="card" id="sec-hosts-panel" tabindex="-1">
+      <div class="card-head">
+        <div>
           <h2 class="card-title">${esc(t('secHostsTitle'))}</h2>
-          <span class="badge warn" id="hosts-dirty-badge" hidden>${esc(t('common.unsavedChanges'))}</span>
+          <div class="card-sub">${esc(t('secToolboxSub'))}</div>
         </div>
-        <div class="table-wrap is-cards"><table class="responsive-table">
-          <thead><tr>
-            <th>${esc(t('enabled'))}</th>
-            <th>${esc(t('sec.hostsColIP'))}</th>
-            <th>${esc(t('sec.hostsColDomains'))}</th>
-            <th>${esc(t('fw.ruleColComment'))}</th>
-            <th>${esc(t('colActions'))}</th>
-          </tr></thead>
-          <tbody id="hosts-body"></tbody>
-        </table></div>
-        <div class="toolbar">
-          <input class="input mono toolbar-search" id="hn-ip" placeholder="127.0.0.1" aria-label="${esc(t('sec.hostsColIP'))}" />
-          <input class="input mono toolbar-search" id="hn-names" placeholder="app.local api.local" aria-label="${esc(t('sec.hostsColDomains'))}" />
-          <input class="input toolbar-search" id="hn-cmt" placeholder="${esc(t('fw.ruleColComment'))}" aria-label="${esc(t('fw.ruleColComment'))}" />
+        <div class="row gap-xs">
+          <span class="badge warn" id="hosts-dirty-badge" hidden>${esc(t('common.unsavedChanges'))}</span>
+          <span class="text-xs subtle num" id="hosts-count"></span>
+        </div>
+      </div>
+      <div class="table-wrap is-cards"><table class="responsive-table">
+        <thead><tr>
+          <th>${esc(t('enabled'))}</th>
+          <th>${esc(t('sec.hostsColIP'))}</th>
+          <th>${esc(t('sec.hostsColDomains'))}</th>
+          <th>${esc(t('fw.ruleColComment'))}</th>
+          <th>${esc(t('colActions'))}</th>
+        </tr></thead>
+        <tbody id="hosts-body"></tbody>
+      </table></div>
+      <div class="card-body stack-v">
+        <div class="form-row-3">
+          <div class="field">
+            <label for="hn-ip">${esc(t('sec.hostsColIP'))}</label>
+            <input class="input mono num" id="hn-ip" placeholder="127.0.0.1" />
+          </div>
+          <div class="field">
+            <label for="hn-names">${esc(t('sec.hostsColDomains'))}</label>
+            <input class="input mono" id="hn-names" placeholder="app.local api.local" />
+          </div>
+          <div class="field">
+            <label for="hn-cmt">${esc(t('fw.ruleColComment'))}</label>
+            <input class="input" id="hn-cmt" placeholder="${esc(t('common.optional'))}" />
+          </div>
+        </div>
+        <div class="row-between">
           <button type="button" class="btn" id="hn-add">${icon('plus', 13)}<span>${esc(t('sec.hostsAddRow'))}</span></button>
-          <span class="spacer"></span>
-          <button type="button" class="btn" id="hn-prev">${esc(t('sec.hostsPreviewBtn'))}</button>
-          <button type="button" class="btn btn-primary" id="hn-save">${esc(t('sec.hostsSaveBtn'))}</button>
+          <div class="action-group">
+            <button type="button" class="btn btn-ghost" id="hn-discard" hidden>${esc(t('discardChanges'))}</button>
+            <button type="button" class="btn" id="hn-prev">${esc(t('sec.hostsPreviewBtn'))}</button>
+            <button type="button" class="btn btn-primary" id="hn-save">${esc(t('sec.hostsSaveBtn'))}</button>
+          </div>
         </div>
         <div id="hosts-diff-box"></div>
-      </section>
-    </div>
+      </div>
+    </section>
   `;
 
   const syncHostsDirty = () => {
+    const dirty = isHostsDirty();
     const badge = body.querySelector('#hosts-dirty-badge');
-    if (badge) badge.hidden = !isHostsDirty();
+    if (badge) badge.hidden = !dirty;
+    const discardBtn = body.querySelector('#hn-discard');
+    if (discardBtn) discardBtn.hidden = !dirty;
   };
 
   const paintRows = () => {
+    const countEl = body.querySelector('#hosts-count');
+    if (countEl) countEl.textContent = t('common.totalItems', { total: working.length });
     const tbody = body.querySelector('#hosts-body');
     if (!tbody) return;
     tbody.innerHTML =
@@ -604,10 +733,10 @@ async function renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focu
             .map(
               (h) => `<tr>
                 <td data-label="${esc(t('enabled'))}"><input type="checkbox" data-ht="${esc(h.id)}"${h.enabled ? ' checked' : ''} aria-label="${esc(t('enabled'))}" /></td>
-                <td class="mono text-xs" data-label="${esc(t('sec.hostsColIP'))}">${esc(h.ip)}</td>
+                <td class="mono num text-xs" data-label="${esc(t('sec.hostsColIP'))}">${esc(h.ip)}</td>
                 <td class="col-primary mono text-xs">${asArray(h.hostnames).map(esc).join(' ')}</td>
                 <td class="text-xs muted" data-label="${esc(t('fw.ruleColComment'))}">${esc(h.comment || '-')}</td>
-                <td class="col-actions"><button type="button" class="btn btn-sm btn-ghost" data-hd="${esc(h.id)}" aria-label="${esc(t('delete'))}">${icon('trash', 14)}</button></td>
+                <td class="col-actions"><button type="button" class="btn btn-sm btn-ghost" data-hd="${esc(h.id)}" aria-label="${esc(t('delete'))}" title="${esc(t('delete'))}">${icon('trash', 14)}</button></td>
               </tr>`
             )
             .join('');
@@ -624,10 +753,19 @@ async function renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focu
       syncHostsDirty();
     }
   });
-  hostsBody?.addEventListener('click', (e) => {
+  hostsBody?.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-hd]');
     if (!btn) return;
-    working = working.filter((x) => x.id !== btn.dataset.hd);
+    const target = working.find((x) => x.id === btn.dataset.hd);
+    if (!target) return;
+    const summary = `${target.ip} (${asArray(target.hostnames).join(' ')})`;
+    const ok = await confirmDialog({
+      title: t('confirmDeleteTitle', { name: summary }),
+      message: t('confirmDeleteReversible'),
+      danger: true,
+    });
+    if (!ok || isStale()) return;
+    working = working.filter((x) => x.id !== target.id);
     paintRows();
   });
 
@@ -639,9 +777,21 @@ async function renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focu
     const cmtEl = body.querySelector('#hn-cmt');
     const ip = ipEl.value.trim();
     const hostnames = namesEl.value.trim().split(/\s+/).filter(Boolean);
-    if (!ip || hostnames.length === 0) {
-      toast(t('sec.hostsInvalidIP'), 'error');
-      (!ip ? ipEl : namesEl)?.focus();
+    let invalid = false;
+    if (!isValidIP(ip)) {
+      setFieldError(ipEl, t('sec.hostsInvalidIP'));
+      invalid = true;
+    } else {
+      setFieldError(ipEl, '');
+    }
+    if (hostnames.length === 0) {
+      setFieldError(namesEl, t('common.required'));
+      invalid = true;
+    } else {
+      setFieldError(namesEl, '');
+    }
+    if (invalid) {
+      (!isValidIP(ip) ? ipEl : namesEl)?.focus();
       return;
     }
     working.push({ id: nextID('he'), ip, hostnames, comment: cmtEl.value.trim(), enabled: true });
@@ -652,6 +802,12 @@ async function renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focu
   };
 
   body.querySelector('#hn-add')?.addEventListener('click', addHostRow);
+  body.querySelector('#hn-discard')?.addEventListener('click', () => {
+    working = cloneEntries(baseHosts);
+    const diffBox = body.querySelector('#hosts-diff-box');
+    if (diffBox) diffBox.innerHTML = '';
+    paintRows();
+  });
   for (const sel of ['#hn-ip', '#hn-names', '#hn-cmt']) {
     body.querySelector(sel)?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -679,6 +835,7 @@ async function renderToolbox(body, ctx, { reload, isStale, setDirtyChecker, focu
         const entries = payloadEntries();
         const res = await keelAPI.toolboxHostsSave(entries);
         if (isStale()) return;
+        baseHosts = cloneEntries(entries);
         savedSnap = JSON.stringify(entries);
         syncHostsDirty();
         toast(res.message || (res.dry_run ? t('dryRunBadge') : t('sec.hostsSaved')), res.dry_run ? 'warn' : 'ok');

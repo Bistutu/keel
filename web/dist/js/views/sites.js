@@ -16,7 +16,7 @@ import {
   badgeForStatus,
   registerCopyPayload,
   bindCopyHandlers,
-  prefersReducedMotion,
+  wireTablist,
 } from '../core/dom.js';
 import { syncTabParam } from '../core/router.js';
 import { renderDiff, renderCommands, bindDiffControls } from '../core/diff.js';
@@ -28,14 +28,6 @@ import {
   createOverflowMenu,
   splitHeadersText,
 } from '../core/widgets.js';
-
-function triggerTabEnter(node) {
-  if (!node || prefersReducedMotion()) return;
-  node.classList.remove('view-enter');
-  void node.offsetWidth;
-  node.classList.add('view-enter');
-  node.addEventListener('animationend', () => node.classList.remove('view-enter'), { once: true });
-}
 
 function buildSiteProbeDefaults(site) {
   const primaryDomain = asArray(site?.domains).find((d) => String(d || '').trim()) || '';
@@ -176,22 +168,31 @@ function dnsProviderLabel(id, t) {
   return t('acme.providerManual');
 }
 
-function renderTLSInspectStructured(r, t) {
+function renderTLSInspectStructured(r, t, lang = 'zh') {
   if (!r || typeof r !== 'object') {
     return `<pre class="code-block">${esc(String(r || '-'))}</pre>`;
   }
   const sans = asArray(r.sans || r.dns_names).join(', ') || '-';
+  const expiresText = r.not_after ? formatTime(r.not_after, lang) : '-';
+  const daysText = r.days_left !== undefined && r.days_left !== null ? String(r.days_left) : '-';
   const rows = [
-    [t('site.certColDomains'), r.subject || r.common_name || r.host || '-'],
-    [t('site.certColIssuer'), r.issuer || '-'],
-    ['SANs', sans],
-    [t('site.certColExpires'), r.not_after || '-'],
-    [t('site.certColDaysLeft'), r.days_left !== undefined && r.days_left !== null ? String(r.days_left) : '-'],
-    ['TLS', r.tls_version || '-'],
+    [t('site.certColDomains'), r.subject || r.common_name || r.host || '-', ''],
+    [t('site.certColIssuer'), r.issuer || '-', ''],
+    ['SANs', sans, ''],
+    [t('site.certColExpires'), expiresText, 'num nowrap'],
+    [t('site.certColDaysLeft'), daysText, 'num'],
+    ['TLS', r.tls_version || '-', ''],
   ];
   return `<div class="stack-v">
-    <div class="table-wrap"><table class="responsive-table">
-      <tbody>${rows.map(([k, v]) => `<tr><td class="text-xs muted fw-500 nowrap">${esc(k)}</td><td class="mono text-xs col-full">${esc(v)}</td></tr>`).join('')}</tbody>
+    <div class="table-wrap is-cards"><table class="responsive-table">
+      <tbody>${rows
+        .map(
+          ([k, v, cls]) => `<tr>
+            <td class="text-xs muted fw-500 nowrap" data-label="${esc(t('common.name'))}">${esc(k)}</td>
+            <td class="mono text-xs col-full${cls ? ' ' + cls : ''}" data-label="${esc(t('common.details'))}">${esc(v)}</td>
+          </tr>`
+        )
+        .join('')}</tbody>
     </table></div>
     <details>
       <summary class="summary-btn">${esc(t('site.certInspectRaw'))}</summary>
@@ -235,23 +236,24 @@ export async function mount(el, ctx) {
   ];
 
   el.innerHTML = `
-    <div class="page-header">
+    <header class="page-header">
       <div>
         <h1 class="page-title">${esc(t('sitesTitle'))}</h1>
         <p class="page-subtitle">${esc(t('pageSub_sites'))}</p>
       </div>
       <div class="page-actions" id="sites-page-actions"></div>
-    </div>
+    </header>
     <div class="tabs-underline" role="tablist" id="sites-tabs">
       ${tabs
         .map(
-          (tb) => `<button type="button" class="tab-btn${tb.id === tab ? ' active' : ''}" role="tab" aria-selected="${tb.id === tab ? 'true' : 'false'}" data-tab="${esc(tb.id)}">${icon(tb.icon, 14)}<span>${esc(tb.label)}</span></button>`
+          (tb) => `<button type="button" class="tab-btn${tb.id === tab ? ' active' : ''}" role="tab" id="sites-tab-${esc(tb.id)}" aria-selected="${tb.id === tab ? 'true' : 'false'}" aria-controls="sites-tab-body" tabindex="${tb.id === tab ? '0' : '-1'}" data-tab="${esc(tb.id)}" data-text="${esc(tb.label)}">${icon(tb.icon, 14)}<span>${esc(tb.label)}</span></button>`
         )
         .join('')}
     </div>
-    <div id="sites-tab-body"></div>
+    <div id="sites-tab-body" role="tabpanel" aria-labelledby="sites-tab-${esc(tab)}"></div>
   `;
 
+  const tabsEl = el.querySelector('#sites-tabs');
   const body = el.querySelector('#sites-tab-body');
   const actionsEl = el.querySelector('#sites-page-actions');
   const tabCleanups = [];
@@ -269,28 +271,41 @@ export async function mount(el, ctx) {
     if (typeof fn === 'function') tabCleanups.push(fn);
   };
 
-  const syncTabsUI = () => {
-    el.querySelectorAll('#sites-tabs .tab-btn').forEach((b) => {
-      const active = b.dataset.tab === tab;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-  };
-
-  const renderTab = async ({ animate = false, showSkeleton = false } = {}) => {
+  let tabsCtrl = null;
+  const renderTab = async ({ showSkeleton = false } = {}) => {
     const myGen = ++renderGen;
     runTabCleanups();
     syncTabParam(tab);
-    syncTabsUI();
+    tabsCtrl?.sync(tab);
+    body?.setAttribute('aria-labelledby', `sites-tab-${tab}`);
+
+    let skelTimer = null;
     if (showSkeleton && body) {
-      body.innerHTML = skeletonView('table');
+      skelTimer = setTimeout(() => {
+        if (myGen === renderGen && !ctx.scope.signal.aborted && body) {
+          body.innerHTML = skeletonView('table');
+        }
+      }, 140);
+      registerTabCleanup(() => {
+        if (skelTimer !== null) {
+          clearTimeout(skelTimer);
+          skelTimer = null;
+        }
+      });
     }
-    const reload = () => renderTab({ animate: false, showSkeleton: false });
+    const clearSkel = () => {
+      if (skelTimer !== null) {
+        clearTimeout(skelTimer);
+        skelTimer = null;
+      }
+    };
+
+    const reload = () => renderTab({ showSkeleton: false });
     const switchToACME = (domain = '') => {
       tab = 'acme';
       pendingACMEIssue = true;
       pendingACMEDomain = String(domain || '').trim();
-      renderTab({ animate: true, showSkeleton: true });
+      renderTab({ showSkeleton: true });
     };
     try {
       if (tab === 'certs') {
@@ -314,25 +329,28 @@ export async function mount(el, ctx) {
         });
       }
       if (myGen !== renderGen || ctx.scope.signal.aborted) return;
-      if (animate) triggerTabEnter(body);
     } catch (err) {
       if (err?.name === 'AbortError' || myGen !== renderGen || ctx.scope.signal.aborted) return;
       if (body) {
         body.innerHTML = errorCard({ message: err.message, code: err.code, retryLabel: t('retry') });
-        body.querySelector('[data-retry-view]')?.addEventListener('click', () => renderTab({ animate: false, showSkeleton: true }));
+        body.querySelector('[data-retry-view]')?.addEventListener('click', () => renderTab({ showSkeleton: true }));
       }
+    } finally {
+      clearSkel();
     }
   };
 
-  el.querySelectorAll('#sites-tabs .tab-btn').forEach((b) =>
-    b.addEventListener('click', () => {
-      if (b.dataset.tab === tab) return;
-      tab = b.dataset.tab;
-      renderTab({ animate: true, showSkeleton: true });
-    })
+  tabsCtrl = wireTablist(
+    tabsEl,
+    (nextTab) => {
+      if (!nextTab || nextTab === tab) return;
+      tab = nextTab;
+      renderTab({ showSkeleton: true });
+    },
+    { scope: ctx.scope }
   );
 
-  await renderTab({ animate: false, showSkeleton: false });
+  await renderTab({ showSkeleton: false });
 }
 
 const SITES_PAGE_SIZE = 200;
@@ -366,10 +384,8 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
       <table class="responsive-table">
         <thead><tr>
           <th>${esc(t('colName'))}</th>
-          <th>${esc(t('colDomains'))}</th>
           <th>${esc(t('colUpstream'))}</th>
-          <th>${esc(t('colEngine'))}</th>
-          <th>${esc(t('colTLS'))}</th>
+          <th>${esc(t('colEngine'))} / ${esc(t('colTLS'))}</th>
           <th>${esc(t('colStatus'))}</th>
           <th>${esc(t('colActions'))}</th>
         </tr></thead>
@@ -396,7 +412,7 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
                 <tbody>${revs
                   .map(
                     (rv) => `<tr>
-                      <td class="col-primary mono text-xs">${esc(rv.id || '')}</td>
+                      <td class="col-primary mono text-xs" data-label="ID">${esc(rv.id || '')}</td>
                       <td class="num text-xs nowrap" data-label="${esc(t('common.time'))}">${rv.created_at ? esc(formatTime(rv.created_at, ctx.lang())) : '-'}</td>
                       <td class="text-xs muted col-full" data-label="${esc(t('common.summary'))}">${esc(rv.summary || '-')}</td>
                       <td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-rb-rev="${esc(rv.id)}">${esc(t('site.rollbackRevision'))}</button></td>
@@ -442,16 +458,23 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
             ? emptyState({ iconName: 'activity', title: t('siteAccessStatsEmpty') })
             : `<div class="stack-v">
                 <div class="grid-4">
-                  <div class="metric"><div class="metric-label">${esc(t('site.accessStatsReqs'))}</div><div class="metric-val">${esc(st.total_requests)}</div><div class="metric-foot num">${esc(t('site.accessStatsBytes'))}: ${formatBytes(st.total_bytes || 0)}</div></div>
-                  <div class="metric"><div class="metric-label">${esc(t('site.accessStats2xx'))}</div><div class="metric-val text-ok">${esc(st.status_2xx || 0)}</div></div>
-                  <div class="metric"><div class="metric-label">${esc(t('site.accessStats4xx'))}</div><div class="metric-val text-warn">${esc(st.status_4xx || 0)}</div></div>
-                  <div class="metric"><div class="metric-label">${esc(t('site.accessStats5xx'))}</div><div class="metric-val text-danger">${esc(st.status_5xx || 0)}</div></div>
+                  <div class="metric"><div class="metric-label">${esc(t('site.accessStatsReqs'))}</div><div class="metric-val num">${esc(st.total_requests)}</div><div class="metric-foot num">${esc(t('site.accessStatsBytes'))}: ${formatBytes(st.total_bytes || 0)}</div></div>
+                  <div class="metric"><div class="metric-label">${esc(t('site.accessStats2xx'))}</div><div class="metric-val num text-ok">${esc(st.status_2xx || 0)}</div></div>
+                  <div class="metric"><div class="metric-label">${esc(t('site.accessStats4xx'))}</div><div class="metric-val num text-warn">${esc(st.status_4xx || 0)}</div></div>
+                  <div class="metric"><div class="metric-label">${esc(t('site.accessStats5xx'))}</div><div class="metric-val num text-danger">${esc(st.status_5xx || 0)}</div></div>
                 </div>
-                <div class="grid-2">
-                  <div class="card"><div class="card-head"><h3 class="card-title">${esc(t('site.accessStatsTopPaths'))}</h3></div><div class="table-wrap"><table><tbody>${paths.map((p) => `<tr><td class="mono text-xs">${esc(p.key)}</td><td class="num text-xs">${esc(p.count)}</td></tr>`).join('') || `<tr><td colspan="2" class="empty-cell"><div class="empty">${esc(t('common.noData'))}</div></td></tr>`}</tbody></table></div></div>
-                  <div class="card"><div class="card-head"><h3 class="card-title">${esc(t('site.accessStatsTopIPs'))}</h3></div><div class="table-wrap"><table><tbody>${ips.map((p) => `<tr><td class="mono text-xs">${esc(p.key)}</td><td class="num text-xs">${esc(p.count)}</td><td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-ban-ip="${esc(p.key)}">${esc(t('site.accessStatsBanIP'))}</button></td></tr>`).join('') || `<tr><td colspan="3" class="empty-cell"><div class="empty">${esc(t('common.noData'))}</div></td></tr>`}</tbody></table></div></div>
+                <div class="settings-section">
+                  <h3 class="card-title">${esc(t('site.accessStatsTopPaths'))}</h3>
+                  <div class="table-wrap"><table><tbody>${paths.map((p) => `<tr><td class="mono text-xs truncate max-w-220" title="${esc(p.key)}">${esc(p.key)}</td><td class="num text-xs">${esc(p.count)}</td></tr>`).join('') || `<tr><td colspan="2" class="empty-cell"><div class="empty">${esc(t('common.noData'))}</div></td></tr>`}</tbody></table></div>
                 </div>
-                ${errs.length ? `<div class="card"><div class="card-head"><h3 class="card-title">${esc(t('common.error'))}</h3></div><div class="table-wrap"><table><tbody>${errs.map((er) => `<tr><td class="num text-xs">${esc(er.status)}</td><td class="mono text-xs">${esc(er.method || '')} ${esc(er.path || '')}</td><td class="mono text-xs subtle">${esc(er.client_ip || '')}</td></tr>`).join('')}</tbody></table></div></div>` : ''}
+                <div class="settings-section">
+                  <h3 class="card-title">${esc(t('site.accessStatsTopIPs'))}</h3>
+                  <div class="table-wrap"><table><tbody>${ips.map((p) => `<tr><td class="mono text-xs">${esc(p.key)}</td><td class="num text-xs">${esc(p.count)}</td><td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-ban-ip="${esc(p.key)}">${esc(t('site.accessStatsBanIP'))}</button></td></tr>`).join('') || `<tr><td colspan="3" class="empty-cell"><div class="empty">${esc(t('common.noData'))}</div></td></tr>`}</tbody></table></div>
+                </div>
+                ${errs.length ? `<div class="settings-section">
+                  <h3 class="card-title">${esc(t('common.error'))}</h3>
+                  <div class="table-wrap"><table><tbody>${errs.map((er) => `<tr><td class="num text-xs nowrap">${esc(er.status)}</td><td class="mono text-xs truncate max-w-220" title="${esc(`${er.method || ''} ${er.path || ''}`.trim())}">${esc(er.method || '')} ${esc(er.path || '')}</td><td class="mono text-xs subtle nowrap">${esc(er.client_ip || '')}</td></tr>`).join('')}</tbody></table></div>
+                </div>` : ''}
               </div>`,
           onMount: (root, close) => {
             root.addEventListener('click', (ev) => {
@@ -498,23 +521,36 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
 
     tbody.innerHTML =
       total === 0
-        ? `<tr><td colspan="7" class="empty-cell">${emptyState({ iconName: 'sites', title: t('sitesEmpty'), ctaLabel: t('site.createTitle'), ctaAttr: 'id="empty-new-site"' })}</td></tr>`
+        ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'sites', title: t('sitesEmpty'), actionHTML: `<button type="button" class="btn btn-sm" id="empty-new-site">${icon('plus', 13)}<span>${esc(t('site.createTitle'))}</span></button>` })}</td></tr>`
         : pageItems
-            .map(
-              (s, idx) => `<tr>
-                <td class="col-primary mono bold">${esc(s.name)}</td>
-                <td class="mono text-xs col-full" data-label="${esc(t('colDomains'))}">${asArray(s.domains).map(esc).join(', ') || '-'}</td>
-                <td class="mono text-xs truncate max-w-220" data-label="${esc(t('colUpstream'))}">${esc(s.upstream || s.static_root || '-')}</td>
-                <td data-label="${esc(t('colEngine'))}"><span class="badge info">${esc(s.proxy_engine || 'caddy')}</span></td>
-                <td data-label="${esc(t('colTLS'))}"><span class="badge ${s.tls_mode === 'off' || (!s.tls_mode && !s.auto_https) ? '' : 'ok'}">${esc(s.tls_mode || (s.auto_https ? 'auto' : 'off'))}</span></td>
-                <td data-label="${esc(t('colStatus'))}">${badgeForStatus(s.enabled ? 'enabled' : 'disabled')} ${s.last_probe ? `<span class="badge ${s.last_probe.ok ? 'ok' : 'danger'} num">${esc(s.last_probe.status || t('status.error'))} · ${esc(s.last_probe.latency_ms)}ms</span>` : ''}</td>
+            .map((s, idx) => {
+              const domainsText = asArray(s.domains).join(', ');
+              const upstreamText = s.upstream || s.static_root || '-';
+              const engineText = s.proxy_engine || 'caddy';
+              const tlsOff = s.tls_mode === 'off' || (!s.tls_mode && !s.auto_https);
+              const tlsText = s.tls_mode || (s.auto_https ? 'auto' : 'off');
+              const probeHTML = s.last_probe
+                ? `<span class="mono text-xs num ${s.last_probe.ok ? 'subtle' : 'text-danger'}">${esc(s.last_probe.status || t('status.error'))} · ${esc(s.last_probe.latency_ms)}ms</span>`
+                : '';
+              return `<tr>
+                <td class="col-primary" data-label="${esc(t('colName'))}">
+                  <div class="mono bold truncate max-w-220" title="${esc(s.name)}">${esc(s.name)}</div>
+                  <div class="mono text-xs muted truncate max-w-220" title="${esc(domainsText || '-')}">${esc(domainsText || '-')}</div>
+                </td>
+                <td class="mono text-xs truncate max-w-220" data-label="${esc(t('colUpstream'))}" title="${esc(upstreamText)}">${esc(upstreamText)}</td>
+                <td class="mono text-xs nowrap" data-label="${esc(t('colEngine'))} / ${esc(t('colTLS'))}">
+                  <span class="muted">${esc(engineText)}</span><span class="subtle"> · </span><span class="${tlsOff ? 'subtle' : 'text-ok'}">${esc(tlsText)}</span>
+                </td>
+                <td data-label="${esc(t('colStatus'))}">
+                  <div class="row gap-xs">${badgeForStatus(s.enabled ? 'enabled' : 'disabled')}${probeHTML}</div>
+                </td>
                 <td class="col-actions"><div class="table-actions">
-                  <button type="button" class="btn btn-sm" data-edit="${esc(s.name)}">${esc(t('common.edit'))}</button>
+                  <button type="button" class="btn btn-sm" data-edit="${esc(s.name)}">${esc(t('commonEdit'))}</button>
                   <button type="button" class="btn btn-sm btn-ghost" data-logs="${esc(s.name)}">${esc(t('site.tailLogs'))}</button>
                   <span data-site-menu="${idx}"></span>
                 </div></td>
-              </tr>`
-            )
+              </tr>`;
+            })
             .join('');
 
     pageItems.forEach((s, idx) => {
@@ -530,8 +566,8 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
         { icon: 'overview', label: t('site.accessStatsTitle'), onClick: () => openStats(s.name, getTrigger()) },
         { icon: 'gitBranch', label: t('tabRevisions'), onClick: () => openRevisions(s.name, getTrigger()) },
         { divider: true },
-        { icon: 'lock', label: t('site.issueSSL'), onClick: () => switchToACME?.(asArray(s.domains).join(', ')) },
-        { icon: 'bell', label: t('site.addProbe'), onClick: () => openSiteProbeModal(s, ctx) },
+        { icon: 'lock', label: t('site.issueSSL'), dataset: { siteAct: 'issue-ssl' }, onClick: () => switchToACME?.(asArray(s.domains).join(', ')) },
+        { icon: 'bell', label: t('site.addProbe'), dataset: { siteAct: 'add-probe' }, onClick: () => openSiteProbeModal(s, ctx) },
         { divider: true },
         { icon: 'trash', label: t('common.delete'), danger: true, onClick: () => deleteSite(s.name, getTrigger()) }
       );
@@ -548,7 +584,7 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
         const to = start + pageItems.length;
         pager.hidden = false;
         pager.innerHTML = `<button type="button" class="btn btn-sm" id="sites-prev"${sitesPage === 0 ? ' disabled' : ''}>${esc(t('audit.prevPage'))}</button>
-          <span class="mono text-xs subtle">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page: sitesPage + 1, pages }))}</span>
+          <span class="mono text-xs subtle num">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page: sitesPage + 1, pages }))}</span>
           <button type="button" class="btn btn-sm" id="sites-next"${to >= total ? ' disabled' : ''}>${esc(t('audit.nextPage'))}</button>`;
       }
     }
@@ -595,7 +631,7 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
         upstream: targetMode === 'proxy' ? form.querySelector('#f-upstream').value.trim() : '',
         static_root: targetMode === 'static' ? form.querySelector('#f-static').value.trim() : '',
         tls_mode: mode,
-        tls_cert_id: form.querySelector('#f-cert').value,
+        tls_cert_id: mode === 'custom' ? form.querySelector('#f-cert').value : '',
         health_path: form.querySelector('#f-health').value.trim(),
         max_body_mb: Number(form.querySelector('#f-maxbody').value) || 0,
         notes: form.querySelector('#f-notes').value.trim(),
@@ -639,6 +675,29 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
       submitLabel: t('common.apply'),
       cancelLabel: t('common.cancel'),
       initialFocus: existing ? '#f-domains' : '#f-name',
+      secondaryActions: [
+        {
+          id: 'btn-site-preview',
+          label: t('previewDiff'),
+          onClick: ({ form, setFieldError: setErr, button }) => {
+            const payload = readForm(form);
+            if (!validateForm(form, payload, setErr)) return;
+            withBusy(button, async () => {
+              try {
+                const p = await keelAPI.previewSite(payload, existing ? 'update' : 'create');
+                const box = form.querySelector('#site-preview-area');
+                box.innerHTML = `<div class="stack-v mt-md">
+                  <div class="row">${badgeForStatus(p.valid ? 'ok' : 'error')} ${badgeForRisk(p.risk)} ${asArray(p.messages).map((m) => `<span class="text-xs muted">${esc(m)}</span>`).join('')}</div>
+                  ${renderDiff(p.diff, { path: p.target_path || '' })}
+                  ${p.rendered_config ? `<pre class="code-block">${esc(p.rendered_config)}</pre>` : ''}
+                  ${renderCommands(p.equivalent_commands, '', { dryRun: p.dry_run })}
+                </div>`;
+                bindDiffControls(box);
+              } catch (err) { toast(err.message, 'error'); }
+            });
+          },
+        },
+      ],
       bodyHTML: `
         <div class="form-grid">
           <div class="field"><label for="f-name">${esc(t('site.name'))}</label><input class="input mono" id="f-name" value="${esc(s.name)}" ${existing ? 'readonly' : ''} placeholder="blog" /></div>
@@ -648,8 +707,8 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
         <div class="field">
           <label>${esc(t('site.rootOrUpstream'))}</label>
           <div class="seg-group mb-sm" role="group" id="f-mode-group">
-            <button type="button" class="btn btn-sm${targetMode === 'proxy' ? ' btn-primary' : ''}" data-tmode="proxy">${esc(t('site.typeProxy'))}</button>
-            <button type="button" class="btn btn-sm${targetMode === 'static' ? ' btn-primary' : ''}" data-tmode="static">${esc(t('site.typeStatic'))}</button>
+            <button type="button" class="seg-btn${targetMode === 'proxy' ? ' active' : ''}" aria-pressed="${targetMode === 'proxy' ? 'true' : 'false'}" data-tmode="proxy">${esc(t('site.typeProxy'))}</button>
+            <button type="button" class="seg-btn${targetMode === 'static' ? ' active' : ''}" aria-pressed="${targetMode === 'static' ? 'true' : 'false'}" data-tmode="static">${esc(t('site.typeStatic'))}</button>
           </div>
           <div id="f-upstream-wrap"${targetMode === 'static' ? ' hidden' : ''}>
             <input class="input mono" id="f-upstream" value="${esc(s.upstream || '')}" placeholder="http://127.0.0.1:3000" />
@@ -666,7 +725,7 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
         </div>
         <div class="form-row-3">
           <div class="field"><label for="f-tlsmode">TLS</label><select class="select" id="f-tlsmode"><option value="auto"${tlsMode === 'auto' ? ' selected' : ''}>auto</option><option value="custom"${tlsMode === 'custom' ? ' selected' : ''}>custom</option><option value="off"${tlsMode === 'off' ? ' selected' : ''}>off</option></select></div>
-          <div class="field"><label for="f-cert">${esc(t('sitesTabCerts'))}</label><select class="select" id="f-cert"><option value="">-</option>${certs.map((c) => `<option value="${esc(c.id || c.name)}"${(s.tls_cert_id || '') === (c.id || c.name) ? ' selected' : ''}>${esc(c.name || c.subject || c.id)}</option>`).join('')}</select></div>
+          <div class="field"><label for="f-cert">${esc(t('sitesTabCerts'))}</label><select class="select" id="f-cert"${tlsMode !== 'custom' ? ' disabled' : ''}><option value="">-</option>${certs.map((c) => `<option value="${esc(c.id || c.name)}"${(s.tls_cert_id || '') === (c.id || c.name) ? ' selected' : ''}>${esc(c.name || c.subject || c.id)}</option>`).join('')}</select></div>
           <div class="field"><label for="f-health">${esc(t('probe'))} (/healthz)</label><input class="input mono" id="f-health" value="${esc(s.health_path || '')}" placeholder="/healthz" /></div>
         </div>
         <div class="form-grid">
@@ -680,7 +739,7 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
             <span class="text-xs muted">${esc(t('site.securityPresets'))}:</span>
             <button type="button" class="btn btn-sm" data-site-preset="security">${icon('shield', 12)}<span>${esc(t('site.presetStrict'))}</span></button>
             <button type="button" class="btn btn-sm" data-site-preset="cors">${esc(t('site.presetAPI'))}</button>
-            <button type="button" class="btn btn-sm" data-site-preset="sensitive-files">${icon('lock', 12)}<span>.env / .git</span></button>
+            <button type="button" class="btn btn-sm" data-site-preset="sensitive-files">${icon('lock', 12)}<span>${esc(t('site.presetBlockSensitive'))}</span></button>
           </div>
         </div>
         <details class="mb-md" id="site-advanced-details">
@@ -699,47 +758,30 @@ async function renderSitesList(body, actionsEl, ctx, reload, { switchToACME, reg
         </details>
         <div id="site-preview-area"></div>
       `,
-      onOpen: ({ form, setFieldError: setErr }) => {
+      onOpen: ({ form }) => {
         const engineSel = form.querySelector('#f-engine');
         const headersEl = form.querySelector('#f-headers');
         const snipEl = form.querySelector('#f-snip');
         const advDetails = form.querySelector('#site-advanced-details');
         const upWrap = form.querySelector('#f-upstream-wrap');
         const stWrap = form.querySelector('#f-static-wrap');
-        const foot = form.querySelector('.form-modal-actions');
-        const submitBtn = foot?.querySelector('[data-fm-submit]');
-        if (foot && submitBtn) {
-          const prevBtn = document.createElement('button');
-          prevBtn.type = 'button';
-          prevBtn.className = 'btn';
-          prevBtn.id = 'btn-site-preview';
-          prevBtn.textContent = t('previewDiff');
-          foot.insertBefore(prevBtn, submitBtn);
-          prevBtn.addEventListener('click', () => {
-            const payload = readForm(form);
-            if (!validateForm(form, payload, setErr)) return;
-            withBusy(prevBtn, async () => {
-              try {
-                const p = await keelAPI.previewSite(payload, existing ? 'update' : 'create');
-                const box = form.querySelector('#site-preview-area');
-                box.innerHTML = `<div class="stack-v mt-md">
-                  <div class="row">${badgeForStatus(p.valid ? 'ok' : 'error')} ${badgeForRisk(p.risk)} ${asArray(p.messages).map((m) => `<span class="text-xs muted">${esc(m)}</span>`).join('')}</div>
-                  ${renderDiff(p.diff, { path: p.target_path || '' })}
-                  ${p.rendered_config ? `<pre class="code-block">${esc(p.rendered_config)}</pre>` : ''}
-                  ${renderCommands(p.equivalent_commands, '', { dryRun: p.dry_run })}
-                </div>`;
-                bindDiffControls(box);
-              } catch (err) { toast(err.message, 'error'); }
-            });
-          });
-        }
+        const tlsSel = form.querySelector('#f-tlsmode');
+        const certSel = form.querySelector('#f-cert');
+
+        const syncTLS = () => {
+          if (certSel) certSel.disabled = tlsSel?.value !== 'custom';
+        };
+        tlsSel?.addEventListener('change', syncTLS);
+        syncTLS();
 
         const syncMode = (next) => {
           targetMode = next;
           if (upWrap) upWrap.hidden = targetMode !== 'proxy';
           if (stWrap) stWrap.hidden = targetMode !== 'static';
           form.querySelectorAll('[data-tmode]').forEach((b) => {
-            b.classList.toggle('btn-primary', b.dataset.tmode === targetMode);
+            const on = b.dataset.tmode === targetMode;
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-pressed', on ? 'true' : 'false');
           });
         };
         form.querySelectorAll('[data-tmode]').forEach((b) =>
@@ -849,16 +891,19 @@ async function renderCerts(body, actionsEl, ctx, reload) {
       total === 0
         ? `<tr><td colspan="6" class="empty-cell">${emptyState({ iconName: 'lock', title: t('certsEmpty') })}</td></tr>`
         : pageItems
-            .map(
-              (c) => `<tr>
-                <td class="col-primary mono bold">${esc(c.name || c.subject || c.id)}</td>
-                <td class="text-xs muted" data-label="${esc(t('site.certColIssuer'))}">${esc(c.issuer || '-')}</td>
-                <td class="mono text-xs col-full" data-label="SANs">${asArray(c.sans || c.dns_names).map(esc).join(', ') || '-'}</td>
+            .map((c) => {
+              const nameText = c.name || c.subject || c.id || '-';
+              const issuerText = c.issuer || '-';
+              const sansText = asArray(c.sans || c.dns_names).join(', ') || '-';
+              return `<tr>
+                <td class="col-primary mono bold truncate max-w-220" data-label="${esc(t('site.certColDomains'))}" title="${esc(nameText)}">${esc(nameText)}</td>
+                <td class="text-xs muted truncate max-w-220" data-label="${esc(t('site.certColIssuer'))}" title="${esc(issuerText)}">${esc(issuerText)}</td>
+                <td class="mono text-xs truncate max-w-220 col-full" data-label="SANs" title="${esc(sansText)}">${esc(sansText)}</td>
                 <td class="num text-xs nowrap" data-label="${esc(t('site.certColExpires'))}">${c.not_after ? esc(formatTime(c.not_after, ctx.lang())) : '-'}</td>
                 <td data-label="${esc(t('colStatus'))}">${badgeForStatus(c.status || 'valid')}</td>
                 <td class="col-actions"><button type="button" class="btn btn-sm btn-danger" data-cert-del="${esc(c.id)}">${esc(t('common.delete'))}</button></td>
-              </tr>`
-            )
+              </tr>`;
+            })
             .join('');
     if (certsPager) {
       if (total <= SITES_PAGE_SIZE) {
@@ -868,7 +913,7 @@ async function renderCerts(body, actionsEl, ctx, reload) {
         const to = start + pageItems.length;
         certsPager.hidden = false;
         certsPager.innerHTML = `<button type="button" class="btn btn-sm" id="certs-prev"${certsPage === 0 ? ' disabled' : ''}>${esc(t('audit.prevPage'))}</button>
-          <span class="mono text-xs subtle">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page: certsPage + 1, pages }))}</span>
+          <span class="mono text-xs subtle num">${esc(t('audit.paginationInfo', { from, to, total }))} · ${esc(t('common.pageOf', { page: certsPage + 1, pages }))}</span>
           <button type="button" class="btn btn-sm" id="certs-next"${to >= total ? ' disabled' : ''}>${esc(t('audit.nextPage'))}</button>`;
       }
     }
@@ -885,29 +930,48 @@ async function renderCerts(body, actionsEl, ctx, reload) {
   });
 
   actionsEl?.querySelector('#cert-inspect')?.addEventListener('click', () => {
-    formModal({
+    openDrawer({
       title: t('site.certInspectTitle'),
       size: 'md',
-      submitLabel: t('probe'),
-      cancelLabel: t('common.close'),
       initialFocus: '#ci-host',
-      bodyHTML: `<div class="stack-v">
+      bodyHTML: `<form id="ci-form" class="stack-v" novalidate>
         <div class="form-grid">
           <div class="field"><label for="ci-host">${esc(t('site.domains'))}</label><input class="input mono" id="ci-host" name="host" placeholder="example.com" /></div>
-          <div class="field"><label for="ci-port">${esc(t('site.colPort'))}</label><input class="input num" id="ci-port" name="port" type="number" value="443" /></div>
+          <div class="field"><label for="ci-port">${esc(t('site.colPort'))}</label><input class="input num" id="ci-port" name="port" type="number" min="1" max="65535" value="443" /></div>
+        </div>
+        <div class="row">
+          <button type="submit" class="btn btn-primary btn-sm" id="ci-submit">${icon('search', 13)}<span>${esc(t('probe'))}</span></button>
         </div>
         <div id="ci-out"></div>
-      </div>`,
-      onSubmit: async ({ values, form, setFieldError: setErr }) => {
-        const host = String(values.host || '').trim();
-        if (!host) {
-          setErr(form.querySelector('#ci-host'), t('site.invalidDomains'));
-          return false;
-        }
-        const r = await keelAPI.inspectCert({ host, port: Number(values.port) || 443 });
-        const out = form.querySelector('#ci-out');
-        if (out) out.innerHTML = renderTLSInspectStructured(r, t);
-        return false;
+      </form>`,
+      onMount: (root) => {
+        const form = root.querySelector('#ci-form');
+        const hostEl = root.querySelector('#ci-host');
+        const portEl = root.querySelector('#ci-port');
+        const submitBtn = root.querySelector('#ci-submit');
+        const out = root.querySelector('#ci-out');
+        form?.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const host = String(hostEl?.value || '').trim();
+          if (!host) {
+            setFieldError(hostEl, t('site.invalidDomains'));
+            hostEl?.focus();
+            return;
+          }
+          setFieldError(hostEl, '');
+          withBusy(submitBtn, async () => {
+            try {
+              const r = await keelAPI.inspectCert({ host, port: Number(portEl?.value) || 443 });
+              if (out) out.innerHTML = renderTLSInspectStructured(r, t, ctx.lang());
+            } catch (err) {
+              if (out) {
+                out.innerHTML = `<div class="inline-alert danger">${icon('alert-circle', 15)}<span>${esc(err.message)}</span></div>`;
+              } else {
+                toast(err.message, 'error');
+              }
+            }
+          });
+        });
       },
     });
   });
@@ -1016,83 +1080,6 @@ async function renderACME(body, actionsEl, ctx, reload, { autoOpen = false, pref
 
   body.innerHTML = `<div class="stack-v">
     <div class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">${esc(t('acme.providersTitle'))}</h2>
-          <div class="card-sub">${esc(t('acmeCFHint'))}</div>
-        </div>
-      </div>
-      <div class="card-body stack-v">
-        <div class="probe-row">
-          <div class="stack-v gap-xs">
-            <div class="row">
-              <strong>${esc(t('acme.providerCloudflare'))}</strong>
-              <span class="badge${hasCredFor('cloudflare') ? ' ok' : ''}">${esc(hasCredFor('cloudflare') ? t('acme.providerConfigured') : t('acme.providerMissing'))}</span>
-            </div>
-            <div class="text-xs subtle">${esc(t('acmeCFTitle'))}</div>
-          </div>
-          <div class="toolbar-inline">
-            <input class="input mono toolbar-search" id="acme-cf-tok" type="password" placeholder="cf_..." autocomplete="new-password" />
-            <button type="button" class="btn btn-sm btn-primary" id="acme-cf-save">${esc(t('acme.saveCred'))}</button>
-          </div>
-        </div>
-
-        <div class="probe-row">
-          <div class="stack-v gap-xs">
-            <div class="row">
-              <strong>${esc(t('acme.providerAliDNS'))}</strong>
-              <span class="badge${hasCredFor('alidns') ? ' ok' : ''}">${esc(hasCredFor('alidns') ? t('acme.providerConfigured') : t('acme.providerMissing'))}</span>
-            </div>
-            <div class="text-xs subtle">${esc(t('acme.credFormatAliDNS'))}</div>
-          </div>
-          <div class="toolbar-inline">
-            <input class="input mono toolbar-search" id="acme-alidns-cred" type="password" placeholder="id:secret / JSON" autocomplete="new-password" />
-            <button type="button" class="btn btn-sm btn-primary" data-dns-save="alidns">${esc(t('acme.saveCred'))}</button>
-            ${hasCredFor('alidns') ? `<button type="button" class="btn btn-sm btn-danger" data-dns-del="alidns">${esc(t('acme.deleteCred'))}</button>` : ''}
-          </div>
-        </div>
-
-        <div class="probe-row">
-          <div class="stack-v gap-xs">
-            <div class="row">
-              <strong>${esc(t('acme.providerDNSPod'))}</strong>
-              <span class="badge${hasCredFor('dnspod') ? ' ok' : ''}">${esc(hasCredFor('dnspod') ? t('acme.providerConfigured') : t('acme.providerMissing'))}</span>
-            </div>
-            <div class="text-xs subtle">${esc(t('acme.credFormatDNSPod'))}</div>
-          </div>
-          <div class="toolbar-inline">
-            <input class="input mono toolbar-search" id="acme-dnspod-cred" type="password" placeholder="id:secret / JSON" autocomplete="new-password" />
-            <button type="button" class="btn btn-sm btn-primary" data-dns-save="dnspod">${esc(t('acme.saveCred'))}</button>
-            ${hasCredFor('dnspod') ? `<button type="button" class="btn btn-sm btn-danger" data-dns-del="dnspod">${esc(t('acme.deleteCred'))}</button>` : ''}
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="card-head">
-        <div>
-          <div class="row">
-            <h2 class="card-title">${esc(t('acme.autoRenewTitle'))}</h2>
-            <span class="badge${ar.enabled !== false ? ' ok' : ''}">${esc(ar.enabled !== false ? t('common.enabled') : t('common.disabled'))}</span>
-          </div>
-          <div class="card-sub">${esc(t('acme.autoRenewSub'))}</div>
-        </div>
-        <button type="button" class="btn btn-sm btn-primary" id="acme-ar-save">${esc(t('acme.saveAutoRenew'))}</button>
-      </div>
-      <div class="card-body stack-v">
-        <div class="form-row-3">
-          <label class="checkbox"><input type="checkbox" id="acme-ar-enabled"${ar.enabled !== false ? ' checked' : ''} /> ${esc(t('common.enabled'))}</label>
-          <div class="field"><label for="acme-ar-days">${esc(t('acme.withinDays'))} (1-90)</label><input class="input num" type="number" min="1" max="90" id="acme-ar-days" value="${esc(ar.within_days || 30)}" /></div>
-          <div class="field"><label for="acme-ar-hours">${esc(t('acme.intervalHours'))} (1-168)</label><input class="input num" type="number" min="1" max="168" id="acme-ar-hours" value="${esc(ar.interval_hours || 24)}" /></div>
-        </div>
-        <div class="text-xs subtle">
-          ${esc(t('acme.lastRun'))}: ${ar.last_run_at ? esc(formatTime(ar.last_run_at, ctx.lang())) : esc(t('common.none'))}${ar.last_summary ? ` | ${esc(t('acme.lastSummary'))}: ${esc(String(ar.last_summary).trim().toLowerCase() === 'no orders due for renewal' ? t('acme.noOrdersDue') : ar.last_summary)}` : ''}
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
       <div class="table-wrap is-cards"><table class="responsive-table">
         <thead><tr>
           <th>${esc(t('acme.colDomains'))}</th>
@@ -1103,9 +1090,10 @@ async function renderACME(body, actionsEl, ctx, reload, { autoOpen = false, pref
         </tr></thead>
         <tbody>${
           orders.length === 0
-            ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'lock', title: t('acmeOrdersEmpty'), ctaLabel: t('acme.emptyAction'), ctaAttr: 'id="acme-empty-new"' })}</td></tr>`
+            ? `<tr><td colspan="5" class="empty-cell">${emptyState({ iconName: 'lock', title: t('acmeOrdersEmpty'), actionHTML: `<button type="button" class="btn btn-sm" id="acme-empty-new">${icon('plus', 13)}<span>${esc(t('acme.emptyAction'))}</span></button>` })}</td></tr>`
             : orders
                 .map((o) => {
+                  const domainsText = asArray(o.domains).join(', ');
                   const chList = asArray(o.challenges);
                   const proofs = chList
                     .map((ch) => {
@@ -1114,14 +1102,17 @@ async function renderACME(body, actionsEl, ctx, reload, { autoOpen = false, pref
                       return `<div class="row gap-xs"><span class="mono text-xs truncate max-w-220" title="${esc(val)}">${esc(val)}</span><button type="button" class="btn btn-sm btn-ghost" data-copy-ref="${ref}">${esc(t('common.copy'))}</button></div>`;
                     })
                     .join('');
-                  const envBadge = o.staging ? `<span class="badge warn">${esc(t('acme.envStaging'))}</span>` : `<span class="badge ok">${esc(t('acme.envProd'))}</span>`;
+                  const envLabel = o.staging ? t('acme.envStaging') : t('acme.envProd');
                   return `<tr>
-                    <td class="col-primary mono text-xs fw-500">${asArray(o.domains).map(esc).join(', ')} ${envBadge}</td>
-                    <td class="mono text-xs" data-label="${esc(t('acmeColChallenge'))}">${esc(o.challenge_type)}${o.dns_provider ? `/${esc(dnsProviderLabel(o.dns_provider, t))}` : ''}</td>
+                    <td class="col-primary" data-label="${esc(t('acme.colDomains'))}">
+                      <div class="mono text-xs fw-500 truncate max-w-220" title="${esc(domainsText)}">${esc(domainsText)}</div>
+                      <div class="text-xs ${o.staging ? 'text-warn' : 'subtle'}">${esc(envLabel)}</div>
+                    </td>
+                    <td class="mono text-xs" data-label="${esc(t('acmeColChallenge'))}">${esc(o.challenge_type)}${o.dns_provider ? ` / ${esc(dnsProviderLabel(o.dns_provider, t))}` : ''}</td>
                     <td data-label="${esc(t('colStatus'))}">${badgeForStatus(o.status)}${o.last_error ? `<div class="text-xs text-danger">${esc(o.last_error)}</div>` : ''}</td>
                     <td class="col-full" data-label="${esc(t('acmeColProof'))}">${proofs || '-'}</td>
                     <td class="col-actions"><div class="table-actions">
-                      ${o.status !== 'valid' ? `<button type="button" class="btn btn-sm btn-primary" data-acme-ver="${esc(o.id)}">${esc(t('acmeVerify'))}</button>` : ''}
+                      ${o.status !== 'valid' ? `<button type="button" class="btn btn-sm" data-acme-ver="${esc(o.id)}">${esc(t('acmeVerify'))}</button>` : ''}
                       <button type="button" class="btn btn-sm btn-danger" data-acme-del="${esc(o.id)}">${esc(t('common.delete'))}</button>
                     </div></td>
                   </tr>`;
@@ -1129,6 +1120,83 @@ async function renderACME(body, actionsEl, ctx, reload, { autoOpen = false, pref
                 .join('')
         }</tbody>
       </table></div>
+    </div>
+
+    <div class="card">
+      <div class="card-body stack-v">
+        <section class="settings-section">
+          <div class="row-between">
+            <div>
+              <div class="row">
+                <h2 class="card-title">${esc(t('acme.autoRenewTitle'))}</h2>
+                <span class="badge${ar.enabled !== false ? ' ok' : ''}">${esc(ar.enabled !== false ? t('common.enabled') : t('common.disabled'))}</span>
+              </div>
+              <div class="card-sub">${esc(t('acme.autoRenewSub'))}</div>
+            </div>
+            <button type="button" class="btn btn-sm" id="acme-ar-save">${esc(t('acme.saveAutoRenew'))}</button>
+          </div>
+          <div class="form-row-3">
+            <label class="checkbox"><input type="checkbox" id="acme-ar-enabled"${ar.enabled !== false ? ' checked' : ''} /> ${esc(t('common.enabled'))}</label>
+            <div class="field"><label for="acme-ar-days">${esc(t('acme.withinDays'))} (1-90)</label><input class="input num" type="number" min="1" max="90" id="acme-ar-days" value="${esc(ar.within_days || 30)}" /></div>
+            <div class="field"><label for="acme-ar-hours">${esc(t('acme.intervalHours'))} (1-168)</label><input class="input num" type="number" min="1" max="168" id="acme-ar-hours" value="${esc(ar.interval_hours || 24)}" /></div>
+          </div>
+          <div class="text-xs subtle num">
+            ${esc(t('acme.lastRun'))}: ${ar.last_run_at ? esc(formatTime(ar.last_run_at, ctx.lang())) : esc(t('common.none'))}${ar.last_summary ? ` · ${esc(t('acme.lastSummary'))}: ${esc(String(ar.last_summary).trim().toLowerCase() === 'no orders due for renewal' ? t('acme.noOrdersDue') : ar.last_summary)}` : ''}
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <div>
+            <h2 class="card-title">${esc(t('acme.providersTitle'))}</h2>
+            <div class="card-sub">${esc(t('acmeCFHint'))}</div>
+          </div>
+          <div>
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="row gap-xs">
+                  <strong>${esc(t('acme.providerCloudflare'))}</strong>
+                  <span class="text-xs ${hasCredFor('cloudflare') ? 'text-ok' : 'subtle'}">${esc(hasCredFor('cloudflare') ? t('acme.providerConfigured') : t('acme.providerMissing'))}</span>
+                </div>
+                <div class="text-xs subtle">${esc(t('acmeCFTitle'))}</div>
+              </div>
+              <div class="toolbar-inline">
+                <input class="input input-sm mono toolbar-search" id="acme-cf-tok" type="password" placeholder="cf_..." aria-label="${esc(t('acmeCFTitle'))}" autocomplete="new-password" />
+                <button type="button" class="btn btn-sm" id="acme-cf-save">${esc(t('acme.saveCred'))}</button>
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="row gap-xs">
+                  <strong>${esc(t('acme.providerAliDNS'))}</strong>
+                  <span class="text-xs ${hasCredFor('alidns') ? 'text-ok' : 'subtle'}">${esc(hasCredFor('alidns') ? t('acme.providerConfigured') : t('acme.providerMissing'))}</span>
+                </div>
+                <div class="text-xs subtle">${esc(t('acme.credFormatAliDNS'))}</div>
+              </div>
+              <div class="toolbar-inline">
+                <input class="input input-sm mono toolbar-search" id="acme-alidns-cred" type="password" placeholder="id:secret / JSON" aria-label="${esc(t('acme.providerAliDNS'))}" autocomplete="new-password" />
+                <button type="button" class="btn btn-sm" data-dns-save="alidns">${esc(t('acme.saveCred'))}</button>
+                ${hasCredFor('alidns') ? `<button type="button" class="btn btn-sm btn-danger" data-dns-del="alidns">${esc(t('acme.deleteCred'))}</button>` : ''}
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <div class="settings-row-info">
+                <div class="row gap-xs">
+                  <strong>${esc(t('acme.providerDNSPod'))}</strong>
+                  <span class="text-xs ${hasCredFor('dnspod') ? 'text-ok' : 'subtle'}">${esc(hasCredFor('dnspod') ? t('acme.providerConfigured') : t('acme.providerMissing'))}</span>
+                </div>
+                <div class="text-xs subtle">${esc(t('acme.credFormatDNSPod'))}</div>
+              </div>
+              <div class="toolbar-inline">
+                <input class="input input-sm mono toolbar-search" id="acme-dnspod-cred" type="password" placeholder="id:secret / JSON" aria-label="${esc(t('acme.providerDNSPod'))}" autocomplete="new-password" />
+                <button type="button" class="btn btn-sm" data-dns-save="dnspod">${esc(t('acme.saveCred'))}</button>
+                ${hasCredFor('dnspod') ? `<button type="button" class="btn btn-sm btn-danger" data-dns-del="dnspod">${esc(t('acme.deleteCred'))}</button>` : ''}
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
     </div>
 
     <div class="card">

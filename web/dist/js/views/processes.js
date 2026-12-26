@@ -11,9 +11,10 @@ import {
   withBusy,
   badgeForStatus,
   bindTableSort,
+  reconcileRows,
 } from '../core/dom.js';
 import { icon } from '../icons.js';
-import { emptyState } from '../core/widgets.js';
+import { emptyState, errorCard } from '../core/widgets.js';
 
 function isKernelThread(p) {
   const name = String(p?.name || '').trim();
@@ -46,6 +47,12 @@ function normalizeUpdateEntry(pkg) {
   return { name: '-', detail: '' };
 }
 
+function setText(node, val) {
+  if (!node) return;
+  const str = String(val ?? '');
+  if (node.textContent !== str) node.textContent = str;
+}
+
 export async function mount(el, ctx) {
   const t = ctx.t;
   const embedded = Boolean(ctx.embedded);
@@ -56,7 +63,10 @@ export async function mount(el, ctx) {
   let composing = false;
   let poller = null;
   let lastProcs = [];
+  let hasLoadedProcs = false;
+  let procError = '';
   let updates = null;
+  let updatesError = '';
   let sorter = null;
 
   const restartPoller = () => {
@@ -82,32 +92,107 @@ export async function mount(el, ctx) {
     });
   };
 
+  const renderProcError = () => {
+    const errSlot = el.querySelector('#proc-error');
+    const cardEl = el.querySelector('#proc-card');
+    if (!errSlot) return;
+    if (!procError) {
+      errSlot.hidden = true;
+      errSlot.replaceChildren();
+      if (cardEl) cardEl.hidden = false;
+      return;
+    }
+    errSlot.hidden = false;
+    errSlot.innerHTML = errorCard({
+      message: procError,
+      code: t('common.error'),
+      retryLabel: t('retry'),
+    });
+    errSlot.querySelector('[data-retry-view]')?.addEventListener('click', (e) =>
+      withBusy(e.currentTarget, () => loadProcs(ctx.scope.signal))
+    );
+    if (!hasLoadedProcs) {
+      const tbody = el.querySelector('#proc-body');
+      if (tbody) tbody.replaceChildren();
+      if (cardEl) cardEl.hidden = true;
+    }
+  };
+
+  const createProcRow = (p) => {
+    const pid = Number(p.pid) || 0;
+    const protectedPid = pid <= 1;
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td class="mono num" data-label="${esc(t('proc.colPID'))}" data-pc="pid"></td>
+      <td class="col-primary fw-500 mono" data-pc="name"></td>
+      <td class="mono text-xs" data-label="${esc(t('proc.colUser'))}" data-pc="user"></td>
+      <td class="mono num" data-label="${esc(t('proc.colCPU'))}" data-pc="cpu"></td>
+      <td class="mono num" data-label="${esc(t('proc.colMem'))}" data-pc="mem"></td>
+      <td class="mono num text-xs nowrap" data-label="${esc(t('proc.colRSS'))}" data-pc="rss"></td>
+      <td class="mono text-xs subtle truncate max-w-220" data-label="${esc(t('proc.colCmd'))}" data-pc="cmd"></td>
+      <td class="col-actions"><div class="table-actions">
+        <button type="button" class="btn btn-sm" data-sig="SIGTERM" data-pid="${esc(pid)}" data-pname="${esc(p.name || '')}"${protectedPid ? ' disabled' : ''}>${esc(t('proc.signalTerm'))}</button>
+        <button type="button" class="btn btn-sm danger-soft-btn" data-sig="SIGKILL" data-pid="${esc(pid)}" data-pname="${esc(p.name || '')}"${protectedPid ? ' disabled' : ''}>${esc(t('proc.signalKill'))}</button>
+      </div></td>
+    `;
+    return tr;
+  };
+
+  const patchProcRow = (row, p) => {
+    const pid = Number(p.pid) || 0;
+    const protectedPid = pid <= 1;
+    const nameTxt = p.name || '-';
+    const cmdTxt = p.command || '-';
+    const cmdTitle = p.command || '';
+
+    setText(row.querySelector('[data-pc="pid"]'), pid);
+    setText(row.querySelector('[data-pc="name"]'), nameTxt);
+    setText(row.querySelector('[data-pc="user"]'), p.user || '-');
+    setText(row.querySelector('[data-pc="cpu"]'), `${Number(p.cpu_percent || 0).toFixed(1)}%`);
+    setText(row.querySelector('[data-pc="mem"]'), `${Number(p.mem_percent || 0).toFixed(1)}%`);
+    setText(row.querySelector('[data-pc="rss"]'), formatBytes(p.rss_bytes || 0));
+
+    const cmdEl = row.querySelector('[data-pc="cmd"]');
+    if (cmdEl) {
+      setText(cmdEl, cmdTxt);
+      if (cmdEl.title !== cmdTitle) cmdEl.title = cmdTitle;
+    }
+
+    row.querySelectorAll('[data-sig]').forEach((btn) => {
+      const nextPid = String(pid);
+      const nextName = String(p.name || '');
+      if (btn.dataset.pid !== nextPid) btn.dataset.pid = nextPid;
+      if (btn.dataset.pname !== nextName) btn.dataset.pname = nextName;
+      if (btn.disabled !== protectedPid) btn.disabled = protectedPid;
+    });
+  };
+
   const renderRows = (rows) => {
     const tbody = el.querySelector('#proc-body');
     if (!tbody) return;
     if (rows.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${emptyState({ iconName: 'processes', title: query.trim() ? t('noResults') : t('processesEmpty') })}</td></tr>`;
+      if (!hasLoadedProcs) return;
+      const emptyKey = query.trim() ? 'no-match' : 'empty';
+      if (tbody.dataset.emptyState !== emptyKey) {
+        tbody.dataset.emptyState = emptyKey;
+        tbody.innerHTML = `<tr><td colspan="8" class="empty-cell">${emptyState({ iconName: 'processes', title: query.trim() ? t('noResults') : t('processesEmpty') })}</td></tr>`;
+      }
       return;
     }
-    tbody.innerHTML = rows
-      .map((p) => {
-        const pid = Number(p.pid) || 0;
-        const protectedPid = pid <= 1;
-        return `<tr>
-          <td class="mono num" data-label="${esc(t('proc.colPID'))}">${esc(pid)}</td>
-          <td class="col-primary fw-500 mono">${esc(p.name || '-')}</td>
-          <td class="mono text-xs" data-label="${esc(t('proc.colUser'))}">${esc(p.user || '-')}</td>
-          <td class="mono num" data-label="${esc(t('proc.colCPU'))}">${Number(p.cpu_percent || 0).toFixed(1)}%</td>
-          <td class="mono num" data-label="${esc(t('proc.colMem'))}">${Number(p.mem_percent || 0).toFixed(1)}%</td>
-          <td class="mono num text-xs nowrap" data-label="${esc(t('proc.colRSS'))}">${formatBytes(p.rss_bytes || 0)}</td>
-          <td class="mono text-xs subtle truncate max-w-220" data-label="${esc(t('proc.colCmd'))}" title="${esc(p.command || '')}">${esc(p.command || '-')}</td>
-          <td class="col-actions"><div class="table-actions">
-            <button type="button" class="btn btn-sm" data-sig="SIGTERM" data-pid="${esc(pid)}" data-pname="${esc(p.name)}" ${protectedPid ? 'disabled' : ''}>${esc(t('proc.signalTerm'))}</button>
-            <button type="button" class="btn btn-sm danger-soft-btn" data-sig="SIGKILL" data-pid="${esc(pid)}" data-pname="${esc(p.name)}" ${protectedPid ? 'disabled' : ''}>${esc(t('proc.signalKill'))}</button>
-          </div></td>
-        </tr>`;
-      })
-      .join('');
+    delete tbody.dataset.emptyState;
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const hadFocusInBody = Boolean(activeEl && tbody.contains(activeEl));
+    reconcileRows(
+      tbody,
+      rows,
+      (p) => String(Number(p.pid) || 0),
+      createProcRow,
+      patchProcRow,
+      { patchOnCreate: true }
+    );
+    if (hadFocusInBody && activeEl.isConnected && document.activeElement !== activeEl) {
+      activeEl.focus?.({ preventScroll: true });
+    }
   };
 
   const renderUpdates = () => {
@@ -116,9 +201,16 @@ export async function mount(el, ctx) {
     const bodyEl = el.querySelector('#proc-upd-body');
     if (!bodyEl) return;
 
+    if (updatesError) {
+      setText(subEl, t('common.error'));
+      if (badgeEl) badgeEl.innerHTML = badgeForStatus('error');
+      bodyEl.innerHTML = `<div class="inline-alert warn">${icon('alertTriangle', 15)}<span>${esc(updatesError)}</span></div>`;
+      return;
+    }
+
     if (!updates) {
-      if (subEl) subEl.textContent = t('loading');
-      bodyEl.innerHTML = `<div class="subtle text-sm">${esc(t('loading'))}</div>`;
+      setText(subEl, t('loading'));
+      bodyEl.innerHTML = `<div class="stack-v"><div class="skel skel-sm"></div><div class="skel skel-sm"></div></div>`;
       return;
     }
 
@@ -133,11 +225,11 @@ export async function mount(el, ctx) {
     if (subEl) {
       const curLang = typeof ctx.lang === 'function' ? ctx.lang() : ctx.lang;
       const countText = tp(pendingCount, 'updatesCount_one', 'updatesCount_other', { count: pendingCount }, curLang);
-      subEl.textContent = `${manager} · ${countText}`;
+      setText(subEl, `${manager} · ${countText}`);
     }
     if (badgeEl) {
       badgeEl.innerHTML = secCount > 0
-        ? `<span class="badge danger">${esc(t('proc.updatesSecurityCount', { n: secCount }))}</span>`
+        ? `<span class="badge danger num">${esc(t('proc.updatesSecurityCount', { n: secCount }))}</span>`
         : badgeForStatus(pendingCount > 0 ? 'pending' : 'ok');
     }
 
@@ -173,12 +265,13 @@ export async function mount(el, ctx) {
 
     el.innerHTML = `
       ${headerHTML}
-      <div class="card">
+      <div id="proc-error" hidden></div>
+      <div class="card" id="proc-card">
         <div class="card-head">
           <div class="card-sub">${esc(t('processesSub'))}</div>
-          <div class="toolbar-inline">
+          <div class="toolbar">
             <input class="input toolbar-search" id="proc-q" placeholder="${esc(t('proc.searchPlaceholder'))}" aria-label="${esc(t('common.search'))}" />
-            <label class="checkbox"><input type="checkbox" id="proc-hide-kernel" checked /> <span>${esc(t('proc.hideKernel'))}</span></label>
+            <label class="checkbox nowrap"><input type="checkbox" id="proc-hide-kernel" checked /> <span>${esc(t('proc.hideKernel'))}</span></label>
             <select class="select toolbar-select" id="proc-sort" aria-label="${esc(t('filter'))}">
               <option value="cpu" selected>${esc(t('proc.sortByCPU'))}</option>
               <option value="mem">${esc(t('proc.sortByMem'))}</option>
@@ -196,17 +289,23 @@ export async function mount(el, ctx) {
           <table class="responsive-table" id="proc-table">
             <thead>
               <tr>
-                <th class="sortable" data-sort="pid" data-sort-type="number">${esc(t('proc.colPID'))}</th>
+                <th class="sortable num" data-sort="pid" data-sort-type="number">${esc(t('proc.colPID'))}</th>
                 <th class="sortable" data-sort="name">${esc(t('proc.colName'))}</th>
                 <th class="sortable" data-sort="user">${esc(t('proc.colUser'))}</th>
-                <th class="sortable" data-sort="cpu_percent" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colCPU'))}</th>
-                <th class="sortable" data-sort="mem_percent" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colMem'))}</th>
-                <th class="sortable" data-sort="rss_bytes" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colRSS'))}</th>
+                <th class="sortable num" data-sort="cpu_percent" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colCPU'))}</th>
+                <th class="sortable num" data-sort="mem_percent" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colMem'))}</th>
+                <th class="sortable num" data-sort="rss_bytes" data-sort-type="number" data-sort-default-dir="desc">${esc(t('proc.colRSS'))}</th>
                 <th>${esc(t('proc.colCmd'))}</th>
                 <th>${esc(t('proc.colActions'))}</th>
               </tr>
             </thead>
-            <tbody id="proc-body"></tbody>
+            <tbody id="proc-body">
+              <tr><td colspan="8"><div class="skel skel-sm"></div></td></tr>
+              <tr><td colspan="8"><div class="skel skel-sm"></div></td></tr>
+              <tr><td colspan="8"><div class="skel skel-sm"></div></td></tr>
+              <tr><td colspan="8"><div class="skel skel-sm"></div></td></tr>
+              <tr><td colspan="8"><div class="skel skel-sm"></div></td></tr>
+            </tbody>
           </table>
         </div>
       </div>
@@ -222,7 +321,9 @@ export async function mount(el, ctx) {
             <button type="button" class="btn btn-sm" id="proc-upd-refresh">${icon('refresh', 13)}<span>${esc(t('proc.refreshBtn'))}</span></button>
           </div>
         </div>
-        <div class="card-body" id="proc-upd-body"></div>
+        <div class="card-body" id="proc-upd-body">
+          <div class="stack-v"><div class="skel skel-sm"></div><div class="skel skel-sm"></div></div>
+        </div>
       </div>
     `;
 
@@ -289,22 +390,50 @@ export async function mount(el, ctx) {
     el.querySelector('#proc-upd-refresh')?.addEventListener('click', (e) =>
       withBusy(e.currentTarget, () => loadUpdates(ctx.scope.signal))
     );
+
+    if (typeof document !== 'undefined') {
+      ctx.scope.addListener(document, 'keydown', (e) => {
+        if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+        const tag = String(e.target?.tagName || '').toLowerCase();
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+        if (document.body?.classList?.contains('has-overlay')) return;
+        const input = el.querySelector('#proc-q');
+        if (!input || !input.isConnected) return;
+        e.preventDefault();
+        input.focus();
+        input.select?.();
+      });
+    }
   };
 
   const loadProcs = async (signal) => {
-    const procs = await keelAPI.processes(sortBy, 120, signal).catch(() => null);
-    if (signal?.aborted) return;
-    if (Array.isArray(procs)) {
-      lastProcs = procs;
+    try {
+      const procs = await keelAPI.processes(sortBy, 120, signal);
+      if (signal?.aborted) return;
+      procError = '';
+      hasLoadedProcs = true;
+      lastProcs = asArray(procs);
+      renderProcError();
       sorter?.setRows(filteredProcs());
+    } catch (err) {
+      if (signal?.aborted) return;
+      procError = err?.message || t('common.error');
+      renderProcError();
     }
   };
 
   const loadUpdates = async (signal) => {
-    const upd = await keelAPI.osUpdates(signal).catch(() => ({ manager: '-', pending_count: 0, security_count: 0, packages: [] }));
-    if (signal?.aborted) return;
-    updates = upd;
-    renderUpdates();
+    try {
+      const upd = await keelAPI.osUpdates(signal);
+      if (signal?.aborted) return;
+      updatesError = '';
+      updates = upd || { manager: '-', pending_count: 0, security_count: 0, packages: [] };
+      renderUpdates();
+    } catch (err) {
+      if (signal?.aborted) return;
+      updatesError = err?.message || t('common.error');
+      renderUpdates();
+    }
   };
 
   buildShell();

@@ -10,15 +10,16 @@ import {
   toast,
   animateHide,
   cancelAnimatedHide,
+  wireTablist,
 } from './dom.js';
 import { icon } from '../icons.js';
 
 export function keelLogo(size = 24) {
   const s = Number(size) || 24;
-  return `<svg width="${s}" height="${s}" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-    <rect width="32" height="32" rx="8" fill="var(--accent)" />
-    <path d="M8 10L16 23L24 10" stroke="white" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
-    <path d="M11 10H21" stroke="white" stroke-opacity="0.72" stroke-width="2" stroke-linecap="round" />
+  return `<svg class="keel-logo" width="${s}" height="${s}" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+    <rect width="32" height="32" rx="8" fill="var(--accent-solid, var(--accent))" />
+    <path d="M8 10L16 23L24 10" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="M11 10H21" stroke="#ffffff" stroke-opacity="0.78" stroke-width="2" stroke-linecap="round" />
   </svg>`;
 }
 
@@ -34,9 +35,11 @@ export function cardHead({ title, subtitle = '', actionsHTML = '' }) {
 
 export function tabsBar(tabs, activeTab, id = 'view-tabs') {
   return `<div class="tabs" role="tablist" id="${esc(id)}">${tabs
-    .map(
-      (tb) => `<button type="button" class="tab-btn${tb.id === activeTab ? ' active' : ''}" role="tab" aria-selected="${tb.id === activeTab ? 'true' : 'false'}" data-tab="${esc(tb.id)}">${tb.icon ? icon(tb.icon, 14) : ''}<span>${esc(tb.label)}</span>${tb.badge ? `<span class="nav-badge${tb.badgeKind ? ' ' + esc(tb.badgeKind) : ''}">${esc(tb.badge)}</span>` : ''}</button>`
-    )
+    .map((tb) => {
+      const active = tb.id === activeTab;
+      const ctrl = tb.panelId ? ` aria-controls="${esc(tb.panelId)}"` : '';
+      return `<button type="button" class="tab-btn${active ? ' active' : ''}" role="tab" aria-selected="${active ? 'true' : 'false'}" tabindex="${active ? '0' : '-1'}" data-tab="${esc(tb.id)}" data-text="${esc(tb.label)}"${ctrl}>${tb.icon ? icon(tb.icon, 14) : ''}<span>${esc(tb.label)}</span>${tb.badge ? `<span class="nav-badge${tb.badgeKind ? ' ' + esc(tb.badgeKind) : ''}">${esc(tb.badge)}</span>` : ''}</button>`;
+    })
     .join('')}</div>`;
 }
 
@@ -62,15 +65,18 @@ export function errorCard({ message, code = '', retryLabel = 'Retry' }) {
 
 export function skeletonView(kind = 'cards') {
   if (kind === 'table') {
-    return `<div class="card"><div class="card-body stack-v"><div class="skel skel-sm"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div></div></div>`;
+    return `<div class="stack-v"><div class="row-between"><div class="skel skel-sm skel-w-40"></div><div class="skel skel-sm skel-w-20"></div></div><div class="card"><div class="card-body stack-v"><div class="skel skel-sm"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div></div></div></div>`;
   }
   if (kind === 'overview') {
     return `<div class="stack-v"><div class="skel skel-sm"></div><div class="grid-4"><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div></div><div class="chart-grid-2"><div class="skel skel-lg"></div><div class="skel skel-lg"></div></div></div>`;
   }
   if (kind === 'grid') {
-    return `<div class="app-grid"><div class="skel skel-lg"></div><div class="skel skel-lg"></div><div class="skel skel-lg"></div><div class="skel skel-lg"></div><div class="skel skel-lg"></div><div class="skel skel-lg"></div></div>`;
+    return `<div class="stack-v"><div class="skel skel-sm"></div><div class="app-grid"><div class="skel skel-lg"></div><div class="skel skel-lg"></div><div class="skel skel-lg"></div><div class="skel skel-lg"></div><div class="skel skel-lg"></div><div class="skel skel-lg"></div></div></div>`;
   }
-  return `<div class="stack-v"><div class="skel skel-lg"></div><div class="grid-4"><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div></div></div>`;
+  if (kind === 'split') {
+    return `<div class="stack-v"><div class="skel skel-sm"></div><div class="grid-2"><div class="card"><div class="card-body stack-v"><div class="skel skel-sm"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div></div></div><div class="card"><div class="card-body stack-v"><div class="skel skel-sm"></div><div class="skel skel-lg"></div></div></div></div></div>`;
+  }
+  return `<div class="stack-v"><div class="skel skel-sm"></div><div class="grid-4"><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div><div class="skel skel-md"></div></div><div class="skel skel-lg"></div></div>`;
 }
 
 export function meterBar(percent) {
@@ -101,10 +107,6 @@ export function attentionText(item, t) {
 // === Reusable Overflow Action Menu (⋯ popover, keyboard nav, ARIA, zero inline styles) ===
 let activeOverflowClose = null;
 
-function dotsIconSVG() {
-  return '<svg class="svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="19" cy="12" r="1.75"/></svg>';
-}
-
 export function createOverflowMenu(items = [], { label = '...', align = 'right', scope = null } = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'overflow-wrap';
@@ -118,7 +120,7 @@ export function createOverflowMenu(items = [], { label = '...', align = 'right',
   trigger.setAttribute('aria-controls', menuID);
   trigger.setAttribute('aria-label', label);
   trigger.title = label;
-  trigger.innerHTML = dotsIconSVG();
+  trigger.innerHTML = icon('dots', 15);
 
   const popover = document.createElement('div');
   popover.id = menuID;
@@ -130,6 +132,11 @@ export function createOverflowMenu(items = [], { label = '...', align = 'right',
   let destroyed = false;
 
   const getMenuButtons = () => [...popover.querySelectorAll('.overflow-item:not([disabled])')];
+
+  const resetEdgeClasses = () => {
+    popover.classList.remove('is-up');
+    popover.classList.toggle('is-left', align === 'left');
+  };
 
   const onDocClick = (e) => {
     if (!wrap.contains(e.target)) closeMenu();
@@ -181,12 +188,13 @@ export function createOverflowMenu(items = [], { label = '...', align = 'right',
     if (immediate) {
       cancelAnimatedHide(popover);
       popover.hidden = true;
-      popover.classList.remove('is-closing', 'is-up');
+      popover.classList.remove('is-closing');
+      resetEdgeClasses();
     } else {
       animateHide(popover, {
         cls: 'is-closing',
         fallbackMs: 140,
-        onDone: () => popover.classList.remove('is-up'),
+        onDone: resetEdgeClasses,
       });
     }
   };
@@ -199,14 +207,28 @@ export function createOverflowMenu(items = [], { label = '...', align = 'right',
     isOpen = true;
     activeOverflowClose = closeMenu;
     cancelAnimatedHide(popover);
-    popover.classList.remove('is-closing', 'is-up');
+    popover.classList.remove('is-closing');
+    resetEdgeClasses();
     popover.hidden = false;
     trigger.setAttribute('aria-expanded', 'true');
 
     if (typeof window !== 'undefined' && typeof popover.getBoundingClientRect === 'function') {
       const rect = popover.getBoundingClientRect();
-      if (rect.bottom > window.innerHeight - 16) {
+      const scrollHost = typeof wrap.closest === 'function' ? wrap.closest('.modal-body, .table-wrap') : null;
+      const hostRect =
+        scrollHost && typeof scrollHost.getBoundingClientRect === 'function'
+          ? scrollHost.getBoundingClientRect()
+          : null;
+      const winBottom = window.innerHeight - 16;
+      const bottomLimit = hostRect && hostRect.height > 0 ? Math.min(winBottom, hostRect.bottom - 8) : winBottom;
+      if (rect.bottom > bottomLimit) {
         popover.classList.add('is-up');
+      }
+      const leftLimit = Math.max(8, hostRect && hostRect.width > 0 ? hostRect.left + 4 : 8);
+      if (align !== 'left' && rect.left < leftLimit) {
+        popover.classList.add('is-left');
+      } else if (align === 'left' && rect.right > window.innerWidth - 8) {
+        popover.classList.remove('is-left');
       }
     }
 
@@ -343,9 +365,10 @@ export function mountMCPConnectCard(
       <div class="card-body stack-v">
         <div class="tabs-underline" role="tablist" id="${uid}-tabs">
           ${list
-            .map(
-              (c) => `<button type="button" class="tab-btn${activeClient === c.id ? ' active' : ''}" role="tab" aria-selected="${activeClient === c.id ? 'true' : 'false'}" data-mcp-client="${esc(c.id)}">${esc(c.label)}</button>`
-            )
+            .map((c) => {
+              const on = activeClient === c.id;
+              return `<button type="button" class="tab-btn${on ? ' active' : ''}" role="tab" aria-selected="${on ? 'true' : 'false'}" tabindex="${on ? '0' : '-1'}" aria-controls="${uid}-snippet" data-mcp-client="${esc(c.id)}" data-text="${esc(c.label)}">${esc(c.label)}</button>`;
+            })
             .join('')}
         </div>
         <div class="row-between">
@@ -360,6 +383,7 @@ export function mountMCPConnectCard(
     </div>
   `;
 
+  const tabsEl = container.querySelector(`#${uid}-tabs`);
   const hintEl = container.querySelector(`#${uid}-hint`);
   const snippetEl = container.querySelector(`#${uid}-snippet`);
   const copySlot = container.querySelector(`#${uid}-copy`);
@@ -369,6 +393,7 @@ export function mountMCPConnectCard(
       const on = b.dataset.mcpClient === activeClient;
       b.classList.toggle('active', on);
       b.setAttribute('aria-selected', on ? 'true' : 'false');
+      b.setAttribute('tabindex', on ? '0' : '-1');
     });
     if (hintEl) {
       hintEl.textContent = mintedToken ? t('plan.mcpCreatedHint') : t('plan.mcpNoTokenHint');
@@ -384,12 +409,12 @@ export function mountMCPConnectCard(
     );
   }
 
-  container.querySelectorAll('[data-mcp-client]').forEach((b) =>
-    b.addEventListener('click', () => {
-      activeClient = b.dataset.mcpClient;
+  wireTablist(tabsEl, (clientId) => {
+    if (list.some((c) => c.id === clientId)) {
+      activeClient = clientId;
       sync();
-    })
-  );
+    }
+  });
 
   container.querySelector(`#${uid}-mint`)?.addEventListener('click', (e) =>
     withBusy(e.currentTarget, async () => {
@@ -446,6 +471,26 @@ export const DOCTOR_LABEL_MAP = {
   s3: 'doctor.check_s3',
 };
 
+function renderDoctorRowsHTML(visibleChecks, t, labelMap) {
+  return visibleChecks
+    .map((c, idx) => {
+      const labelKey = labelMap[c.name] || '';
+      const checkLabel = labelKey ? t(labelKey) : c.name;
+      const badgeCls = c.status === 'ok' ? 'ok' : c.status === 'error' ? 'danger' : 'warn';
+      const badgeText = c.status === 'ok' ? t('doctor.checkOk') : c.status === 'error' ? t('doctor.checkError') : t('doctor.checkWarn');
+      return `<div class="attention-item" data-doctor-row="${idx}">
+        <div class="attention-left">
+          <div>
+            <div class="attention-title">${esc(checkLabel)} <span class="badge ${badgeCls}">${esc(badgeText)}</span></div>
+            <div class="attention-detail mono text-xs">${esc(c.detail || '')}</div>
+          </div>
+        </div>
+        ${c.install_hint ? `<span data-doctor-hint="${idx}"></span>` : ''}
+      </div>`;
+    })
+    .join('');
+}
+
 export function renderDoctorStrip(doctorData, { t, expanded = false, labelMap = DOCTOR_LABEL_MAP } = {}) {
   const checks = asArray(doctorData?.checks);
   if (checks.length === 0) {
@@ -465,35 +510,18 @@ export function renderDoctorStrip(doctorData, { t, expanded = false, labelMap = 
   const toggleLabel = expanded ? t('doctor.collapse') : t('doctor.expand');
 
   const rowsHTML = visibleChecks.length
-    ? `<div class="stack-v mt-sm" data-doctor-list>${visibleChecks
-        .map((c, idx) => {
-          const labelKey = labelMap[c.name] || '';
-          const checkLabel = labelKey ? t(labelKey) : c.name;
-          const dotCls = c.status === 'ok' ? 'ok' : c.status === 'error' ? 'danger' : 'warn';
-          const badgeText = c.status === 'ok' ? t('doctor.checkOk') : c.status === 'error' ? t('doctor.checkError') : t('doctor.checkWarn');
-          return `<div class="attention-item" data-doctor-row="${idx}">
-            <div class="attention-left">
-              <span class="dot ${dotCls}"></span>
-              <div>
-                <div class="attention-title">${esc(checkLabel)} <span class="badge ${dotCls}">${esc(badgeText)}</span></div>
-                <div class="attention-detail mono text-xs">${esc(c.detail || '')}</div>
-              </div>
-            </div>
-            ${c.install_hint ? `<span data-doctor-hint="${idx}"></span>` : ''}
-          </div>`;
-        })
-        .join('')}</div>`
+    ? `<div class="stack-v mt-sm" data-doctor-list>${renderDoctorRowsHTML(visibleChecks, t, labelMap)}</div>`
     : '';
 
   return `<div class="doctor-strip ${stateCls}">
     <div class="row-between w-full">
       <div class="row gap-sm">
-        <span class="dot dot-inline ${allOk ? 'ok' : 'warn'}"></span>
-        <span class="fw-500 text-sm">${esc(t('doctor.title'))}</span>
-        <span class="text-xs muted">${esc(summaryText)}</span>
+        <span class="dot dot-inline ${allOk ? 'ok' : 'warn'}" data-doctor-dot></span>
+        <span class="fw-500 text-sm" data-doctor-title>${esc(t('doctor.title'))}</span>
+        <span class="text-xs muted" data-doctor-summary>${esc(summaryText)}</span>
       </div>
       <div class="row gap-xs">
-        <button type="button" class="btn btn-sm btn-ghost" data-doctor-toggle aria-expanded="${expanded ? 'true' : 'false'}">${esc(toggleLabel)}</button>
+        <button type="button" class="btn btn-sm btn-ghost${expanded ? ' is-expanded' : ''}" data-doctor-toggle aria-expanded="${expanded ? 'true' : 'false'}"><span data-doctor-toggle-label>${esc(toggleLabel)}</span>${icon('chevron-right', 13)}</button>
         <button type="button" class="btn btn-sm" data-doctor-recheck>${icon('refresh', 13)}<span>${esc(t('doctor.runCheck'))}</span></button>
       </div>
     </div>
@@ -501,24 +529,100 @@ export function renderDoctorStrip(doctorData, { t, expanded = false, labelMap = 
   </div>`;
 }
 
+const doctorStripState = new WeakMap();
+
 export function mountDoctorStrip(container, doctorData, { t, expanded = false, onToggle = null, onRecheck = null, labelMap = DOCTOR_LABEL_MAP } = {}) {
   if (!container || typeof t !== 'function') return;
-  container.innerHTML = renderDoctorStrip(doctorData, { t, expanded, labelMap });
+
+  const hydrateHints = (visibleChecks, translate) => {
+    visibleChecks.forEach((c, idx) => {
+      if (!c.install_hint) return;
+      const slot = container.querySelector(`[data-doctor-hint="${idx}"]`);
+      if (slot) slot.replaceChildren(copyBtn(() => c.install_hint, translate('doctor.copyHint')));
+    });
+  };
+
+  const patchInPlace = (state) => {
+    const strip = container.querySelector('.doctor-strip');
+    const toggleBtn = container.querySelector('[data-doctor-toggle]');
+    if (!strip || !toggleBtn) return false;
+    const checks = asArray(state.doctorData?.checks);
+    if (checks.length === 0) return false;
+
+    const ready = Number(state.doctorData?.ready_count) || checks.filter((c) => c.status === 'ok').length;
+    const total = Number(state.doctorData?.total_count) || checks.length;
+    const allOk = ready === total;
+    strip.classList.toggle('is-ok', allOk);
+    strip.classList.toggle('is-warn', !allOk);
+
+    const dotEl = strip.querySelector('[data-doctor-dot]');
+    if (dotEl) dotEl.className = `dot dot-inline ${allOk ? 'ok' : 'warn'}`;
+    const titleEl = strip.querySelector('[data-doctor-title]');
+    if (titleEl) titleEl.textContent = state.t('doctor.title');
+    const sumEl = strip.querySelector('[data-doctor-summary]');
+    if (sumEl) {
+      sumEl.textContent = `${state.t('doctor.readySummary', { ready, total })} · ${state.t(allOk ? 'doctor.allReady' : 'doctor.needsAttention')}`;
+    }
+
+    toggleBtn.setAttribute('aria-expanded', state.expanded ? 'true' : 'false');
+    toggleBtn.classList.toggle('is-expanded', Boolean(state.expanded));
+    const lblEl = toggleBtn.querySelector('[data-doctor-toggle-label]');
+    if (lblEl) lblEl.textContent = state.expanded ? state.t('doctor.collapse') : state.t('doctor.expand');
+
+    const visibleChecks = state.expanded ? checks : (allOk ? [] : checks.filter((c) => c.status !== 'ok'));
+    let listEl = strip.querySelector('[data-doctor-list]');
+    if (visibleChecks.length === 0) {
+      listEl?.remove();
+    } else {
+      if (!listEl) {
+        listEl = document.createElement('div');
+        listEl.className = 'stack-v mt-sm';
+        listEl.dataset.doctorList = '';
+        strip.appendChild(listEl);
+      }
+      listEl.innerHTML = renderDoctorRowsHTML(visibleChecks, state.t, state.labelMap);
+      hydrateHints(visibleChecks, state.t);
+    }
+    return true;
+  };
+
   const checks = asArray(doctorData?.checks);
+  const existing = doctorStripState.get(container);
+  if (existing && checks.length > 0 && container.querySelector('[data-doctor-toggle]')) {
+    existing.doctorData = doctorData;
+    existing.t = t;
+    existing.expanded = Boolean(expanded);
+    existing.onToggle = onToggle;
+    existing.onRecheck = onRecheck;
+    existing.labelMap = labelMap;
+    patchInPlace(existing);
+    return;
+  }
+
+  const state = {
+    doctorData,
+    t,
+    expanded: Boolean(expanded),
+    onToggle,
+    onRecheck,
+    labelMap,
+  };
+  doctorStripState.set(container, state);
+
+  container.innerHTML = renderDoctorStrip(doctorData, { t, expanded: state.expanded, labelMap });
   const ready = Number(doctorData?.ready_count) || checks.filter((c) => c.status === 'ok').length;
   const total = Number(doctorData?.total_count) || checks.length;
   const allOk = ready === total;
-  const visibleChecks = expanded ? checks : (allOk ? [] : checks.filter((c) => c.status !== 'ok'));
-  visibleChecks.forEach((c, idx) => {
-    if (!c.install_hint) return;
-    const slot = container.querySelector(`[data-doctor-hint="${idx}"]`);
-    if (slot) slot.replaceChildren(copyBtn(() => c.install_hint, t('doctor.copyHint')));
-  });
+  const visibleChecks = state.expanded ? checks : (allOk ? [] : checks.filter((c) => c.status !== 'ok'));
+  hydrateHints(visibleChecks, t);
+
   container.querySelector('[data-doctor-toggle]')?.addEventListener('click', () => {
-    if (typeof onToggle === 'function') onToggle(!expanded);
+    state.expanded = !state.expanded;
+    patchInPlace(state);
+    if (typeof state.onToggle === 'function') state.onToggle(state.expanded);
   });
   container.querySelector('[data-doctor-recheck]')?.addEventListener('click', (e) => {
-    if (typeof onRecheck === 'function') onRecheck(e.currentTarget);
+    if (typeof state.onRecheck === 'function') state.onRecheck(e.currentTarget);
   });
 }
 

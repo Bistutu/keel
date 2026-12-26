@@ -1,4 +1,4 @@
-// View 7: Offline App Store - 24 curated Compose templates with live YAML preview -> Plan or Deploy.
+// View 7: Offline App Store - Curated Compose templates with segmented category bar, crisp app cards, '/' search focus, and declarative wizard actions.
 
 import { keelAPI } from '../api.js';
 import { tp } from '../i18n.js';
@@ -20,6 +20,19 @@ const CATEGORY_FALLBACK_KEYS = {
   productivity: 'appsTitle',
 };
 
+const CATEGORY_ICONS = {
+  database: 'database',
+  security: 'shield',
+  automation: 'automation',
+  web: 'sites',
+  monitoring: 'activity',
+  dev: 'code',
+  infra: 'stacks',
+  storage: 'files',
+  messaging: 'bell',
+  productivity: 'apps',
+};
+
 function categoryLabel(cat, t) {
   const key = `apps.cat_${cat}`;
   const localized = t(key);
@@ -30,6 +43,13 @@ function categoryLabel(cat, t) {
     if (fbVal !== fb) return fbVal;
   }
   return cat || t('apps.categoryLabel');
+}
+
+function appBadgeVisual(app) {
+  const iconName = CATEGORY_ICONS[String(app?.category || '').toLowerCase()];
+  if (iconName) return icon(iconName, 16);
+  const letter = String(app?.name || app?.id || 'A').trim().slice(0, 1).toUpperCase();
+  return esc(letter);
 }
 
 function generateSecret(length = 24) {
@@ -56,18 +76,22 @@ export async function mount(el, ctx) {
 
   // Render static chrome once so filtering/search never destroys input focus or Chinese IME composition.
   el.innerHTML = `
-    <div class="page-header">
+    <header class="page-header">
       <div>
         <h1 class="page-title">${esc(t('appsTitle'))}</h1>
         <p class="page-subtitle">${esc(t('pageSub_apps'))}</p>
       </div>
       <div class="page-actions">
-        <span class="badge" id="app-count" hidden></span>
-        <input class="input toolbar-search" id="app-q" value="${esc(query)}" placeholder="${esc(t('apps.searchPlaceholder'))}" aria-label="${esc(t('apps.searchPlaceholder'))}" />
+        <div class="toolbar-inline">
+          <span class="text-xs subtle num nowrap" id="app-count" hidden></span>
+          <input class="input input-sm toolbar-search" id="app-q" value="${esc(query)}" placeholder="${esc(t('apps.searchPlaceholder'))}" aria-label="${esc(t('apps.searchPlaceholder'))}" />
+        </div>
       </div>
+    </header>
+    <div class="table-wrap">
+      <div class="seg-group" id="app-cats" role="group" aria-label="${esc(t('appsFilterLabel'))}"></div>
     </div>
-    <div class="row gap-sm" id="app-cats"></div>
-    <div id="app-grid-wrap">${skeletonView('cards')}</div>
+    <div id="app-grid-wrap">${skeletonView('grid')}</div>
   `;
 
   const countEl = el.querySelector('#app-count');
@@ -81,7 +105,7 @@ export async function mount(el, ctx) {
     const bodyHTML = `<div class="stack-v">
       <div class="text-base-sm muted">${esc(app.description || app.summary || '')}</div>
       <div class="row">
-        ${app.version ? `<span class="badge">${esc(t('apps.versionLabel'))}: ${esc(app.version)}</span>` : ''}
+        ${app.version ? `<span class="badge num">${esc(t('apps.versionLabel'))}: ${esc(app.version)}</span>` : ''}
         ${app.category ? `<span class="badge info">${esc(categoryLabel(app.category, t))}</span>` : ''}
         ${app.image ? `<span class="badge mono">${esc(app.image)}</span>` : ''}
       </div>
@@ -98,14 +122,14 @@ export async function mount(el, ctx) {
           if (f.secret || f.type === 'password') {
             return `<div class="field">
               <label for="${esc(fid)}">${esc(f.label || f.key)}${f.required ? ' *' : ''}</label>
-              <div class="term-bar">
-                <input class="input mono term-input" id="${esc(fid)}" data-fkey="${esc(f.key)}"${reqAttr} type="password" value="${esc(f.default || '')}" placeholder="${esc(t('apps.secretPlaceholder'))}" autocomplete="new-password" />
+              <div class="toolbar-inline w-full">
+                <input class="input mono" id="${esc(fid)}" data-fkey="${esc(f.key)}"${reqAttr} type="password" value="${esc(f.default || '')}" placeholder="${esc(t('apps.secretPlaceholder'))}" autocomplete="new-password" />
                 <button type="button" class="btn btn-sm" data-gen-secret="${esc(f.key)}">${icon('refresh', 12)}<span>${esc(t('apps.generateSecret'))}</span></button>
               </div>
               ${f.help ? `<span class="field-hint">${esc(f.help)}</span>` : ''}
             </div>`;
           }
-          return `<div class="field"><label for="${esc(fid)}">${esc(f.label || f.key)}${f.required ? ' *' : ''}</label><input class="input ${f.type === 'port' ? 'mono' : ''}" id="${esc(fid)}" data-fkey="${esc(f.key)}"${reqAttr} type="${f.type === 'port' ? 'number' : 'text'}" value="${esc(f.default || '')}" placeholder="${esc(f.help || '')}" autocomplete="off" />${f.help ? `<span class="field-hint">${esc(f.help)}</span>` : ''}</div>`;
+          return `<div class="field"><label for="${esc(fid)}">${esc(f.label || f.key)}${f.required ? ' *' : ''}</label><input class="input ${f.type === 'port' ? 'mono num' : ''}" id="${esc(fid)}" data-fkey="${esc(f.key)}"${reqAttr} type="${f.type === 'port' ? 'number' : 'text'}" value="${esc(f.default || '')}" placeholder="${esc(f.help || '')}" autocomplete="off" />${f.help ? `<span class="field-hint">${esc(f.help)}</span>` : ''}</div>`;
         })
         .join('')}
       <div class="field mt-sm">
@@ -147,8 +171,40 @@ export async function mount(el, ctx) {
       submitLabel: t('apps.deployBtn'),
       cancelLabel: t('common.cancel'),
       initialFocus: firstInputField ? `[data-fkey="${firstInputField.key}"]` : '#aw-start-after',
+      secondaryActions: [
+        {
+          id: 'aw-prev',
+          label: t('apps.previewBtn'),
+          onClick: ({ form, setFieldError: setErr, button }) => {
+            if (!validateFields(form, setErr)) return;
+            withBusy(button, async () => {
+              try {
+                const p = await keelAPI.appPreview(app.id, readValues(form), lang);
+                const box = form.querySelector('#aw-preview');
+                box.innerHTML = `<div class="stack-v">${asArray(p.warnings).map((w) => `<div class="inline-alert warn">${icon('alert-triangle', 15)}<span>${esc(w)}</span></div>`).join('')}${p.diff ? renderDiff(p.diff) : ''}<pre class="code-block">${esc(p.compose_yaml || '')}</pre></div>`;
+                bindDiffControls(box);
+              } catch (err) { toast(err.message, 'error'); }
+            });
+          },
+        },
+        {
+          id: 'aw-plan',
+          label: t('apps.proposeBtn'),
+          onClick: ({ form, close, setFieldError: setErr, button }) => {
+            if (!validateFields(form, setErr)) return;
+            withBusy(button, async () => {
+              try {
+                await keelAPI.appDeploy(app.id, readValues(form), 'plan', lang, false);
+                toast(t('apps.proposed'), 'ok');
+                close();
+                ctx.navigate('plans');
+              } catch (err) { toast(err.message, 'error'); }
+            });
+          },
+        },
+      ],
       bodyHTML,
-      onOpen: ({ form, close, setFieldError: setErr }) => {
+      onOpen: ({ form }) => {
         form.querySelectorAll('[data-gen-secret]').forEach((btn) => {
           btn.addEventListener('click', () => {
             const key = btn.dataset.genSecret;
@@ -160,49 +216,6 @@ export async function mount(el, ctx) {
             toast(t('apps.generateSecret'), 'ok');
           });
         });
-
-        const foot = form.querySelector('.form-modal-actions');
-        const submitBtn = foot?.querySelector('[data-fm-submit]');
-        if (foot && submitBtn) {
-          const prevBtn = document.createElement('button');
-          prevBtn.type = 'button';
-          prevBtn.className = 'btn';
-          prevBtn.id = 'aw-prev';
-          prevBtn.textContent = t('apps.previewBtn');
-
-          const planBtn = document.createElement('button');
-          planBtn.type = 'button';
-          planBtn.className = 'btn';
-          planBtn.id = 'aw-plan';
-          planBtn.textContent = t('apps.proposeBtn');
-
-          foot.insertBefore(prevBtn, submitBtn);
-          foot.insertBefore(planBtn, submitBtn);
-
-          prevBtn.addEventListener('click', () => {
-            if (!validateFields(form, setErr)) return;
-            withBusy(prevBtn, async () => {
-              try {
-                const p = await keelAPI.appPreview(app.id, readValues(form), lang);
-                const box = form.querySelector('#aw-preview');
-                box.innerHTML = `<div class="stack-v">${asArray(p.warnings).map((w) => `<span class="badge warn">${esc(w)}</span>`).join('')}${p.diff ? renderDiff(p.diff) : ''}<pre class="code-block">${esc(p.compose_yaml || '')}</pre></div>`;
-                bindDiffControls(box);
-              } catch (err) { toast(err.message, 'error'); }
-            });
-          });
-
-          planBtn.addEventListener('click', () => {
-            if (!validateFields(form, setErr)) return;
-            withBusy(planBtn, async () => {
-              try {
-                await keelAPI.appDeploy(app.id, readValues(form), 'plan', lang, false);
-                toast(t('apps.proposed'), 'ok');
-                close();
-                ctx.navigate('plans');
-              } catch (err) { toast(err.message, 'error'); }
-            });
-          });
-        }
       },
       onSubmit: async ({ form, setFieldError: setErr }) => {
         if (!validateFields(form, setErr)) return false;
@@ -219,14 +232,20 @@ export async function mount(el, ctx) {
   const renderCategories = () => {
     if (!catsEl) return;
     catsEl.innerHTML = `
-      <button type="button" class="btn btn-sm${category === '' ? ' btn-primary' : ''}" data-cat="">${esc(t('apps.categoryAll'))}</button>
-      ${categories.map((c) => `<button type="button" class="btn btn-sm${category === c ? ' btn-primary' : ''}" data-cat="${esc(c)}">${esc(categoryLabel(c, t))}</button>`).join('')}
+      <button type="button" class="seg-btn${category === '' ? ' active' : ''}" aria-pressed="${category === '' ? 'true' : 'false'}" data-cat="">${esc(t('apps.categoryAll'))}</button>
+      ${categories
+        .map(
+          (c) => `<button type="button" class="seg-btn${category === c ? ' active' : ''}" aria-pressed="${category === c ? 'true' : 'false'}" data-cat="${esc(c)}">${esc(categoryLabel(c, t))}</button>`
+        )
+        .join('')}
     `;
   };
 
   const syncCategoryButtons = () => {
     catsEl?.querySelectorAll('[data-cat]').forEach((b) => {
-      b.classList.toggle('btn-primary', (b.dataset.cat || '') === category);
+      const on = (b.dataset.cat || '') === category;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
   };
 
@@ -248,32 +267,33 @@ export async function mount(el, ctx) {
       gridWrap.innerHTML = `<div class="card">${emptyState({
         iconName: 'apps',
         title: t('apps.noMatch'),
-        ctaLabel: category || query ? t('apps.resetFilter') : '',
-        ctaAttr: 'id="app-reset-filter"',
+        actionHTML: category || query ? `<button type="button" class="btn btn-sm" id="app-reset-filter">${esc(t('apps.resetFilter'))}</button>` : '',
       })}</div>`;
       return;
     }
 
     gridWrap.innerHTML = `<div class="app-grid">${list
       .map(
-        (a) => `<div class="app-card">
-          <div class="row-between">
-            <strong>${esc(a.name || a.id)}</strong>
-            <span class="badge">${esc(categoryLabel(a.category || '', t))}</span>
+        (a) => `<article class="app-card is-clickable" data-app-card="${esc(a.id)}">
+          <div class="app-card-head">
+            <div class="app-icon" aria-hidden="true">${appBadgeVisual(a)}</div>
+            <div class="app-card-meta">
+              <h2 class="app-card-title">${esc(a.name || a.id)}</h2>
+              <span class="text-xs subtle">${esc(categoryLabel(a.category || '', t))}</span>
+            </div>
           </div>
-          <div class="text-sm muted">${esc(a.summary || '')}</div>
-          <div class="spacer"></div>
-          <div class="row-between mt-sm">
-            <span class="mono text-xs subtle truncate max-w-160" title="${esc(a.image || '')}">${esc(a.image || '')}</span>
-            <button type="button" class="btn btn-primary btn-sm" data-open-app="${esc(a.id)}">${icon('plus', 12)}<span>${esc(t('apps.deployBtn'))}</span></button>
+          <p class="app-card-desc">${esc(a.summary || '')}</p>
+          <div class="app-card-foot">
+            <code class="app-image" title="${esc(a.image || '')}">${esc(a.image || '')}</code>
+            <button type="button" class="btn btn-sm" data-open-app="${esc(a.id)}">${esc(t('apps.deployBtn'))}</button>
           </div>
-        </div>`
+        </article>`
       )
       .join('')}</div>`;
   };
 
   const loadApps = async () => {
-    if (gridWrap) gridWrap.innerHTML = skeletonView('cards');
+    if (gridWrap) gridWrap.innerHTML = skeletonView('grid');
     try {
       const appsResp = await keelAPI.apps('', '', lang, ctx.scope.signal);
       if (ctx.scope.signal.aborted) return;
@@ -292,6 +312,19 @@ export async function mount(el, ctx) {
       }
     }
   };
+
+  const onSlashShortcut = (e) => {
+    if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = String(e.target?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+    if (document.body?.classList?.contains('has-overlay')) return;
+    if (!qInput || !qInput.isConnected) return;
+    e.preventDefault();
+    qInput.focus();
+    qInput.select?.();
+  };
+  document.addEventListener('keydown', onSlashShortcut);
+  ctx.scope.onCleanup(() => document.removeEventListener('keydown', onSlashShortcut));
 
   qInput?.addEventListener('compositionstart', () => { composing = true; });
   qInput?.addEventListener('compositionend', (e) => {
@@ -320,6 +353,14 @@ export async function mount(el, ctx) {
     const openBtn = e.target.closest('[data-open-app]');
     if (openBtn) {
       const found = allApps.find((x) => x.id === openBtn.dataset.openApp);
+      if (found) openWizard(found);
+      return;
+    }
+    if (e.target.closest('button, a, input, select, textarea')) return;
+    if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return;
+    const card = e.target.closest('[data-app-card]');
+    if (card) {
+      const found = allApps.find((x) => x.id === card.dataset.appCard);
       if (found) openWizard(found);
     }
   });

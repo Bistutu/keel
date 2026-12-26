@@ -129,13 +129,31 @@ let backendOfflineErr = null;
 let activeScope = null;
 let lastMountedView = '';
 let navGeneration = 0;
+let skeletonTimer = null;
 let deadmanTimer = null;
 let deadmanExpiresAt = 0;
+let deadmanActiveExpiresRaw = '';
+let deadmanSummary = '';
 let deadmanTotalSec = 60;
 let notifTimer = null;
 let notifOpen = false;
+let lastNotifBodyHTML = '';
+let mobileDrawerOpen = false;
 let chordPending = false;
 let chordTimer = null;
+
+function groupKeyForView(view) {
+  const target = view === 'processes' || view === 'topology' ? 'overview' : view;
+  const grp = NAV_GROUPS.find((g) => g.items.includes(target));
+  return grp ? grp.key : NAV_GROUPS[0].key;
+}
+
+function clearSkeletonTimer() {
+  if (skeletonTimer !== null) {
+    clearTimeout(skeletonTimer);
+    skeletonTimer = null;
+  }
+}
 
 function t(key, params) {
   return createT(store.get('lang'))(key, params);
@@ -202,8 +220,32 @@ function applyTheme(nextPref = null) {
     ? nextPref
     : (store.get('themePref') || 'system');
   const resolved = resolveTheme(pref);
+  const rootEl = document.documentElement;
+  const prevTheme = rootEl.dataset.theme;
+  const isSwitching = Boolean(prevTheme && prevTheme !== resolved);
+
   store.set({ themePref: pref, theme: resolved });
-  document.documentElement.dataset.theme = resolved;
+  if (isSwitching) {
+    rootEl.classList.add('is-theme-switching');
+  }
+  rootEl.dataset.theme = resolved;
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute('content', resolved === 'dark' ? '#090a0d' : '#f6f7f9');
+  }
+  if (isSwitching) {
+    void rootEl.offsetHeight;
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          rootEl.classList.remove('is-theme-switching');
+        });
+      });
+    } else {
+      rootEl.classList.remove('is-theme-switching');
+    }
+  }
+
   safeStorageSet('keel_theme_pref', pref);
   safeStorageSet('keel_theme', resolved);
   const btn = document.getElementById('btn-theme') || document.getElementById('auth-theme');
@@ -288,14 +330,51 @@ const router = createRouter({
 });
 
 function navigate(view, opts = {}) {
-  closeMobileDrawer();
+  closeMobileDrawer({ immediate: true });
   closeNotifPopover({ immediate: true });
   return router.navigate(view, opts);
 }
 
-function closeMobileDrawer() {
-  document.getElementById('sidebar')?.classList.remove('open');
-  document.getElementById('sidebar-scrim')?.classList.remove('open');
+function openMobileDrawer() {
+  const sidebar = document.getElementById('sidebar');
+  const scrim = document.getElementById('sidebar-scrim');
+  const menuBtn = document.getElementById('btn-menu');
+  if (!sidebar) return;
+  mobileDrawerOpen = true;
+  cancelAnimatedHide(sidebar);
+  cancelAnimatedHide(scrim);
+  sidebar.classList.remove('is-closing');
+  scrim?.classList.remove('is-closing');
+  sidebar.classList.add('open');
+  scrim?.classList.add('open');
+  document.body.classList.add('has-mobile-drawer');
+  menuBtn?.setAttribute('aria-expanded', 'true');
+}
+
+function closeMobileDrawer({ immediate = false, restoreFocus = false } = {}) {
+  const sidebar = document.getElementById('sidebar');
+  const scrim = document.getElementById('sidebar-scrim');
+  const menuBtn = document.getElementById('btn-menu');
+  const wasOpen = mobileDrawerOpen || Boolean(sidebar?.classList.contains('open'));
+  mobileDrawerOpen = false;
+  document.body.classList.remove('has-mobile-drawer');
+  menuBtn?.setAttribute('aria-expanded', 'false');
+  if (!wasOpen) return;
+
+  sidebar?.classList.remove('open');
+  scrim?.classList.remove('open');
+  if (immediate || prefersReducedMotion()) {
+    cancelAnimatedHide(sidebar);
+    cancelAnimatedHide(scrim);
+    sidebar?.classList.remove('is-closing');
+    scrim?.classList.remove('is-closing');
+  } else {
+    if (sidebar) animateHide(sidebar, { cls: 'is-closing', fallbackMs: 220, remove: false, hide: false });
+    if (scrim) animateHide(scrim, { cls: 'is-closing', fallbackMs: 220, remove: false, hide: false });
+  }
+  if (restoreFocus && menuBtn && typeof menuBtn.focus === 'function') {
+    menuBtn.focus();
+  }
 }
 
 function setConnStatus(ok) {
@@ -308,19 +387,23 @@ function setConnStatus(ok) {
   dot.setAttribute('aria-label', label);
 }
 
-function closeNotifPopover({ immediate = false } = {}) {
+function closeNotifPopover({ immediate = false, restoreFocus = false } = {}) {
   const wasOpen = notifOpen;
   notifOpen = false;
   const pop = document.getElementById('notif-popover');
   const btn = document.getElementById('btn-notif');
   if (btn) btn.setAttribute('aria-expanded', 'false');
-  if (!pop) return;
-  if (immediate || !wasOpen) {
-    cancelAnimatedHide(pop);
-    pop.classList.remove('is-closing');
-    pop.hidden = true;
-  } else {
-    animateHide(pop, { cls: 'is-closing', fallbackMs: 140 });
+  if (pop) {
+    if (immediate || !wasOpen) {
+      cancelAnimatedHide(pop);
+      pop.classList.remove('is-closing');
+      pop.hidden = true;
+    } else {
+      animateHide(pop, { cls: 'is-closing', fallbackMs: 140 });
+    }
+  }
+  if (restoreFocus && btn && typeof btn.focus === 'function') {
+    btn.focus();
   }
 }
 
@@ -331,7 +414,7 @@ function firingAlertsList() {
     .map(([id, st]) => ({ id, ...st }));
 }
 
-function renderNotifPopover() {
+function renderNotifPopover({ force = false } = {}) {
   const pop = document.getElementById('notif-popover');
   if (!pop) return;
   const counts = store.get('counts') || {};
@@ -366,21 +449,41 @@ function renderNotifPopover() {
     </button>`);
   }
 
-  pop.innerHTML = `<div class="card-head">
-    <span class="card-title">${esc(t('common.notifications'))}</span>
-    <button type="button" class="btn btn-ghost btn-sm" id="notif-close">${esc(t('common.close'))}</button>
-  </div>
-  <div class="card-body stack-v">
-    ${items.length ? items.join('') : `<div class="subtle text-sm">${esc(t('common.noNotifications'))}</div>`}
-  </div>`;
+  const totalCount = firing.length + pending + drift + (dm.active ? 1 : 0);
+  const bodyHTML = items.length ? items.join('') : `<div class="subtle text-sm notif-empty">${esc(t('common.noNotifications'))}</div>`;
 
-  pop.querySelector('#notif-close')?.addEventListener('click', () => closeNotifPopover());
-  pop.querySelectorAll('[data-notif-go]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const parsed = parseRoute(btn.dataset.notifGo || '#/overview');
-      navigate(parsed.view, { id: parsed.id, params: parsed.params });
-    });
-  });
+  let bodyEl = pop.querySelector('[data-notif-body]');
+  if (!bodyEl) {
+    pop.innerHTML = `<div class="notif-head">
+      <span class="notif-title" data-notif-title>${esc(t('common.notifications'))}</span>
+      <span class="badge" data-notif-count${totalCount > 0 ? '' : ' hidden'}>${esc(totalCount)}</span>
+    </div>
+    <div class="notif-body stack-v" data-notif-body></div>`;
+    bodyEl = pop.querySelector('[data-notif-body]');
+    lastNotifBodyHTML = '';
+    if (!pop.dataset.notifClickBound) {
+      pop.dataset.notifClickBound = '1';
+      pop.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('[data-notif-go]');
+        if (!btn) return;
+        const parsed = parseRoute(btn.dataset.notifGo || '#/overview');
+        navigate(parsed.view, { id: parsed.id, params: parsed.params });
+      });
+    }
+  } else {
+    const titleEl = pop.querySelector('[data-notif-title]');
+    if (titleEl) titleEl.textContent = t('common.notifications');
+    const countEl = pop.querySelector('[data-notif-count]');
+    if (countEl) {
+      countEl.hidden = totalCount === 0;
+      countEl.textContent = String(totalCount);
+    }
+  }
+
+  if (bodyEl && (force || bodyHTML !== lastNotifBodyHTML)) {
+    lastNotifBodyHTML = bodyHTML;
+    bodyEl.innerHTML = bodyHTML;
+  }
 }
 
 let notifVisHandler = null;
@@ -577,9 +680,13 @@ setUnauthorizedHandler(() => {
   if (!store.get('auth')?.authenticated) return;
   store.set({ auth: { ...store.get('auth'), authenticated: false } });
   setCSRF('');
+  clearSkeletonTimer();
   clearDeadmanTimer();
+  deadmanActiveExpiresRaw = '';
+  lastNotifBodyHTML = '';
   stopEventsStream();
   stopNotifPoller();
+  closeMobileDrawer({ immediate: true });
   closeNotifPopover({ immediate: true });
   closeAllOverlays({ restoreFocus: false, immediate: true });
   disposeActiveView();
@@ -589,13 +696,14 @@ setUnauthorizedHandler(() => {
 });
 
 function disposeActiveView() {
+  clearSkeletonTimer();
   if (activeScope) {
     activeScope.dispose();
     activeScope = null;
   }
 }
 
-// === Deadman Rollback Banner v2 (synced to server expires_at, never drifts) ===
+// === Deadman Rollback Banner v2 (synced to server expires_at, patches in-place without wiping buttons) ===
 function clearDeadmanTimer() {
   if (deadmanTimer) {
     clearInterval(deadmanTimer);
@@ -603,37 +711,60 @@ function clearDeadmanTimer() {
   }
 }
 
+function paintDeadmanInPlace() {
+  const slot = document.getElementById('deadman-slot');
+  if (!slot || !slot.querySelector('.deadman-bar')) return;
+  const cd = formatCountdown(deadmanExpiresAt, Date.now());
+  const msgEl = slot.querySelector('#dm-msg');
+  const progEl = slot.querySelector('#dm-prog');
+  if (msgEl) msgEl.textContent = t('deadmanBanner', { time: cd.text, summary: deadmanSummary });
+  if (progEl) progEl.value = Math.max(0, Math.min(100, (cd.remainingSeconds / Math.max(1, deadmanTotalSec)) * 100));
+  if (cd.expired) {
+    clearDeadmanTimer();
+    keelAPI.firewall().then((d) => {
+      setDeadman(d?.deadman);
+      if (store.get('route').view === 'firewall') loadActiveView({ skipSkeleton: true });
+    }).catch(() => {});
+  }
+}
+
 function setDeadman(dm) {
   const next = dm && dm.active ? dm : { active: false };
   store.set({ deadman: next });
-  clearDeadmanTimer();
   const slot = document.getElementById('deadman-slot');
   if (!slot) return;
   if (!next.active) {
+    clearDeadmanTimer();
+    deadmanActiveExpiresRaw = '';
+    deadmanSummary = '';
     slot.innerHTML = '';
     updateNavBadges();
     return;
   }
 
-  const parsedEnd = next.expires_at ? Date.parse(next.expires_at) : NaN;
+  const rawExpires = next.expires_at ? String(next.expires_at) : '';
+  const parsedEnd = rawExpires ? Date.parse(rawExpires) : NaN;
   const fallbackSec = Math.max(0, Number(next.remaining_seconds) || 60);
-  deadmanExpiresAt = Number.isFinite(parsedEnd) ? parsedEnd : Date.now() + fallbackSec * 1000;
-  deadmanTotalSec = Math.max(fallbackSec, Math.ceil((deadmanExpiresAt - Date.now()) / 1000), 1);
+  const nextEndMs = Number.isFinite(parsedEnd) ? parsedEnd : Date.now() + fallbackSec * 1000;
+  const alreadyMounted = Boolean(slot.querySelector('.deadman-bar'));
+  const sameExpiry =
+    alreadyMounted &&
+    ((rawExpires && deadmanActiveExpiresRaw === rawExpires) ||
+      (Number.isFinite(parsedEnd) && Math.abs(parsedEnd - deadmanExpiresAt) < 2500));
 
-  const paint = () => {
-    const cd = formatCountdown(deadmanExpiresAt, Date.now());
-    const msgEl = slot.querySelector('#dm-msg');
-    const progEl = slot.querySelector('#dm-prog');
-    if (msgEl) msgEl.textContent = t('deadmanBanner', { time: cd.text, summary: next.summary || '' });
-    if (progEl) progEl.value = Math.max(0, Math.min(100, (cd.remainingSeconds / deadmanTotalSec) * 100));
-    if (cd.expired) {
-      clearDeadmanTimer();
-      keelAPI.firewall().then((d) => {
-        setDeadman(d?.deadman);
-        if (store.get('route').view === 'firewall') loadActiveView({ skipSkeleton: true });
-      }).catch(() => {});
-    }
-  };
+  deadmanSummary = next.summary || '';
+  if (sameExpiry) {
+    if (Number.isFinite(parsedEnd)) deadmanExpiresAt = parsedEnd;
+    paintDeadmanInPlace();
+    if (!deadmanTimer) deadmanTimer = setInterval(paintDeadmanInPlace, 500);
+    updateNavBadges();
+    return;
+  }
+
+  clearDeadmanTimer();
+  deadmanActiveExpiresRaw = rawExpires;
+  deadmanExpiresAt = nextEndMs;
+  deadmanTotalSec = Math.max(fallbackSec, Math.ceil((deadmanExpiresAt - Date.now()) / 1000), 1);
 
   slot.innerHTML = `<div class="deadman-bar" role="alert">
     <div class="deadman-row">
@@ -644,7 +775,7 @@ function setDeadman(dm) {
     </div>
     <progress class="deadman-progress" id="dm-prog" max="100" value="100"></progress>
   </div>`;
-  paint();
+  paintDeadmanInPlace();
 
   slot.querySelector('#dm-confirm')?.addEventListener('click', (e) =>
     withBusy(e.currentTarget, async () => {
@@ -677,7 +808,7 @@ function setDeadman(dm) {
     });
   });
 
-  deadmanTimer = setInterval(paint, 500);
+  deadmanTimer = setInterval(paintDeadmanInPlace, 500);
   updateNavBadges();
 }
 
@@ -689,20 +820,22 @@ function renderOfflineScreen(err) {
   if (!app) return;
   app.className = 'auth-screen';
   const detail = err?.message ? String(err.message) : '';
+  const isDark = store.get('theme') === 'dark';
+  const themeTitle = t(isDark ? 'toggleThemeLight' : 'toggleThemeDark');
   app.innerHTML = `<div class="auth-card boot-offline-card" role="alert">
     <div class="auth-brand">
       ${keelLogo(34)}
       <div><h1>Keel</h1><div class="text-xs subtle">${esc(t('brandTag'))}</div></div>
     </div>
-    <div class="auth-warning">${icon('alertTriangle', 15)}<span>${esc(t('backendOfflineTitle'))}</span></div>
+    <div class="auth-warning">${icon('alert-triangle', 15)}<span>${esc(t('backendOfflineTitle'))}</span></div>
     <p class="auth-sub">${esc(t('backendOfflineDesc'))}</p>
     ${detail ? `<pre class="code-block mb-md">${esc(detail)}</pre>` : ''}
     <button type="button" class="btn btn-primary auth-submit" id="boot-retry">${icon('refresh', 14)}<span>${esc(t('retry'))}</span></button>
     <div class="auth-foot">
       <span>${esc(t('authFooter'))}</span>
       <div class="row gap-xs">
-        <button type="button" class="btn btn-ghost btn-sm" id="auth-lang">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
-        <button type="button" class="btn btn-ghost btn-icon sm" id="auth-theme" aria-label="${esc(t('ariaToggleTheme'))}">${icon(store.get('theme') === 'dark' ? 'sun' : 'moon', 15)}</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="auth-lang" aria-label="${esc(t('langSwitchLabel'))}">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm" id="auth-theme" aria-label="${esc(t('ariaToggleTheme'))}" title="${esc(themeTitle)}">${icon(isDark ? 'sun' : 'moon', 15)}</button>
       </div>
     </div>
   </div>`;
@@ -725,12 +858,21 @@ function renderAuthScreen(saved = null) {
   const app = document.getElementById('app');
   app.className = 'auth-screen';
   const warn = auth.bind_warning
-    ? `<div class="auth-warning">${icon('alertTriangle', 15)}<span>${esc(auth.bind_warning)}</span></div>`
+    ? `<div class="auth-warning">${icon('alert-triangle', 15)}<span>${esc(auth.bind_warning)}</span></div>`
     : '';
   const needSetupToken = isSetup && auth.setup_token_required;
   const showPass = Boolean(saved?.showPass);
   const passType = showPass ? 'text' : 'password';
   const passToggleLabel = t(showPass ? 'auth.hidePassword' : 'auth.showPassword');
+  const isDark = store.get('theme') === 'dark';
+  const themeTitle = t(isDark ? 'toggleThemeLight' : 'toggleThemeDark');
+  const totpHTML = `<details class="totp-disclosure"${saved?.totp ? ' open' : ''}>
+    <summary class="totp-summary">${esc(t('totp'))}</summary>
+    <div class="field">
+      <label class="sr-only" for="au-totp">${esc(t('totp'))}</label>
+      <input class="input mono" id="au-totp" value="${esc(saved?.totp || '')}" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" />
+    </div>
+  </details>`;
 
   app.innerHTML = `<div class="auth-card">
     <div class="auth-brand">
@@ -741,29 +883,30 @@ function renderAuthScreen(saved = null) {
     <h2 class="auth-heading">${esc(isSetup ? t('setupTitle') : t('loginTitle'))}</h2>
     <p class="auth-sub">${esc(isSetup ? t('setupSub') : t('loginSub'))}</p>
     <form id="auth-form">
-      <div class="field"><label for="au-user">${esc(t('username'))}</label><input class="input" id="au-user" autocomplete="username" value="${esc(saved?.user !== undefined ? saved.user : (isSetup ? 'admin' : ''))}" required /></div>
+      <div class="field"><label for="au-user">${esc(t('username'))}</label><input class="input" id="au-user" autocomplete="username" spellcheck="false" value="${esc(saved?.user !== undefined ? saved.user : (isSetup ? 'admin' : ''))}" required /></div>
       <div class="field">
         <label for="au-pass">${esc(t('password'))}</label>
         <div class="pw-wrap">
-          <input class="input" id="au-pass" type="${passType}" value="${esc(saved?.pass || '')}" autocomplete="${isSetup ? 'new-password' : 'current-password'}" ${isSetup ? 'minlength="8"' : ''} placeholder="${esc(isSetup ? t('passwordMinHint') : '')}" required />
+          <input class="input" id="au-pass" type="${passType}" value="${esc(saved?.pass || '')}" autocomplete="${isSetup ? 'new-password' : 'current-password'}" ${isSetup ? 'minlength="8"' : ''} placeholder="${esc(t('authPassPlaceholder'))}" required />
           <button type="button" class="btn btn-ghost btn-icon sm pw-toggle" id="au-pass-vis" aria-label="${esc(passToggleLabel)}" title="${esc(passToggleLabel)}" aria-pressed="${showPass ? 'true' : 'false'}">${icon(showPass ? 'eyeOff' : 'eye', 15)}</button>
         </div>
-        ${isSetup ? `<div class="text-xs subtle">${esc(t('passwordMinHint'))}</div>` : ''}
+        ${isSetup ? `<div class="field-hint text-xs subtle">${esc(t('passwordMinHint'))}</div>` : ''}
       </div>
-      ${isSetup ? `<div class="field"><label for="au-pass2">${esc(t('passwordConfirm'))}</label><input class="input" id="au-pass2" type="${passType}" value="${esc(saved?.pass2 || '')}" autocomplete="new-password" minlength="8" required /></div>` : `<div class="field"><label for="au-totp">${esc(t('totp'))}</label><input class="input mono" id="au-totp" value="${esc(saved?.totp || '')}" inputmode="numeric" autocomplete="one-time-code" placeholder="000000" /></div>`}
-      ${needSetupToken ? `<div class="field"><label for="au-stoken">KEEL_SETUP_TOKEN</label><input class="input mono" id="au-stoken" value="${esc(saved?.stoken || '')}" autocomplete="off" required /></div>` : ''}
-      <div class="field-error" id="au-err" role="alert" hidden></div>
+      ${isSetup ? `<div class="field"><label for="au-pass2">${esc(t('passwordConfirm'))}</label><input class="input" id="au-pass2" type="${passType}" value="${esc(saved?.pass2 || '')}" autocomplete="new-password" minlength="8" placeholder="${esc(t('authPassPlaceholder'))}" required /></div>` : totpHTML}
+      ${needSetupToken ? `<div class="field"><label for="au-stoken">KEEL_SETUP_TOKEN</label><input class="input mono" id="au-stoken" value="${esc(saved?.stoken || '')}" autocomplete="off" spellcheck="false" required /></div>` : ''}
+      <div class="field-error auth-err" id="au-err" role="alert" hidden></div>
       <button class="btn btn-primary auth-submit" id="au-submit" type="submit">${esc(isSetup ? t('setupBtn') : t('loginBtn'))}</button>
     </form>
     <div class="auth-foot">
       <span>${esc(t('authFooter'))}</span>
       <div class="row gap-xs">
-        <button type="button" class="btn btn-ghost btn-sm" id="auth-lang">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
-        <button type="button" class="btn btn-ghost btn-icon sm" id="auth-theme" aria-label="${esc(t('ariaToggleTheme'))}">${icon(store.get('theme') === 'dark' ? 'sun' : 'moon', 15)}</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="auth-lang" aria-label="${esc(t('langSwitchLabel'))}">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm" id="auth-theme" aria-label="${esc(t('ariaToggleTheme'))}" title="${esc(themeTitle)}">${icon(isDark ? 'sun' : 'moon', 15)}</button>
       </div>
     </div>
   </div>`;
 
+  app.querySelector('#au-user')?.focus?.();
   app.querySelector('#auth-lang')?.addEventListener('click', toggleLang);
   app.querySelector('#auth-theme')?.addEventListener('click', toggleTheme);
   app.querySelector('#au-pass-vis')?.addEventListener('click', (e) => {
@@ -829,11 +972,13 @@ function renderAuthScreen(saved = null) {
 // === Persistent Non-Destructive Shell ===
 function buildNavHTML() {
   const curView = store.get('route').view;
+  const navHighlight = curView === 'processes' || curView === 'topology' ? 'overview' : curView;
   return NAV_GROUPS.map(
     (g) => `<div class="nav-group" data-group-key="${g.key}">${esc(t(g.key))}</div>${g.items
-      .map(
-        (id) => `<button type="button" class="nav-btn${curView === id ? ' active' : ''}" data-nav="${id}" title="${esc(t('nav_' + id))}">${icon(id, 15)}<span class="nav-label">${esc(t('nav_' + id))}</span><span class="nav-badge" data-badge="${id}" hidden></span></button>`
-      )
+      .map((id) => {
+        const active = navHighlight === id;
+        return `<button type="button" class="nav-btn${active ? ' active' : ''}" data-nav="${id}"${active ? ' aria-current="page"' : ''} title="${esc(t('nav_' + id))}">${icon(id, 15)}<span class="nav-label">${esc(t('nav_' + id))}</span><span class="nav-badge" data-badge="${id}" hidden></span></button>`;
+      })
       .join('')}`
   ).join('');
 }
@@ -841,9 +986,13 @@ function buildNavHTML() {
 function mountShell() {
   backendOffline = false;
   backendOfflineErr = null;
+  lastNotifBodyHTML = '';
   const app = document.getElementById('app');
   const collapsed = store.get('sidebarCollapsed');
+  const curView = store.get('route').view;
   const shortcutLabel = platformShortcut('K');
+  const isDark = store.get('theme') === 'dark';
+  const themeTitle = t(isDark ? 'toggleThemeLight' : 'toggleThemeDark');
   app.className = `shell${collapsed ? ' is-collapsed' : ''}`;
   app.innerHTML = `
     <div class="sidebar-scrim" id="sidebar-scrim"></div>
@@ -854,7 +1003,7 @@ function mountShell() {
           <div class="brand-name">Keel</div>
           <div class="brand-tag" id="brand-tag">${esc(t('brandTag'))}</div>
         </div>
-        <button type="button" class="btn btn-ghost btn-icon sm sidebar-collapse-btn" id="btn-collapse" aria-expanded="${collapsed ? 'false' : 'true'}" title="${esc(t(collapsed ? 'expandSidebar' : 'collapseSidebar'))}" aria-label="${esc(t(collapsed ? 'expandSidebar' : 'collapseSidebar'))}">${icon('sidebar', 14)}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm sidebar-collapse-btn" id="btn-collapse" aria-expanded="${collapsed ? 'false' : 'true'}" title="${esc(t(collapsed ? 'expandSidebar' : 'collapseSidebar'))}" aria-label="${esc(t(collapsed ? 'expandSidebar' : 'collapseSidebar'))}">${icon(collapsed ? 'panel-left-open' : 'panel-left-close', 15)}</button>
       </div>
       <nav class="nav" id="sidebar-nav">${buildNavHTML()}</nav>
       <div class="sidebar-foot">
@@ -864,10 +1013,12 @@ function mountShell() {
     </aside>
     <div class="main-col">
       <header class="topbar">
-        <button type="button" class="btn btn-ghost btn-icon sm menu-toggle" id="btn-menu" aria-label="${esc(t('ariaMenu'))}">${icon('menu', 18)}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm menu-toggle" id="btn-menu" aria-label="${esc(t('ariaMenu'))}" aria-expanded="false" aria-controls="sidebar">${icon('menu', 18)}</button>
         <span class="topbar-brand-mini">${keelLogo(22)}</span>
         <div class="topbar-breadcrumb">
-          <span class="topbar-title" id="topbar-title">${esc(t('nav_' + store.get('route').view))}</span>
+          <span class="topbar-crumb" id="topbar-crumb">${esc(t(groupKeyForView(curView)))}</span>
+          <span class="topbar-sep" aria-hidden="true">/</span>
+          <span class="topbar-title" id="topbar-title">${esc(t('nav_' + curView))}</span>
           <span class="topbar-sub" id="topbar-sub"></span>
         </div>
         <div class="topbar-spacer"></div>
@@ -877,8 +1028,8 @@ function mountShell() {
           <button type="button" class="bell-btn" id="btn-notif" aria-label="${esc(t('common.notifications'))}" aria-expanded="false" aria-controls="notif-popover">${icon('bell', 16)}<span class="bell-badge" id="notif-badge" hidden></span></button>
           <div class="notif-popover" id="notif-popover" role="region" aria-label="${esc(t('common.notifications'))}" hidden></div>
         </div>
-        <button type="button" class="btn btn-ghost btn-sm" id="btn-lang">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
-        <button type="button" class="btn btn-ghost btn-icon sm" id="btn-theme" aria-label="${esc(t('ariaToggleTheme'))}">${icon(store.get('theme') === 'dark' ? 'sun' : 'moon', 15)}</button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-lang" aria-label="${esc(t('langSwitchLabel'))}">${store.get('lang') === 'zh' ? 'EN' : '中文'}</button>
+        <button type="button" class="btn btn-ghost btn-icon sm" id="btn-theme" aria-label="${esc(t('ariaToggleTheme'))}" title="${esc(themeTitle)}">${icon(isDark ? 'sun' : 'moon', 15)}</button>
       </header>
       <div id="deadman-slot"></div>
       <main class="content" id="view-root" tabindex="-1"></main>
@@ -886,10 +1037,13 @@ function mountShell() {
   `;
 
   app.querySelector('#btn-menu')?.addEventListener('click', () => {
-    app.querySelector('#sidebar')?.classList.toggle('open');
-    app.querySelector('#sidebar-scrim')?.classList.toggle('open');
+    if (mobileDrawerOpen || app.querySelector('#sidebar')?.classList.contains('open')) {
+      closeMobileDrawer();
+    } else {
+      openMobileDrawer();
+    }
   });
-  app.querySelector('#sidebar-scrim')?.addEventListener('click', closeMobileDrawer);
+  app.querySelector('#sidebar-scrim')?.addEventListener('click', () => closeMobileDrawer({ restoreFocus: true }));
   app.querySelector('#btn-collapse')?.addEventListener('click', (e) => {
     const next = !store.get('sidebarCollapsed');
     store.set({ sidebarCollapsed: next });
@@ -899,6 +1053,7 @@ function mountShell() {
     e.currentTarget.title = lbl;
     e.currentTarget.setAttribute('aria-label', lbl);
     e.currentTarget.setAttribute('aria-expanded', next ? 'false' : 'true');
+    e.currentTarget.innerHTML = icon(next ? 'panel-left-open' : 'panel-left-close', 15);
   });
   app.querySelector('#sidebar-nav')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-nav]');
@@ -917,7 +1072,7 @@ function mountShell() {
       cancelAnimatedHide(pop);
       pop.classList.remove('is-closing');
       pop.hidden = false;
-      renderNotifPopover();
+      renderNotifPopover({ force: true });
     }
     e.currentTarget.setAttribute('aria-expanded', 'true');
   });
@@ -928,9 +1083,13 @@ function mountShell() {
       try {
         await keelAPI.logout();
       } catch { /* clear local session regardless */ }
+      clearSkeletonTimer();
       clearDeadmanTimer();
+      deadmanActiveExpiresRaw = '';
+      lastNotifBodyHTML = '';
       stopEventsStream();
       stopNotifPoller();
+      closeMobileDrawer({ immediate: true });
       closeNotifPopover({ immediate: true });
       closeAllOverlays({ restoreFocus: false, immediate: true });
       disposeActiveView();
@@ -947,11 +1106,14 @@ function mountShell() {
 }
 
 function updateShellText() {
+  const curView = store.get('route').view;
   const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
   set('brand-tag', t('brandTag'));
   set('cmdk-label', t('searchCmd'));
   set('btn-lang', store.get('lang') === 'zh' ? 'EN' : '中文');
-  set('topbar-title', t('nav_' + store.get('route').view));
+  set('topbar-crumb', t(groupKeyForView(curView)));
+  set('topbar-title', t('nav_' + curView));
+  document.getElementById('btn-lang')?.setAttribute('aria-label', t('langSwitchLabel'));
   document.getElementById('sidebar')?.setAttribute('aria-label', t('ariaNavigation'));
   document.getElementById('btn-menu')?.setAttribute('aria-label', t('ariaMenu'));
   document.getElementById('btn-notif')?.setAttribute('aria-label', t('common.notifications'));
@@ -968,6 +1130,8 @@ function updateShellText() {
     if (lbl) lbl.textContent = t('nav_' + id);
     btn.title = t('nav_' + id);
   });
+  const logoutBtn = document.getElementById('btn-logout');
+  if (logoutBtn) logoutBtn.title = t('logout');
   const logoutLbl = document.querySelector('#btn-logout .nav-label');
   if (logoutLbl) logoutLbl.textContent = t('logout');
   const colBtn = document.getElementById('btn-collapse');
@@ -977,9 +1141,15 @@ function updateShellText() {
     colBtn.title = cLbl;
     colBtn.setAttribute('aria-label', cLbl);
     colBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    colBtn.innerHTML = icon(collapsed ? 'panel-left-open' : 'panel-left-close', 15);
   }
+  const dmConfirm = document.getElementById('dm-confirm');
+  if (dmConfirm) dmConfirm.textContent = t('confirmKeep');
+  const dmRollback = document.getElementById('dm-rollback');
+  if (dmRollback) dmRollback.textContent = t('rollbackNow');
+  paintDeadmanInPlace();
   setConnStatus(store.get('connOk'));
-  if (notifOpen) renderNotifPopover();
+  if (notifOpen) renderNotifPopover({ force: true });
 }
 
 async function hydrateMeta({ skipOverview = false } = {}) {
@@ -1012,8 +1182,13 @@ function updateActiveNav() {
   const cur = store.get('route').view;
   const navHighlight = cur === 'processes' || cur === 'topology' ? 'overview' : cur;
   document.querySelectorAll('[data-nav]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.nav === navHighlight);
+    const active = btn.dataset.nav === navHighlight;
+    btn.classList.toggle('active', active);
+    if (active) btn.setAttribute('aria-current', 'page');
+    else btn.removeAttribute('aria-current');
   });
+  const crumb = document.getElementById('topbar-crumb');
+  if (crumb) crumb.textContent = t(groupKeyForView(cur));
   const title = document.getElementById('topbar-title');
   if (title) title.textContent = t('nav_' + cur);
 }
@@ -1050,14 +1225,6 @@ function updateNavBadges() {
   if (sub && store.get('version')) sub.textContent = `v${store.get('version')}`;
 }
 
-function playViewEnter(root) {
-  if (!root || prefersReducedMotion()) return;
-  root.classList.remove('view-enter');
-  void root.offsetWidth;
-  root.classList.add('view-enter');
-  root.addEventListener('animationend', () => root.classList.remove('view-enter'), { once: true });
-}
-
 async function loadActiveView({ skipSkeleton = false } = {}) {
   const root = document.getElementById('view-root');
   if (!root) return;
@@ -1067,9 +1234,23 @@ async function loadActiveView({ skipSkeleton = false } = {}) {
   const showSkeleton = !skipSkeleton && isRouteSwitch;
   disposeActiveView();
   activeScope = createViewScope();
+
+  if (isRouteSwitch) {
+    const scrollHost = document.getElementById('main-scroll') || root;
+    if (scrollHost && typeof scrollHost.scrollTop === 'number') scrollHost.scrollTop = 0;
+    if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+      window.scrollTo(0, 0);
+    }
+  }
+
   if (showSkeleton) {
-    const skelKind = route.view === 'overview' ? 'overview' : route.view === 'apps' ? 'grid' : 'table';
-    root.innerHTML = skeletonView(skelKind);
+    const skelKind = route.view === 'overview' ? 'overview' : route.view === 'apps' ? 'grid' : route.view === 'files' ? 'split' : 'table';
+    skeletonTimer = setTimeout(() => {
+      skeletonTimer = null;
+      if (myGen === navGeneration && !activeScope?.signal?.aborted) {
+        root.innerHTML = skeletonView(skelKind);
+      }
+    }, 140);
   }
 
   const ctx = {
@@ -1097,14 +1278,18 @@ async function loadActiveView({ skipSkeleton = false } = {}) {
   try {
     const loader = VIEW_LOADERS[route.view] || VIEW_LOADERS.overview;
     const mod = await loader();
-    if (myGen !== navGeneration || activeScope.signal.aborted) return;
+    if (myGen !== navGeneration || activeScope.signal.aborted) {
+      clearSkeletonTimer();
+      return;
+    }
+    clearSkeletonTimer();
     await mod.mount(root, ctx);
     if (myGen !== navGeneration) return;
     lastMountedView = route.view;
-    if (isRouteSwitch || !skipSkeleton) playViewEnter(root);
     bindCopyHandlers(root);
     bindDiffControls(root);
   } catch (err) {
+    clearSkeletonTimer();
     if (err?.name === 'AbortError' || myGen !== navGeneration) return;
     root.innerHTML = errorCard({ message: err.message, code: err.code, retryLabel: t('retry') });
     root.querySelector('[data-retry-view]')?.addEventListener('click', () => loadActiveView());
@@ -1125,9 +1310,10 @@ function searchGroupLabel(kind) {
   return t('common.search');
 }
 
-// === Global Command Palette (keyboard arrows + AbortController search + executable quick actions) ===
+// === Global Spotlight Command Palette (0ms open, in-place arrow nav, pointer sync, AbortController search) ===
 function openCommandPalette() {
   const quickGroup = t('groupControl');
+  const isDark = (document.documentElement?.dataset?.theme || store.get('theme')) === 'dark';
   const baseItems = [
     { group: quickGroup, label: t('quickNewSite'), keywords: 'new create site website', icon: 'plus', run: () => navigate('sites', { params: { action: 'new' } }) },
     { group: quickGroup, label: t('quickAppStore'), keywords: 'apps store deploy', icon: 'apps', run: () => navigate('apps') },
@@ -1136,7 +1322,7 @@ function openCommandPalette() {
       group: quickGroup,
       label: t('audit.verifyBtn'),
       keywords: 'audit verify chain hash integrity',
-      icon: 'checkCircle',
+      icon: 'check-circle',
       run: async () => {
         try {
           const rep = await keelAPI.auditVerify();
@@ -1149,7 +1335,7 @@ function openCommandPalette() {
       },
     },
     { group: quickGroup, label: t('nav_terminal'), keywords: 'terminal shell ssh console', icon: 'terminal', run: () => navigate('terminal') },
-    { group: quickGroup, label: t(store.get('theme') === 'dark' ? 'toggleThemeLight' : 'toggleThemeDark'), keywords: 'theme dark light', icon: 'sun', run: toggleTheme },
+    { group: quickGroup, label: t(isDark ? 'toggleThemeLight' : 'toggleThemeDark'), keywords: 'theme dark light appearance', icon: isDark ? 'sun' : 'moon', run: toggleTheme },
     { group: quickGroup, label: store.get('lang') === 'zh' ? 'English' : '中文', keywords: 'language i18n zh en', icon: 'sites', run: toggleLang },
     ...NAV_GROUPS.flatMap((g) =>
       g.items.map((id) => ({ group: t(g.key), label: t('nav_' + id), keywords: id, icon: id, run: () => navigate(id) }))
@@ -1157,6 +1343,8 @@ function openCommandPalette() {
   ];
 
   let items = [...baseItems];
+  let renderedList = [];
+  let itemEls = [];
   let activeIdx = 0;
   let searchTimer = null;
   let searchAbort = null;
@@ -1164,12 +1352,26 @@ function openCommandPalette() {
 
   openModal({
     title: t('searchCmd'),
-    size: 'sm',
+    size: 'md',
+    dialogClass: 'cmdk-dialog',
+    hideHeader: true,
     initialFocus: '#cmdk-in',
-    bodyHTML: `<input class="input" id="cmdk-in" placeholder="${esc(t('searchPlaceholder'))}" autocomplete="off" /><div class="cmdk-list" id="cmdk-list" role="listbox"></div>`,
+    bodyHTML: `<div class="cmdk-search-bar">
+      <span class="cmdk-search-icon" aria-hidden="true">${icon('search', 16)}</span>
+      <input class="cmdk-input" id="cmdk-in" type="text" role="combobox" aria-autocomplete="list" aria-expanded="true" aria-controls="cmdk-list" aria-label="${esc(t('searchCmd'))}" placeholder="${esc(t('searchPlaceholder'))}" autocomplete="off" spellcheck="false" />
+      <span class="cmdk-loading text-xs subtle" id="cmdk-loading" aria-live="polite" hidden>${esc(t('cmdkLoading'))}</span>
+      <kbd class="kbd cmdk-esc-hint" aria-hidden="true">${esc(t('cmdkKeyEsc'))}</kbd>
+    </div>
+    <div class="cmdk-list" id="cmdk-list" role="listbox" aria-label="${esc(t('searchCmd'))}"></div>
+    <div class="cmdk-foot" aria-hidden="true">
+      <span class="cmdk-hint"><kbd class="kbd">↑↓</kbd><span>${esc(t('cmdkHintNav'))}</span></span>
+      <span class="cmdk-hint"><kbd class="kbd">↵</kbd><span>${esc(t('cmdkHintSelect'))}</span></span>
+      <span class="cmdk-hint"><kbd class="kbd">${esc(t('cmdkKeyEsc'))}</kbd><span>${esc(t('cmdkHintClose'))}</span></span>
+    </div>`,
     onMount: (root, close) => {
       const inp = root.querySelector('#cmdk-in');
       const listEl = root.querySelector('#cmdk-list');
+      const loadingEl = root.querySelector('#cmdk-loading');
 
       const filtered = () => {
         const q = inp.value.trim().toLowerCase();
@@ -1182,44 +1384,85 @@ function openCommandPalette() {
         );
       };
 
+      const syncActive = (nextIdx, scroll = true) => {
+        if (itemEls.length === 0) {
+          activeIdx = 0;
+          inp.removeAttribute('aria-activedescendant');
+          return;
+        }
+        const len = itemEls.length;
+        activeIdx = ((nextIdx % len) + len) % len;
+        for (let i = 0; i < len; i++) {
+          const btn = itemEls[i];
+          const on = i === activeIdx;
+          btn.classList.toggle('is-active', on);
+          btn.setAttribute('aria-selected', on ? 'true' : 'false');
+        }
+        const activeBtn = itemEls[activeIdx];
+        if (activeBtn) {
+          inp.setAttribute('aria-activedescendant', activeBtn.id);
+          if (scroll && typeof activeBtn.scrollIntoView === 'function') {
+            activeBtn.scrollIntoView({ block: 'nearest' });
+          }
+        }
+      };
+
       const render = () => {
-        const list = filtered();
-        if (list.length === 0) {
+        renderedList = filtered();
+        if (renderedList.length === 0) {
+          itemEls = [];
+          activeIdx = 0;
+          inp.removeAttribute('aria-activedescendant');
           listEl.innerHTML = `<div class="empty">${esc(t('noResults'))}</div>`;
           return;
         }
-        if (activeIdx >= list.length) activeIdx = 0;
+        if (activeIdx >= renderedList.length) activeIdx = 0;
         let lastGroup = '';
-        listEl.innerHTML = list
+        listEl.innerHTML = renderedList
           .map((m, i) => {
             const hdr = m.group !== lastGroup ? `<div class="cmdk-group">${esc(m.group)}</div>` : '';
             lastGroup = m.group;
-            return `${hdr}<button type="button" class="cmdk-item${i === activeIdx ? ' is-active' : ''}" role="option" data-idx="${i}"><span class="cmdk-item-left">${icon(m.icon || 'chevronRight', 14)}<span>${esc(m.label)}</span></span><span class="kbd">↵</span></button>`;
+            const on = i === activeIdx;
+            return `${hdr}<button type="button" class="cmdk-item${on ? ' is-active' : ''}" id="cmdk-opt-${i}" role="option" aria-selected="${on ? 'true' : 'false'}" data-idx="${i}"><span class="cmdk-item-left">${icon(m.icon || 'chevron-right', 14)}<span>${esc(m.label)}</span></span><span class="kbd cmdk-enter" aria-hidden="true">↵</span></button>`;
           })
           .join('');
-        listEl.querySelectorAll('[data-idx]').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            const target = list[Number(btn.dataset.idx)];
-            close();
-            target?.run();
-          });
-        });
-        listEl.querySelector('.cmdk-item.is-active')?.scrollIntoView({ block: 'nearest' });
+        itemEls = [...listEl.querySelectorAll('[data-idx]')];
+        syncActive(activeIdx, true);
       };
 
+      listEl.addEventListener('click', (e) => {
+        const btn = e.target?.closest?.('[data-idx]');
+        if (!btn) return;
+        const target = renderedList[Number(btn.dataset.idx)];
+        close();
+        target?.run();
+      });
+
+      listEl.addEventListener('pointermove', (e) => {
+        const btn = e.target?.closest?.('[data-idx]');
+        if (!btn) return;
+        const idx = Number(btn.dataset.idx);
+        if (Number.isInteger(idx) && idx !== activeIdx) {
+          syncActive(idx, false);
+        }
+      });
+
       inp.addEventListener('keydown', (e) => {
-        const list = filtered();
         if (e.key === 'ArrowDown') {
           e.preventDefault();
-          activeIdx = list.length ? (activeIdx + 1) % list.length : 0;
-          render();
+          syncActive(activeIdx + 1, true);
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
-          activeIdx = list.length ? (activeIdx - 1 + list.length) % list.length : 0;
-          render();
-        } else if (e.key === 'Enter' && list[activeIdx]) {
+          syncActive(activeIdx - 1, true);
+        } else if (e.key === 'Home' && renderedList.length) {
           e.preventDefault();
-          const chosen = list[activeIdx];
+          syncActive(0, true);
+        } else if (e.key === 'End' && renderedList.length) {
+          e.preventDefault();
+          syncActive(renderedList.length - 1, true);
+        } else if (e.key === 'Enter' && renderedList[activeIdx]) {
+          e.preventDefault();
+          const chosen = renderedList[activeIdx];
           close();
           chosen.run();
         }
@@ -1236,10 +1479,12 @@ function openCommandPalette() {
         const myGen = ++searchGen;
         const q = inp.value.trim();
         if (q.length < 2) {
+          if (loadingEl) loadingEl.hidden = true;
           items = [...baseItems];
           render();
           return;
         }
+        if (loadingEl) loadingEl.hidden = false;
         searchTimer = setTimeout(async () => {
           const ctrl = new AbortController();
           searchAbort = ctrl;
@@ -1258,7 +1503,9 @@ function openCommandPalette() {
             }));
             items = [...baseItems, ...remote];
             render();
-          } catch { /* abort or fallback to base items silently */ }
+          } catch { /* abort or fallback to base items silently */ } finally {
+            if (myGen === searchGen && loadingEl) loadingEl.hidden = true;
+          }
         }, 160);
       });
 
@@ -1315,8 +1562,13 @@ document.addEventListener('click', (e) => {
 
 window.addEventListener('keydown', (e) => {
   if (!store.get('auth')?.authenticated) return;
+  if (e.key === 'Escape' && mobileDrawerOpen && !hasOpenOverlay()) {
+    e.preventDefault();
+    closeMobileDrawer({ restoreFocus: true });
+    return;
+  }
   if (e.key === 'Escape' && notifOpen) {
-    closeNotifPopover();
+    closeNotifPopover({ restoreFocus: true });
     return;
   }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {

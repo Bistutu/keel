@@ -2,9 +2,9 @@
 
 import { keelAPI } from '../api.js';
 import { parseRoute } from '../core/router.js';
-import { esc, asArray, badgeForStatus, openDrawer } from '../core/dom.js';
+import { esc, asArray, badgeForStatus, openDrawer, withBusy, toast, nextID } from '../core/dom.js';
 import { icon } from '../icons.js';
-import { emptyState } from '../core/widgets.js';
+import { emptyState, errorCard } from '../core/widgets.js';
 
 const KIND_ORDER = ['domain', 'site', 'proxy', 'upstream', 'stack', 'container', 'service', 'port'];
 
@@ -32,6 +32,46 @@ function logSourceForNode(n) {
   return '';
 }
 
+function charVisualWidth(ch, charPx = 7) {
+  const cp = ch.codePointAt(0) || 0;
+  if (
+    (cp >= 0x2e80 && cp <= 0x9fff) ||
+    (cp >= 0xac00 && cp <= 0xd7af) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    cp >= 0x20000
+  ) {
+    return charPx * 1.85;
+  }
+  if (ch === ' ' || ch === '.' || ch === ':' || ch === 'i' || ch === 'l' || ch === 'I' || ch === '|') {
+    return charPx * 0.65;
+  }
+  if ((cp >= 65 && cp <= 90) || ch === 'm' || ch === 'w') {
+    return charPx * 1.15;
+  }
+  return charPx;
+}
+
+function truncateSVGText(raw, maxPx, charPx = 7) {
+  const text = String(raw || '');
+  if (!text) return '';
+  let total = 0;
+  for (const ch of text) total += charVisualWidth(ch, charPx);
+  if (total <= maxPx) return text;
+  const budget = Math.max(charPx * 2, maxPx - charPx * 1.25);
+  let acc = 0;
+  let out = '';
+  for (const ch of text) {
+    const w = charVisualWidth(ch, charPx);
+    if (acc + w > budget) break;
+    acc += w;
+    out += ch;
+  }
+  return out ? `${out}\u2026` : `${text.slice(0, 1)}\u2026`;
+}
+
 function layoutNodes(nodes, targetWidth = 920) {
   const cols = new Map();
   for (const n of nodes) {
@@ -46,14 +86,17 @@ function layoutNodes(nodes, targetWidth = 920) {
   });
 
   const colCount = Math.max(1, orderedKeys.length);
-  const padX = 16;
-  const padY = 36;
-  const gapX = colCount >= 4 ? 22 : 28;
-  const usableW = Math.max(320, targetWidth - padX * 2 - gapX * (colCount - 1));
-  const nodeW = Math.max(120, Math.min(240, Math.floor(usableW / colCount)));
+  const padX = 20;
+  const padY = 38;
+  const gapX = colCount >= 4 ? 26 : 32;
+  const minNodeW = 156;
+  const minGraphW = padX * 2 + colCount * minNodeW + (colCount - 1) * gapX;
+  const effectiveTarget = Math.max(minGraphW, Math.min(1200, targetWidth));
+  const usableW = Math.max(minNodeW * colCount, effectiveTarget - padX * 2 - gapX * (colCount - 1));
+  const nodeW = Math.max(minNodeW, Math.min(240, Math.floor(usableW / colCount)));
   const colW = nodeW + gapX;
-  const nodeH = 54;
-  const rowGap = 66;
+  const nodeH = 56;
+  const rowGap = 68;
 
   const placed = [];
   const posMap = new Map();
@@ -71,17 +114,19 @@ function layoutNodes(nodes, targetWidth = 920) {
     });
   });
 
-  const width = Math.max(360, padX * 2 + colCount * nodeW + (colCount - 1) * gapX);
-  const height = Math.max(150, padY + maxRows * rowGap + 10);
-  return { placed, posMap, orderedKeys, colW, padX, width, height };
+  const width = Math.max(minGraphW, padX * 2 + colCount * nodeW + (colCount - 1) * gapX);
+  const height = Math.max(160, padY + maxRows * rowGap + 12);
+  return { placed, posMap, orderedKeys, colW, nodeW, padX, width, height };
 }
 
 export async function mount(el, ctx) {
   const t = ctx.t;
   const embedded = Boolean(ctx.embedded);
-  const topo = await keelAPI.topology(ctx.scope.signal);
-  const nodes = asArray(topo?.nodes);
-  const edges = asArray(topo?.edges);
+  const clipId = nextID('topo_clip');
+  let nodes = [];
+  let edges = [];
+  let hasLoaded = false;
+  let lastLayoutW = 0;
 
   const headerHTML = embedded
     ? ''
@@ -92,26 +137,41 @@ export async function mount(el, ctx) {
         </div>
       </header>`;
 
-  if (nodes.length === 0) {
-    el.innerHTML = `${headerHTML}<div class="card">${emptyState({
-      iconName: 'topology',
-      title: t('topologyEmpty'),
-      ctaLabel: t('quickNewSite'),
-      ctaAttr: 'data-go="sites?action=new"',
-    })}</div>`;
-    el.querySelector('[data-go]')?.addEventListener('click', () => ctx.navigate('sites', { params: { action: 'new' } }));
-    return;
-  }
+  el.innerHTML = `
+    ${headerHTML}
+    <div id="topo-error" hidden></div>
+    <div class="card" id="topo-card">
+      <div class="card-head">
+        <div class="card-sub">${esc(t('topologySub'))}</div>
+        <div class="row">
+          <span class="badge num" id="topo-badge"></span>
+          <button type="button" class="btn btn-sm" id="topo-refresh">${icon('refresh', 13)}<span>${esc(t('refresh'))}</span></button>
+        </div>
+      </div>
+      <div class="card-body" id="topo-body">
+        <div id="topo-empty" hidden></div>
+        <div class="topo-canvas topo-scroll" id="topo-wrap"></div>
+      </div>
+    </div>
+  `;
 
-  const maxChars = (w) => Math.max(10, Math.floor((w - 28) / 6.6));
-  const warnCount = nodes.filter((n) => ['warn', 'warning', 'error', 'critical', 'danger'].includes(String(n.status || '').toLowerCase())).length;
-  const alertLabel = warnCount === 1 ? t('topoAlertsOne') : t('topoAlertsMany', { n: warnCount });
+  const errSlot = el.querySelector('#topo-error');
+  const cardEl = el.querySelector('#topo-card');
+  const badgeEl = el.querySelector('#topo-badge');
+  const emptyEl = el.querySelector('#topo-empty');
+  const wrap = el.querySelector('#topo-wrap');
 
-  const renderGraph = () => {
-    const containerW = el.querySelector('#topo-wrap')?.clientWidth || 920;
-    const layout = layoutNodes(nodes, Math.max(480, Math.min(1200, containerW)));
+  const updateBadge = () => {
+    if (!badgeEl) return;
+    const warnCount = nodes.filter((n) => ['warn', 'warning', 'error', 'critical', 'danger'].includes(String(n.status || '').toLowerCase())).length;
+    const alertLabel = warnCount === 1 ? t('topoAlertsOne') : t('topoAlertsMany', { n: warnCount });
+    badgeEl.className = `badge num ${warnCount > 0 ? 'warn' : 'ok'}`;
+    badgeEl.textContent = `${t('topoNodesCount', { n: nodes.length })} · ${alertLabel}`;
+  };
+
+  const renderGraph = (layout) => {
     const colHeaders = layout.orderedKeys
-      .map((k, ci) => `<text x="${layout.padX + ci * layout.colW}" y="22" class="chart-axis-text">${esc(kindLabel(k, t))}</text>`)
+      .map((k, ci) => `<text x="${layout.padX + ci * layout.colW}" y="22" class="chart-axis-text">${esc(truncateSVGText(kindLabel(k, t), layout.nodeW, 6.2))}</text>`)
       .join('');
 
     const edgeSVG = edges
@@ -140,41 +200,80 @@ export async function mount(el, ctx) {
               : st === 'ok' || st === 'running' || st === 'active'
                 ? 'var(--ok)'
                 : 'var(--accent)';
-        const limit = maxChars(n.w);
-        const fullLabel = String(n.label || n.id);
-        const lbl = fullLabel.slice(0, limit);
-        const sub = String(n.sub || (n.tls_days_left !== undefined ? `TLS ${n.tls_days_left}d` : '')).slice(0, limit + 2);
-        return `<g class="topo-svg-node" data-nid="${esc(n.id)}" role="button" tabindex="0" aria-label="${esc(`${kindLabel(n.kind, t)}: ${fullLabel}`)}" transform="translate(${n.x},${n.y})">
+        const fullLabel = String(n.label || n.id || '');
+        const fullSub = String(n.sub || (n.tls_days_left !== undefined ? `TLS ${n.tls_days_left}d` : ''));
+        const lbl = truncateSVGText(fullLabel, Math.max(64, n.w - 34), 7.0);
+        const sub = truncateSVGText(fullSub, Math.max(72, n.w - 24), 6.2);
+        const kindTxt = kindLabel(n.kind, t);
+        const tip = fullSub ? `${kindTxt}: ${fullLabel} (${fullSub})` : `${kindTxt}: ${fullLabel}`;
+        return `<g class="topo-svg-node" data-nid="${esc(n.id)}" role="button" tabindex="0" aria-label="${esc(`${kindTxt}: ${fullLabel}`)}" transform="translate(${n.x},${n.y})">
+          <title>${esc(tip)}</title>
           <rect width="${n.w}" height="${n.h}" rx="8" fill="var(--surface)" stroke="var(--border-strong)" stroke-width="1" />
-          <circle cx="13" cy="18" r="3.5" fill="${dot}" />
-          <text x="23" y="22" font-size="11.5" font-weight="600" font-family="ui-monospace, monospace" fill="var(--text)">${esc(lbl)}</text>
-          <text x="13" y="39" font-size="10.5" fill="var(--text-subtle)">${esc(sub)}</text>
+          <circle cx="13" cy="19" r="3.5" fill="${dot}" />
+          <g clip-path="url(#${esc(clipId)})">
+            <text x="23" y="23" font-size="11.5" font-weight="600" font-family="ui-monospace, monospace" fill="var(--text)">${esc(lbl)}</text>
+            <text x="13" y="41" font-size="10.5" fill="var(--text-subtle)">${esc(sub)}</text>
+          </g>
         </g>`;
       })
       .join('');
 
-    return `<svg class="chart-svg" viewBox="0 0 ${layout.width} ${layout.height}" role="img" aria-label="${esc(t('topologyTitle'))}">
+    return `<svg class="topo-svg" width="${layout.width}" height="${layout.height}" viewBox="0 0 ${layout.width} ${layout.height}" role="img" aria-label="${esc(t('topologyTitle'))}">
+      <defs>
+        <clipPath id="${esc(clipId)}"><rect x="6" y="2" width="${Math.max(40, layout.nodeW - 14)}" height="52" /></clipPath>
+      </defs>
       ${colHeaders}
       ${edgeSVG}
       ${nodeSVG}
     </svg>`;
   };
 
-  el.innerHTML = `
-    ${headerHTML}
-    <div class="card">
-      <div class="card-head">
-        <div class="card-sub">${esc(t('topologySub'))}</div>
-        <div class="row">
-          <span class="badge ${warnCount > 0 ? 'warn' : 'ok'}">${esc(t('topoNodesCount', { n: nodes.length }))} · ${esc(alertLabel)}</span>
-          <button type="button" class="btn btn-sm" id="topo-refresh">${icon('refresh', 13)}<span>${esc(t('refresh'))}</span></button>
-        </div>
-      </div>
-      <div class="card-body">
-        <div class="topo-canvas" id="topo-wrap"></div>
-      </div>
-    </div>
-  `;
+  const paintGraph = ({ force = false } = {}) => {
+    if (!wrap || !emptyEl) return;
+    updateBadge();
+    if (nodes.length === 0) {
+      lastLayoutW = 0;
+      wrap.hidden = true;
+      wrap.replaceChildren();
+      emptyEl.hidden = false;
+      emptyEl.innerHTML = emptyState({
+        iconName: 'topology',
+        title: t('topologyEmpty'),
+        ctaLabel: t('quickNewSite'),
+        ctaAttr: 'data-go="sites?action=new"',
+      });
+      emptyEl.querySelector('[data-go]')?.addEventListener('click', () =>
+        ctx.navigate('sites', { params: { action: 'new' } })
+      );
+      return;
+    }
+
+    emptyEl.hidden = true;
+    emptyEl.replaceChildren();
+    wrap.hidden = false;
+
+    const containerW = wrap.clientWidth || 920;
+    const layout = layoutNodes(nodes, containerW);
+    if (!force && lastLayoutW === layout.width && wrap.firstElementChild) {
+      return;
+    }
+    lastLayoutW = layout.width;
+
+    const prevScrollLeft = wrap.scrollLeft || 0;
+    const prevScrollTop = wrap.scrollTop || 0;
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusedNid =
+      activeEl && wrap.contains(activeEl) ? activeEl.closest?.('[data-nid]')?.dataset?.nid || '' : '';
+
+    wrap.innerHTML = renderGraph(layout);
+    wrap.scrollLeft = prevScrollLeft;
+    wrap.scrollTop = prevScrollTop;
+
+    if (focusedNid) {
+      const restored = [...wrap.querySelectorAll('[data-nid]')].find((node) => node.dataset.nid === focusedNid);
+      restored?.focus?.({ preventScroll: true });
+    }
+  };
 
   const inspect = (id) => {
     const n = nodes.find((x) => x.id === id);
@@ -210,7 +309,37 @@ export async function mount(el, ctx) {
     });
   };
 
-  const wrap = el.querySelector('#topo-wrap');
+  const loadTopology = async (signal) => {
+    try {
+      const topo = await keelAPI.topology(signal);
+      if (signal?.aborted) return;
+      nodes = asArray(topo?.nodes);
+      edges = asArray(topo?.edges);
+      hasLoaded = true;
+      if (errSlot) {
+        errSlot.hidden = true;
+        errSlot.replaceChildren();
+      }
+      if (cardEl) cardEl.hidden = false;
+      paintGraph({ force: true });
+    } catch (err) {
+      if (signal?.aborted) return;
+      const msg = err?.message || t('common.error');
+      if (hasLoaded) {
+        toast(msg, 'error');
+        return;
+      }
+      if (cardEl) cardEl.hidden = true;
+      if (errSlot) {
+        errSlot.hidden = false;
+        errSlot.innerHTML = errorCard({ message: msg, code: t('common.error'), retryLabel: t('retry') });
+        errSlot.querySelector('[data-retry-view]')?.addEventListener('click', (e) =>
+          withBusy(e.currentTarget, () => loadTopology(ctx.scope.signal))
+        );
+      }
+    }
+  };
+
   wrap?.addEventListener('click', (e) => {
     const node = e.target.closest?.('[data-nid]');
     if (node) inspect(node.dataset.nid);
@@ -223,24 +352,24 @@ export async function mount(el, ctx) {
       inspect(node.dataset.nid);
     }
   });
+  el.querySelector('#topo-refresh')?.addEventListener('click', (e) =>
+    withBusy(e.currentTarget, () => loadTopology(ctx.scope.signal))
+  );
 
-  const paintGraph = () => {
-    if (!wrap) return;
-    wrap.innerHTML = renderGraph();
-  };
+  await loadTopology(ctx.scope.signal);
+  if (ctx.scope.signal.aborted) return;
 
-  paintGraph();
   if (typeof ResizeObserver !== 'undefined' && wrap) {
     let lastW = wrap.clientWidth;
     const ro = new ResizeObserver((entries) => {
+      if (nodes.length === 0 || wrap.hidden) return;
       const nextW = Math.round(entries?.[0]?.contentRect?.width || wrap.clientWidth);
       if (Math.abs(nextW - lastW) >= 24) {
         lastW = nextW;
-        paintGraph();
+        paintGraph({ force: false });
       }
     });
     ro.observe(wrap);
     ctx.scope.onCleanup(() => ro.disconnect());
   }
-  el.querySelector('#topo-refresh')?.addEventListener('click', () => ctx.refresh());
 }

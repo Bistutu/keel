@@ -303,3 +303,35 @@ test('static CSP & zero-CDN hygiene audit across all web/dist assets', () => {
     }
   }
 });
+
+test('Design Engineering motion, typography, and accessibility hygiene guard across web/dist and site/', () => {
+  const repoRoot = path.resolve(DIST_ROOT, '..', '..');
+  const cssTargets = [
+    path.join(DIST_ROOT, 'css', 'tokens.css'),
+    path.join(DIST_ROOT, 'css', 'app.css'),
+    path.join(repoRoot, 'site', 'style.css'),
+    path.join(repoRoot, 'site', 'docs.css'),
+  ];
+  const bannedLayoutProp = /\b(?:width|height|max-height|min-height|grid-template-columns|margin|padding|top|right|bottom|left|gap|font-size)\b/i;
+
+  for (const file of cssTargets) {
+    const rel = path.relative(repoRoot, file);
+    const css = fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.ok(!/transition\s*:\s*[^;]*\ball\b/i.test(css), `banned transition: all in ${rel}`);
+    assert.ok(!/font-weight\s*:\s*(?:450|550|650|680)\b/.test(css), `non-standard fractional font-weight in ${rel}`);
+    for (const match of css.matchAll(/transition(?:-property)?\s*:\s*([^;{}]+);/gi)) {
+      const val = match[1].trim();
+      if (/^none\b/i.test(val)) continue;
+      assert.ok(!bannedLayoutProp.test(val), `layout-thrashing CSS transition "${val}" in ${rel}`);
+    }
+  }
+
+  const indexHtml = fs.readFileSync(path.join(DIST_ROOT, 'index.html'), 'utf8');
+  assert.ok(!/role\s*=\s*["']application["']/i.test(indexHtml), 'web/dist/index.html must not set role="application" on #app');
+
+  for (const name of ['index.html', 'docs.html', '404.html']) {
+    const html = fs.readFileSync(path.join(repoRoot, 'site', name), 'utf8');
+    assert.ok(!/\bstyle\s*=\s*["']/i.test(html), `inline style= found in site/${name}`);
+  }
+});
+

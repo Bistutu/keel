@@ -130,19 +130,66 @@ function renderUnifiedLine(l) {
   return `<div class="diff-line ${l.type}"><span class="diff-ln">${esc(l.oldLine)}</span><span class="diff-ln">${esc(l.newLine)}</span><span class="diff-txt">${esc(l.text || ' ')}</span></div>`;
 }
 
-function renderSplitHTML(parsed, maxLines) {
-  const splitRows = pairSideBySide(parsed, { maxRows: maxLines });
-  return splitRows
-    .map((row) => {
-      if (row.kind === 'hunk') {
-        return `<div class="diff-split-cell hunk-span">${esc(row.text)}</div>`;
-      }
-      const { left, right } = row;
-      const lCls = !left ? 'is-empty' : left.type === 'del' ? 'del' : '';
-      const rCls = !right ? 'is-empty' : right.type === 'add' ? 'add' : '';
-      return `<div class="diff-split-cell ${lCls}"><span class="diff-ln">${esc(left?.oldLine || '')}</span><span class="diff-txt">${esc(left ? left.text : '')}</span></div><div class="diff-split-cell ${rCls}"><span class="diff-ln">${esc(right?.newLine || '')}</span><span class="diff-txt">${esc(right ? right.text : '')}</span></div>`;
-    })
-    .join('');
+function escapeAttrVal(v) {
+  return String(v ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function renderSplitPairRow(row) {
+  if (row.kind === 'hunk') {
+    return `<div class="diff-split-cell hunk-span">${esc(row.text)}</div>`;
+  }
+  const { left, right } = row;
+  const lCls = !left ? 'is-empty' : left.type === 'del' ? 'del' : '';
+  const rCls = !right ? 'is-empty' : right.type === 'add' ? 'add' : '';
+  return `<div class="diff-split-cell diff-split-left${lCls ? ' ' + lCls : ''}"><span class="diff-ln">${esc(left?.oldLine || '')}</span><span class="diff-txt">${esc(left ? left.text : '')}</span></div><div class="diff-split-cell diff-split-right${rCls ? ' ' + rCls : ''}"><span class="diff-ln">${esc(right?.newLine || '')}</span><span class="diff-txt">${esc(right ? right.text : '')}</span></div>`;
+}
+
+function foldSplitRows(rows, { minRun = 10, keep = 3 } = {}) {
+  const out = [];
+  let i = 0;
+  const isUnchangedPair = (r) => r && r.kind === 'pair' && r.left?.type === 'ctx' && r.right?.type === 'ctx';
+  while (i < rows.length) {
+    if (!isUnchangedPair(rows[i])) {
+      out.push(rows[i]);
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < rows.length && isUnchangedPair(rows[j])) j++;
+    const runLen = j - i;
+    if (runLen >= minRun && runLen > keep * 2) {
+      for (let k = i; k < i + keep; k++) out.push(rows[k]);
+      out.push({ kind: 'fold', rows: rows.slice(i + keep, j - keep), count: runLen - keep * 2 });
+      for (let k = j - keep; k < j; k++) out.push(rows[k]);
+    } else {
+      for (let k = i; k < j; k++) out.push(rows[k]);
+    }
+    i = j;
+  }
+  return out;
+}
+
+function renderSplitHTML(parsed, maxLines, foldMinRun = 10) {
+  const allRows = pairSideBySide(parsed);
+  const visibleRows = allRows.length > maxLines ? allRows.slice(0, maxLines) : allRows;
+  const overflowRows = allRows.length > maxLines ? allRows.slice(maxLines) : [];
+  const folded = foldSplitRows(visibleRows, { minRun: foldMinRun, keep: 3 });
+
+  const parts = folded.map((row) => {
+    if (row.kind === 'fold') {
+      const fKey = stashDeferred(() => row.rows.map(renderSplitPairRow).join(''));
+      return `<button type="button" class="diff-fold-btn hunk-span" data-expand-block="${fKey}">··· ${esc(fmt(diffLabels.fold, { n: row.count }))} ···</button>`;
+    }
+    return renderSplitPairRow(row);
+  });
+
+  if (overflowRows.length > 0) {
+    const restKey = stashDeferred(() => overflowRows.map(renderSplitPairRow).join(''));
+    parts.push(
+      `<button type="button" class="diff-fold-btn hunk-span" data-expand-block="${restKey}">${esc(fmt(diffLabels.truncated, { shown: maxLines, rest: overflowRows.length }))}</button>`
+    );
+  }
+  return parts.join('');
 }
 
 // Store folded / overflow / split-view builders lazily so huge diffs stay tiny in memory until opened.
@@ -196,7 +243,7 @@ export function renderDiff(diffText, { emptyLabel = '', path = '', maxLines = 60
     );
   }
 
-  const splitKey = stashDeferred(() => renderSplitHTML(parsed, maxLines));
+  const splitKey = stashDeferred(() => renderSplitHTML(parsed, maxLines, foldMinRun));
 
   return `<div class="diff-shell" data-diff-id="${id}">
     <div class="diff-toolbar">
@@ -205,9 +252,9 @@ export function renderDiff(diffText, { emptyLabel = '', path = '', maxLines = 60
         <span class="diff-stats"><span class="diff-stat-add">+${stats.added}</span><span class="diff-stat-del">-${stats.removed}</span></span>
       </div>
       <div class="row gap-xs">
-        <button type="button" class="btn btn-sm" data-diff-mode="unified" data-target="${id}">${esc(diffLabels.unified)}</button>
-        <button type="button" class="btn btn-sm btn-ghost" data-diff-mode="split" data-target="${id}">${esc(diffLabels.split)}</button>
-        <button type="button" class="btn btn-sm btn-ghost" data-diff-wrap="${id}">${esc(diffLabels.wrap)}</button>
+        <button type="button" class="btn btn-sm" data-diff-mode="unified" data-target="${id}" aria-pressed="true">${esc(diffLabels.unified)}</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-diff-mode="split" data-target="${id}" aria-pressed="false">${esc(diffLabels.split)}</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-diff-wrap="${id}" aria-pressed="false">${esc(diffLabels.wrap)}</button>
         <button type="button" class="btn btn-sm btn-ghost" data-copy-ref="${copyRef}">${esc(diffLabels.copy)}</button>
       </div>
     </div>
@@ -216,39 +263,8 @@ export function renderDiff(diffText, { emptyLabel = '', path = '', maxLines = 60
   </div>`;
 }
 
-export function bindDiffControls(scope = document) {
+function bindExpandButtons(scope) {
   if (!scope || typeof scope.querySelectorAll !== 'function') return;
-  bindCopyHandlers(scope);
-
-  scope.querySelectorAll('[data-diff-mode]').forEach((btn) => {
-    if (btn.dataset.diffBound === '1') return;
-    btn.dataset.diffBound = '1';
-    btn.addEventListener('click', () => {
-      const shell = scope.querySelector(`[data-diff-id="${btn.dataset.target}"]`) || document.querySelector(`[data-diff-id="${btn.dataset.target}"]`);
-      if (!shell) return;
-      const mode = btn.dataset.diffMode;
-      shell.querySelectorAll('[data-diff-view]').forEach((v) => {
-        if (mode === 'split' && v.dataset.diffView === 'split' && v.dataset.splitBlock) {
-          v.innerHTML = resolveDeferred(v.dataset.splitBlock);
-          delete v.dataset.splitBlock;
-        }
-        v.hidden = v.dataset.diffView !== mode;
-      });
-      shell.querySelectorAll('[data-diff-mode]').forEach((b) => { b.classList.toggle('btn-ghost', b.dataset.diffMode !== mode); });
-    });
-  });
-
-  scope.querySelectorAll('[data-diff-wrap]').forEach((btn) => {
-    if (btn.dataset.wrapBound === '1') return;
-    btn.dataset.wrapBound = '1';
-    btn.addEventListener('click', () => {
-      const shell = scope.querySelector(`[data-diff-id="${btn.dataset.diffWrap}"]`);
-      if (!shell) return;
-      const wrapped = shell.classList.toggle('is-wrap');
-      btn.classList.toggle('btn-ghost', !wrapped);
-    });
-  });
-
   scope.querySelectorAll('[data-expand-block]').forEach((btn) => {
     if (btn.dataset.expandBound === '1') return;
     btn.dataset.expandBound = '1';
@@ -260,6 +276,51 @@ export function bindDiffControls(scope = document) {
       btn.replaceWith(tpl.content);
     });
   });
+}
+
+export function bindDiffControls(scope = document) {
+  if (!scope || typeof scope.querySelectorAll !== 'function') return;
+  bindCopyHandlers(scope);
+
+  scope.querySelectorAll('[data-diff-mode]').forEach((btn) => {
+    if (btn.dataset.diffBound === '1') return;
+    btn.dataset.diffBound = '1';
+    btn.addEventListener('click', () => {
+      const tid = escapeAttrVal(btn.dataset.target);
+      const shell = scope.querySelector(`[data-diff-id="${tid}"]`) || document.querySelector(`[data-diff-id="${tid}"]`);
+      if (!shell) return;
+      const mode = btn.dataset.diffMode;
+      shell.querySelectorAll('[data-diff-view]').forEach((v) => {
+        if (mode === 'split' && v.dataset.diffView === 'split' && v.dataset.splitBlock) {
+          v.innerHTML = resolveDeferred(v.dataset.splitBlock);
+          delete v.dataset.splitBlock;
+          bindExpandButtons(v);
+        }
+        v.hidden = v.dataset.diffView !== mode;
+      });
+      shell.querySelectorAll('[data-diff-mode]').forEach((b) => {
+        const on = b.dataset.diffMode === mode;
+        b.classList.toggle('btn-ghost', !on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+    });
+  });
+
+  scope.querySelectorAll('[data-diff-wrap]').forEach((btn) => {
+    if (btn.dataset.wrapBound === '1') return;
+    btn.dataset.wrapBound = '1';
+    btn.addEventListener('click', () => {
+      const tid = escapeAttrVal(btn.dataset.diffWrap);
+      const shell = scope.querySelector(`[data-diff-id="${tid}"]`) || document.querySelector(`[data-diff-id="${tid}"]`);
+      if (!shell) return;
+      const wrapped = shell.classList.toggle('is-wrap');
+      shell.querySelector('[data-diff-view="split"]')?.classList.toggle('is-wrap', wrapped);
+      btn.classList.toggle('btn-ghost', !wrapped);
+      btn.setAttribute('aria-pressed', wrapped ? 'true' : 'false');
+    });
+  });
+
+  bindExpandButtons(scope);
 }
 
 export function renderCommands(cmds, title = '', { dryRun = false } = {}) {

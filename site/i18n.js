@@ -128,7 +128,7 @@ window.KEEL_I18N = {
         safety: 'Safety & Access',
         ai: 'Automation & AI',
       },
-      readGuide: 'Read guide →',
+      readGuide: 'Read guide',
       items: {
         sites: {
           title: 'Websites, Reverse Proxy & HTTPS',
@@ -481,7 +481,7 @@ window.KEEL_I18N = {
         safety: '安全与访问',
         ai: '自动化与 AI',
       },
-      readGuide: '查看文档 →',
+      readGuide: '查看文档',
       items: {
         sites: {
           title: '网站、反向代理与 HTTPS',

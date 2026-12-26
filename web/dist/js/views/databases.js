@@ -16,9 +16,10 @@ import {
   registerCopyPayload,
   bindCopyHandlers,
   prefersReducedMotion,
+  wireTablist,
 } from '../core/dom.js';
 import { icon } from '../icons.js';
-import { tabsBar, emptyState, createOverflowMenu, downloadTextFile } from '../core/widgets.js';
+import { tabsBar, emptyState, skeletonView, createOverflowMenu, downloadTextFile } from '../core/widgets.js';
 
 const DEFAULT_PORTS = {
   mysql: 3306,
@@ -33,12 +34,13 @@ const DB_CLI_INSTALL_CMD = 'apt install default-mysql-client postgresql-client r
 const HISTORY_MAX = 20;
 const HISTORY_KEY_PREFIX = 'keel.db.queryHistory.';
 
-function triggerTabEnter(node) {
-  if (!node || prefersReducedMotion()) return;
-  node.classList.remove('view-enter');
-  void node.offsetWidth;
-  node.classList.add('view-enter');
-  node.addEventListener('animationend', () => node.classList.remove('view-enter'), { once: true });
+function isNumericCell(val) {
+  if (typeof val === 'number') return Number.isFinite(val);
+  if (typeof val === 'string') {
+    const s = val.trim();
+    return s.length > 0 && /^-?\d+(?:\.\d+)?$/.test(s);
+  }
+  return false;
 }
 
 function loadQueryHistory(connID) {
@@ -105,6 +107,10 @@ export async function mount(el, ctx) {
   let allowWrite = false;
   let queryText = '';
   let connMenus = [];
+  let dbRowMenus = [];
+  let expTabsCleanup = null;
+  let exploreGen = 0;
+  let initSkelTimer = null;
 
   const destroyConnMenus = () => {
     while (connMenus.length) {
@@ -112,17 +118,41 @@ export async function mount(el, ctx) {
       try { m.destroy(); } catch { /* ignore */ }
     }
   };
-  ctx.scope.onCleanup(destroyConnMenus);
+  const destroyDBRowMenus = () => {
+    while (dbRowMenus.length) {
+      const m = dbRowMenus.pop();
+      try { m.destroy(); } catch { /* ignore */ }
+    }
+  };
+  const destroyExpTabs = () => {
+    if (typeof expTabsCleanup === 'function') {
+      expTabsCleanup();
+      expTabsCleanup = null;
+    }
+  };
+  const clearInitSkel = () => {
+    if (initSkelTimer !== null) {
+      clearTimeout(initSkelTimer);
+      initSkelTimer = null;
+    }
+  };
+
+  ctx.scope.onCleanup(() => {
+    clearInitSkel();
+    destroyConnMenus();
+    destroyDBRowMenus();
+    destroyExpTabs();
+  });
 
   // Persistent split layout: connection list and explorer pane update independently without whole-view wipes.
   el.innerHTML = `<div class="stack-v">
-    <div class="page-header">
+    <header class="page-header">
       <div>
         <h1 class="page-title">${esc(t('dbTitle'))}</h1>
         <p class="page-subtitle">${esc(t('pageSub_databases'))}</p>
       </div>
       <div class="page-actions" id="db-page-actions"></div>
-    </div>
+    </header>
     <div id="db-list-container"></div>
     <div id="db-explorer-container"></div>
   </div>`;
@@ -132,6 +162,19 @@ export async function mount(el, ctx) {
   const explorerContainer = el.querySelector('#db-explorer-container');
 
   const getActiveConn = () => conns.find((c) => c.id === activeConnID) || null;
+
+  // Update active connection visual indicator in place so #db-list-container .stack-row DOM identity is preserved.
+  const syncActiveConnectionHighlight = () => {
+    if (!listContainer) return;
+    listContainer.querySelectorAll('.stack-row[data-conn-row]').forEach((row) => {
+      const isSelected = Boolean(activeConnID && row.dataset.connRow === activeConnID);
+      row.classList.toggle('active', isSelected);
+      const badge = row.querySelector('[data-db-active-badge]');
+      if (badge) badge.hidden = !isSelected;
+      const expBtn = row.querySelector('[data-db-exp]');
+      if (expBtn) expBtn.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+    });
+  };
 
   const loadList = async () => {
     const [drvResp, listResp] = await Promise.all([
@@ -211,7 +254,7 @@ export async function mount(el, ctx) {
           </div>
         </div>
         <div id="db-file-fields"${isSQLite ? '' : ' hidden'}>
-          <div class="field"><label for="db-fpath">SQLite</label><input class="input mono" id="db-fpath" name="file_path" value="${esc(c.file_path || '')}" placeholder="/var/lib/app/data.sqlite" /></div>
+          <div class="field"><label for="db-fpath">${esc(t('plan.driftColPath'))} (SQLite)</label><input class="input mono" id="db-fpath" name="file_path" value="${esc(c.file_path || '')}" placeholder="/var/lib/app/data.sqlite" /></div>
         </div>
         <div class="field"><label for="db-notes">${esc(t('common.summary'))}</label><input class="input" id="db-notes" name="notes" value="${esc(c.notes || '')}" /></div>
       `,
@@ -270,6 +313,7 @@ export async function mount(el, ctx) {
     });
   };
 
+  // Horizontal-scroll SQL result grid (never .responsive-table so arbitrary columns never scramble on mobile).
   const renderQueryResultHTML = (res) => {
     if (!res) return `<div class="text-xs subtle">${esc(t('dbQueryEmpty'))}</div>`;
     const cols = asArray(res.columns);
@@ -277,12 +321,36 @@ export async function mount(el, ctx) {
     if (res.raw && cols.length === 0) {
       return `<pre class="code-block">${esc(res.raw)}</pre>`;
     }
-    return `<div class="table-wrap"><table class="responsive-table">
-      <thead><tr>${cols.map((c) => `<th class="mono">${esc(c)}</th>`).join('')}</tr></thead>
+    const numericCols = cols.map((_, ci) => {
+      let seen = false;
+      for (const row of rows) {
+        const val = asArray(row)[ci];
+        if (val === null || val === undefined) continue;
+        if (!isNumericCell(val)) return false;
+        seen = true;
+      }
+      return seen;
+    });
+    const nullLabel = esc(t('dbNullValue'));
+    return `<div class="table-wrap sql-result-wrap"><table>
+      <thead><tr>${cols.map((c, ci) => `<th class="mono${numericCols[ci] ? ' num' : ''}">${esc(c)}</th>`).join('')}</tr></thead>
       <tbody>${
         rows.length === 0
           ? `<tr><td colspan="${Math.max(1, cols.length)}" class="empty-cell">${emptyState({ iconName: 'database', title: t('dbQueryEmpty') })}</td></tr>`
-          : rows.map((row) => `<tr>${asArray(row).map((v) => `<td class="mono text-xs">${esc(v)}</td>`).join('')}</tr>`).join('')
+          : rows
+              .map(
+                (row) =>
+                  `<tr>${asArray(row)
+                    .map((v, ci) => {
+                      if (v === null || v === undefined) {
+                        return `<td class="mono text-xs"><span class="null-val">${nullLabel}</span></td>`;
+                      }
+                      const numCls = numericCols[ci] || isNumericCell(v) ? ' num' : '';
+                      return `<td class="mono text-xs${numCls}">${esc(v)}</td>`;
+                    })
+                    .join('')}</tr>`
+              )
+              .join('')
       }</tbody>
     </table></div>`;
   };
@@ -297,7 +365,7 @@ export async function mount(el, ctx) {
          <button type="button" class="btn btn-sm" id="dq-exp-json">${icon('download', 12)}<span>${esc(t('db.queryExportJSON'))}</span></button>`
       : '';
     return `<div class="row gap-xs">
-      <span class="badge num">${esc(t('db.queryRowsCount', { n: count }))} · ${esc(t('db.queryDuration', { ms: res.duration_ms || 0 }))}${res.dry_run ? ' · dry-run' : ''}</span>
+      <span class="badge num">${esc(t('db.queryRowsCount', { n: count }))} · ${esc(t('db.queryDuration', { ms: res.duration_ms || 0 }))}${res.dry_run ? ` · ${esc(t('dryRunBadge'))}` : ''}</span>
       ${exportBtns}
     </div>`;
   };
@@ -337,14 +405,23 @@ export async function mount(el, ctx) {
             <tbody>${
               tables.length === 0
                 ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'files', title: t('noResults') })}</td></tr>`
-                : tables.map((tb) => `<tr><td class="col-primary mono text-xs">${esc(tb.name)}</td><td class="text-xs" data-label="${esc(t('common.type'))}">${esc(tb.engine || tb.type || '-')}</td><td class="num text-xs" data-label="${esc(t('db.colRows'))}">${esc(tb.rows ?? '-')}</td><td class="num text-xs" data-label="${esc(t('db.colSize'))}">${tb.size_bytes ? formatBytes(tb.size_bytes) : '-'}</td></tr>`).join('')
+                : tables
+                    .map(
+                      (tb) => `<tr>
+                        <td class="col-primary mono text-xs truncate" title="${esc(tb.name)}">${esc(tb.name)}</td>
+                        <td class="text-xs" data-label="${esc(t('common.type'))}">${esc(tb.engine || tb.type || '-')}</td>
+                        <td class="num text-xs nowrap" data-label="${esc(t('db.colRows'))}">${esc(tb.rows ?? '-')}</td>
+                        <td class="num text-xs nowrap" data-label="${esc(t('db.colSize'))}">${tb.size_bytes ? formatBytes(tb.size_bytes) : '-'}</td>
+                      </tr>`
+                    )
+                    .join('')
             }</tbody>
           </table></div>`
     }`;
 
   const renderDBsPaneHTML = () => `<div class="row-between">
-      <strong class="text-sm">${esc(t('dbTabDBs'))} (${dbs.length})</strong>
-      <button type="button" class="btn btn-primary btn-sm" id="db-create-btn">${icon('plus', 12)}<span>${esc(t('dbCreateDB'))}</span></button>
+      <strong class="text-sm num">${esc(t('dbTabDBs'))} (${dbs.length})</strong>
+      <button type="button" class="btn btn-sm" id="db-create-btn">${icon('plus', 12)}<span>${esc(t('dbCreateDB'))}</span></button>
     </div>
     <div class="table-wrap is-cards"><table class="responsive-table">
       <thead><tr><th>${esc(t('colName'))}</th><th>${esc(t('db.colSize'))}</th><th>${esc(t('db.colTable'))}</th><th>${esc(t('colActions'))}</th></tr></thead>
@@ -353,14 +430,14 @@ export async function mount(el, ctx) {
           ? `<tr><td colspan="4" class="empty-cell">${emptyState({ iconName: 'database', title: t('dbNoDBs') })}</td></tr>`
           : dbs
               .map(
-                (d) => `<tr>
-                  <td class="col-primary mono fw-500">${esc(d.name)}</td>
-                  <td class="num text-xs" data-label="${esc(t('db.colSize'))}">${d.size_bytes ? formatBytes(d.size_bytes) : '-'}</td>
-                  <td class="num text-xs" data-label="${esc(t('db.colTable'))}">${esc(d.tables ?? '-')}</td>
+                (d, idx) => `<tr>
+                  <td class="col-primary mono fw-500 truncate" title="${esc(d.name)}">${esc(d.name)}</td>
+                  <td class="num text-xs nowrap" data-label="${esc(t('db.colSize'))}">${d.size_bytes ? formatBytes(d.size_bytes) : '-'}</td>
+                  <td class="num text-xs nowrap" data-label="${esc(t('db.colTable'))}">${esc(d.tables ?? '-')}</td>
                   <td class="col-actions"><div class="table-actions">
                     <button type="button" class="btn btn-sm" data-db-tbl="${esc(d.name)}">${esc(t('dbTables'))}</button>
                     <button type="button" class="btn btn-sm" data-db-dump="${esc(d.name)}">${esc(t('dbDump'))}</button>
-                    <button type="button" class="btn btn-sm btn-danger" data-db-drop="${esc(d.name)}">${esc(t('dbDropDB'))}</button>
+                    <span data-db-row-more="${idx}"></span>
                   </div></td>
                 </tr>`
               )
@@ -383,7 +460,7 @@ export async function mount(el, ctx) {
       initialFocus: '#nd-name',
       bodyHTML: `
         <div class="field"><label for="nd-name">${esc(t('colName'))}</label><input class="input mono" id="nd-name" name="name" placeholder="myapp" required /></div>
-        ${isMySQL ? `<div class="field"><label for="nd-cs">utf8mb4</label><input class="input mono" id="nd-cs" name="charset" value="utf8mb4" /></div>` : ''}
+        ${isMySQL ? `<div class="field"><label for="nd-cs">${esc(t('common.optional'))} (utf8mb4)</label><input class="input mono" id="nd-cs" name="charset" value="utf8mb4" /></div>` : ''}
       `,
       onSubmit: async ({ form, setFieldError: setErr }) => {
         const nameEl = form.querySelector('#nd-name');
@@ -406,7 +483,31 @@ export async function mount(el, ctx) {
     });
   };
 
+  const dropDatabase = async (conn, dbName, busyEl) => {
+    const ok = await confirmDialog({
+      title: t('confirmDeleteTitle', { name: dbName }),
+      message: t('db.dropDBConfirm', { name: dbName }),
+      danger: true,
+      requireText: dbName,
+    });
+    if (!ok) return;
+    withBusy(busyEl, async () => {
+      try {
+        await keelAPI.dropDB(conn.id, dbName);
+        toast(t('db.dbDropped'), 'ok');
+        if (selectedDB === dbName) {
+          selectedDB = '';
+          tables = [];
+          paintTablesPane();
+        }
+        await loadDBs(conn.id);
+        paintDBsPane(conn);
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  };
+
   const bindDBsPane = (pane, conn) => {
+    destroyDBRowMenus();
     if (!pane) return;
     pane.querySelector('#db-create-btn')?.addEventListener('click', () => {
       openCreateDBModal(conn, () => paintDBsPane(conn));
@@ -414,6 +515,10 @@ export async function mount(el, ctx) {
     pane.querySelectorAll('[data-db-tbl]').forEach((b) =>
       b.addEventListener('click', () =>
         withBusy(b, async () => {
+          const tblPane = explorerContainer?.querySelector('#db-tables-pane');
+          if (tblPane) {
+            tblPane.innerHTML = `<div class="stack-v gap-sm"><div class="skel skel-sm skel-w-40"></div><div class="skel skel-sm"></div><div class="skel skel-sm"></div></div>`;
+          }
           await loadTables(conn.id, b.dataset.dbTbl);
           paintTablesPane();
         })
@@ -440,31 +545,26 @@ export async function mount(el, ctx) {
         })
       )
     );
-    pane.querySelectorAll('[data-db-drop]').forEach((b) =>
-      b.addEventListener('click', async () => {
-        const dbName = b.dataset.dbDrop;
-        const ok = await confirmDialog({
-          title: t('confirmDeleteTitle', { name: dbName }),
-          message: t('db.dropDBConfirm', { name: dbName }),
-          danger: true,
-          requireText: dbName,
-        });
-        if (!ok) return;
-        withBusy(b, async () => {
-          try {
-            await keelAPI.dropDB(conn.id, dbName);
-            toast(t('db.dbDropped'), 'ok');
-            if (selectedDB === dbName) {
-              selectedDB = '';
-              tables = [];
-              paintTablesPane();
-            }
-            await loadDBs(conn.id);
-            paintDBsPane(conn);
-          } catch (err) { toast(err.message, 'error'); }
-        });
-      })
-    );
+    dbs.forEach((d, idx) => {
+      const slot = pane.querySelector(`[data-db-row-more="${idx}"]`);
+      if (!slot) return;
+      let menuWrap = null;
+      const getTrigger = () => menuWrap?.querySelector('.overflow-trigger') || null;
+      menuWrap = createOverflowMenu(
+        [
+          {
+            icon: 'trash',
+            label: t('dbDropDB'),
+            danger: true,
+            dataset: { dbDrop: d.name },
+            onClick: () => dropDatabase(conn, d.name, getTrigger()),
+          },
+        ],
+        { label: t('common.moreActions'), align: 'right' }
+      );
+      slot.replaceWith(menuWrap);
+      dbRowMenus.push(menuWrap);
+    });
   };
 
   const paintDBsPane = (conn) => {
@@ -474,16 +574,12 @@ export async function mount(el, ctx) {
     bindDBsPane(pane, conn);
   };
 
-  const paintExplorerTab = ({ animate = false } = {}) => {
+  const paintExplorerTab = () => {
     const conn = getActiveConn();
     const panel = explorerContainer?.querySelector('#db-exp-panel');
     if (!conn || !panel) return;
-
-    explorerContainer.querySelectorAll('#db-exp-tabs .tab-btn').forEach((b) => {
-      const on = b.dataset.tab === activeTab;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
+    destroyDBRowMenus();
+    expTabsCleanup?.sync?.(activeTab);
 
     if (activeTab === 'users') {
       panel.innerHTML = `<form class="card-body stack-v" id="du-form" novalidate>
@@ -549,8 +645,8 @@ export async function mount(el, ctx) {
           <select class="select toolbar-select mono" id="dq-history" aria-label="${esc(t('db.queryHistory'))}">${renderHistoryOptionsHTML(conn.id)}</select>
           <button type="button" class="btn btn-sm btn-ghost" id="dq-hist-clear">${esc(t('common.clear'))}</button>
         </div>
-        <div class="auth-warning" id="dq-warn"${allowWrite ? '' : ' hidden'}>${icon('alertTriangle', 14)}<span>${esc(t('dbWriteWarn'))}</span></div>
-        <textarea class="textarea ta-sm mono" id="dq-sql" placeholder="${esc(conn.engine === 'redis' ? 'INFO keyspace' : t('db.queryPlaceholder'))}">${esc(queryText)}</textarea>
+        <div class="inline-alert warn" id="dq-warn" role="alert"${allowWrite ? '' : ' hidden'}>${icon('alert-triangle', 15)}<span>${esc(t('dbWriteWarn'))}</span></div>
+        <textarea class="textarea ta-sm mono" id="dq-sql" placeholder="${esc(conn.engine === 'redis' ? 'INFO keyspace' : t('db.queryPlaceholder'))}" aria-label="${esc(t('dbTabQuery'))}">${esc(queryText)}</textarea>
         <div class="row-between">
           <div class="row gap-sm">
             <button type="button" class="btn btn-primary btn-sm" id="dq-run">${icon('play', 13)}<span>${esc(t('dbRunQuery'))}</span></button>
@@ -621,35 +717,39 @@ export async function mount(el, ctx) {
       </div>`;
       bindDBsPane(panel.querySelector('#db-dbs-pane'), conn);
     }
-
-    if (animate) triggerTabEnter(panel);
   };
 
-  const paintExplorerShell = () => {
+  const paintExplorerShell = ({ loading = false } = {}) => {
+    destroyExpTabs();
+    destroyDBRowMenus();
     if (!explorerContainer) return;
     const conn = getActiveConn();
     if (!conn) {
       explorerContainer.innerHTML = '';
+      syncActiveConnectionHighlight();
       return;
     }
+    const addrText = conn.engine === 'sqlite'
+      ? conn.file_path || ''
+      : `${conn.host || '127.0.0.1'}:${conn.port || DEFAULT_PORTS[conn.engine] || ''}`;
     explorerContainer.innerHTML = `<div class="card">
       <div class="card-head">
         <div>
           <h2 class="card-title mono">${esc(conn.name)} <span class="badge info mono">${esc(conn.engine)}</span></h2>
-          <div class="card-sub mono">${esc(conn.engine === 'sqlite' ? conn.file_path || '' : `${conn.host || '127.0.0.1'}:${conn.port || DEFAULT_PORTS[conn.engine] || ''}`)}</div>
+          <div class="card-sub mono num truncate" title="${esc(addrText)}">${esc(addrText)}</div>
         </div>
         <button type="button" class="btn btn-sm btn-ghost" id="db-close-exp">${esc(t('close'))}</button>
       </div>
       ${tabsBar(
         [
-          { id: 'dbs', label: t('dbTabDBs'), icon: 'database' },
-          { id: 'users', label: t('dbTabUsers'), icon: 'users' },
-          { id: 'query', label: t('dbTabQuery'), icon: 'terminal' },
+          { id: 'dbs', label: t('dbTabDBs'), icon: 'database', panelId: 'db-exp-panel' },
+          { id: 'users', label: t('dbTabUsers'), icon: 'users', panelId: 'db-exp-panel' },
+          { id: 'query', label: t('dbTabQuery'), icon: 'terminal', panelId: 'db-exp-panel' },
         ],
         activeTab,
         'db-exp-tabs'
       )}
-      <div id="db-exp-panel"></div>
+      <div id="db-exp-panel" role="tabpanel"></div>
     </div>`;
 
     explorerContainer.querySelector('#db-close-exp')?.addEventListener('click', () => {
@@ -660,14 +760,28 @@ export async function mount(el, ctx) {
       lastQueryResult = null;
       paintExplorerShell();
     });
-    explorerContainer.querySelectorAll('#db-exp-tabs .tab-btn').forEach((b) =>
-      b.addEventListener('click', () => {
-        if (b.dataset.tab === activeTab) return;
-        activeTab = b.dataset.tab;
-        paintExplorerTab({ animate: true });
-      })
-    );
-    paintExplorerTab({ animate: false });
+
+    const tabsEl = explorerContainer.querySelector('#db-exp-tabs');
+    expTabsCleanup = wireTablist(tabsEl, (nextTab) => {
+      if (!nextTab || nextTab === activeTab) return;
+      activeTab = nextTab;
+      paintExplorerTab();
+    });
+
+    if (loading) {
+      const panel = explorerContainer.querySelector('#db-exp-panel');
+      if (panel) {
+        panel.innerHTML = `<div class="card-body stack-v">
+          <div class="skel skel-sm skel-w-40"></div>
+          <div class="skel skel-sm"></div>
+          <div class="skel skel-sm"></div>
+          <div class="skel skel-sm"></div>
+        </div>`;
+      }
+    } else {
+      paintExplorerTab();
+    }
+    syncActiveConnectionHighlight();
   };
 
   const deleteConnection = async (conn, busyTarget) => {
@@ -708,49 +822,62 @@ export async function mount(el, ctx) {
 
     const readyDrivers = DRIVER_LABELS.filter((name) => Boolean(drivers[name]));
     const missingDrivers = DRIVER_LABELS.filter((name) => !drivers[name]);
+    const allDriversReady = missingDrivers.length === 0;
     const driverChips = DRIVER_LABELS.map((name) => {
       const ok = Boolean(drivers[name]);
       return `<span class="badge${ok ? ' ok' : ''} mono" title="${esc(ok ? t('status.ready') : t('status.inactive'))}">${esc(name)}</span>`;
     }).join(' ');
-    const installHint = missingDrivers.length > 0
-      ? `<details class="text-xs subtle"><summary class="summary-btn">${esc(t('common.details'))} (${readyDrivers.length}/${DRIVER_LABELS.length})</summary><pre class="code-block mt-sm">${esc(DB_CLI_INSTALL_CMD)}</pre></details>`
-      : '';
 
-    listContainer.innerHTML = `<div class="card">
-      <div class="card-body stack-v">
-        <div class="row-between">
-          <div class="row gap-xs">${driverChips}</div>
-          ${installHint}
+    const driverStripHTML = `<div class="doctor-strip ${allDriversReady ? 'is-ok' : 'is-warn'}">
+      <div class="row-between w-full">
+        <div class="row gap-sm">
+          <span class="dot dot-inline ${allDriversReady ? 'ok' : 'warn'}"></span>
+          <span class="fw-500 text-sm">${esc(t('doctor.check_db_cli'))}</span>
+          <span class="text-xs muted num">${esc(t('doctor.readySummary', { ready: readyDrivers.length, total: DRIVER_LABELS.length }))}</span>
         </div>
-        ${
-          conns.length === 0
-            ? emptyState({ iconName: 'database', title: t('dbEmpty'), ctaLabel: t('dbAddConn'), ctaAttr: 'id="db-empty-add"' })
-            : `<div class="stack-list">${conns
-                .map(
-                  (c, idx) => `<div class="stack-row">
-                    <div class="stack-row-main">
-                      <div class="stack-icon">${icon('database', 16)}</div>
-                      <div class="stack-meta">
-                        <div class="stack-title-row">
-                          <strong class="mono">${esc(c.name)}</strong>
-                          <span class="badge info mono">${esc(c.engine)}</span>
-                          ${c.managed_stack ? `<span class="badge mono">${esc(c.managed_stack)}</span>` : ''}
-                          ${c.has_password ? `<span class="badge ok" title="${esc(t('db.connPassword'))}">${icon('lock', 11)}</span>` : ''}
-                        </div>
-                        <div class="stack-desc mono">${esc(c.engine === 'sqlite' ? c.file_path || '-' : `${c.host || '127.0.0.1'}:${c.port || ''}${c.database ? '/' + c.database : ''}`)}${c.notes ? ` · ${esc(c.notes)}` : ''}</div>
-                      </div>
-                    </div>
-                    <div class="stack-row-actions">
-                      <button type="button" class="btn btn-sm btn-primary" data-db-exp="${esc(c.id)}">${esc(t('dbExplore'))}</button>
-                      <button type="button" class="btn btn-sm" data-db-ping="${esc(c.id)}">${esc(t('dbPing'))}</button>
-                      <span data-db-menu="${idx}"></span>
-                    </div>
-                  </div>`
-                )
-                .join('')}</div>`
-        }
       </div>
+      <details class="mt-sm text-xs subtle">
+        <summary class="summary-btn">${esc(t('common.details'))}</summary>
+        <div class="stack-v mt-sm">
+          <div class="row gap-xs">${driverChips}</div>
+          ${missingDrivers.length > 0 ? `<pre class="code-block">${esc(DB_CLI_INSTALL_CMD)}</pre>` : ''}
+        </div>
+      </details>
     </div>`;
+
+    const connListHTML = conns.length === 0
+      ? `<div class="card">${emptyState({ iconName: 'database', title: t('dbEmpty'), ctaLabel: t('dbAddConn'), ctaAttr: 'id="db-empty-add"' })}</div>`
+      : `<div class="stack-list">${conns
+          .map((c, idx) => {
+            const endpoint = c.engine === 'sqlite'
+              ? c.file_path || '-'
+              : `${c.host || '127.0.0.1'}:${c.port || ''}${c.database ? '/' + c.database : ''}`;
+            const descText = `${endpoint}${c.notes ? ` · ${c.notes}` : ''}`;
+            const isSelected = Boolean(activeConnID && c.id === activeConnID);
+            return `<div class="stack-row${isSelected ? ' active' : ''}" data-conn-row="${esc(c.id)}">
+              <div class="stack-row-main">
+                <div class="stack-icon">${icon('database', 16)}</div>
+                <div class="stack-meta">
+                  <div class="stack-title-row">
+                    <strong class="mono truncate max-w-220" title="${esc(c.name)}">${esc(c.name)}</strong>
+                    <span class="badge info mono">${esc(c.engine)}</span>
+                    ${c.managed_stack ? `<span class="badge mono">${esc(c.managed_stack)}</span>` : ''}
+                    ${c.has_password ? `<span class="badge ok" title="${esc(t('db.connPassword'))}">${icon('lock', 11)}</span>` : ''}
+                    <span class="badge accent" data-db-active-badge${isSelected ? '' : ' hidden'}>${esc(t('status.active'))}</span>
+                  </div>
+                  <div class="stack-desc mono num truncate" title="${esc(descText)}">${esc(descText)}</div>
+                </div>
+              </div>
+              <div class="stack-row-actions">
+                <button type="button" class="btn btn-sm" data-db-exp="${esc(c.id)}" aria-pressed="${isSelected ? 'true' : 'false'}">${esc(t('dbExplore'))}</button>
+                <button type="button" class="btn btn-sm btn-ghost" data-db-ping="${esc(c.id)}">${esc(t('dbPing'))}</button>
+                <span data-db-menu="${idx}"></span>
+              </div>
+            </div>`;
+          })
+          .join('')}</div>`;
+
+    listContainer.innerHTML = `<div class="stack-v">${driverStripHTML}${connListHTML}</div>`;
 
     conns.forEach((c, idx) => {
       const slot = listContainer.querySelector(`[data-db-menu="${idx}"]`);
@@ -786,19 +913,37 @@ export async function mount(el, ctx) {
     listContainer.querySelectorAll('[data-db-exp]').forEach((b) =>
       b.addEventListener('click', () =>
         withBusy(b, async () => {
+          const myGen = ++exploreGen;
           activeConnID = b.dataset.dbExp;
           activeTab = 'dbs';
           selectedDB = '';
           tables = [];
           lastQueryResult = null;
+          paintExplorerShell({ loading: true });
+          explorerContainer?.scrollIntoView?.({
+            behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+            block: 'nearest',
+          });
           await loadDBs(activeConnID);
-          paintExplorerShell();
+          if (ctx.scope.signal.aborted || myGen !== exploreGen) return;
+          paintExplorerTab();
         })
       )
     );
   };
 
-  await loadList();
+  initSkelTimer = setTimeout(() => {
+    initSkelTimer = null;
+    if (!ctx.scope.signal.aborted && listContainer) {
+      listContainer.innerHTML = skeletonView('table');
+    }
+  }, 140);
+
+  try {
+    await loadList();
+  } finally {
+    clearInitSkel();
+  }
   if (ctx.scope.signal.aborted) return;
   if (activeConnID) await loadDBs(activeConnID);
   if (ctx.scope.signal.aborted) return;

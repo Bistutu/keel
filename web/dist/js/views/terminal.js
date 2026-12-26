@@ -1,7 +1,16 @@
 // View 10: Dual-Mode Terminal — Allow-listed diagnostic console + real xterm.js WebSocket PTY.
 
 import { keelAPI, terminalWSURL } from '../api.js';
-import { esc, asArray, formModal, confirmDialog, toast, withBusy, copyBtn } from '../core/dom.js';
+import {
+  esc,
+  asArray,
+  formModal,
+  confirmDialog,
+  toast,
+  withBusy,
+  copyBtn,
+  wireTablist,
+} from '../core/dom.js';
 import { renderAnsiFragment } from '../core/ansi.js';
 import { syncTabParam } from '../core/router.js';
 import { icon } from '../icons.js';
@@ -80,33 +89,46 @@ function clampResize(cols, rows) {
   return { cols: c, rows: r };
 }
 
+function readCSSVar(name, fallback) {
+  if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function' || typeof document === 'undefined') {
+    return fallback;
+  }
+  try {
+    const val = window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return val || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 function ptyTheme(themeName = '') {
   const active = themeName || (typeof document !== 'undefined' ? document.documentElement.dataset.theme : 'dark');
-  const isDark = active !== 'light';
-  if (isDark) {
-    return {
-      background: '#0c0c0f',
-      foreground: '#e4e4e7',
-      cursor: '#2dd4bf',
-      cursorAccent: '#0c0c0f',
-      selectionBackground: 'rgba(45, 212, 191, 0.28)',
-    };
-  }
+  const isLight = active === 'light';
+  const bg = readCSSVar('--term-bg', '#0c0e13');
+  const fg = readCSSVar('--term-fg', '#e5e8f0');
+  const cursor = readCSSVar('--ansi-cyan', isLight ? '#14b8a6' : '#2dd4bf');
+  const sel = readCSSVar('--selection-bg', isLight ? 'rgba(13, 107, 100, 0.28)' : 'rgba(20, 184, 166, 0.28)');
   return {
-    background: '#111827',
-    foreground: '#f3f4f6',
-    cursor: '#14b8a6',
-    cursorAccent: '#111827',
-    selectionBackground: 'rgba(20, 184, 166, 0.34)',
+    background: bg,
+    foreground: fg,
+    cursor,
+    cursorAccent: bg,
+    selectionBackground: sel,
+    black: readCSSVar('--ansi-black', '#525866'),
+    red: readCSSVar('--ansi-red', '#f87171'),
+    green: readCSSVar('--ansi-green', '#34d399'),
+    yellow: readCSSVar('--ansi-yellow', '#fbbf24'),
+    blue: readCSSVar('--ansi-blue', '#60a5fa'),
+    magenta: readCSSVar('--ansi-magenta', '#c084fc'),
+    cyan: cursor,
+    white: readCSSVar('--ansi-white', '#f1f3f7'),
+    brightBlack: readCSSVar('--term-muted', '#919bad'),
+    brightWhite: fg,
   };
 }
 
-function triggerTabEnter(node) {
-  if (!node) return;
-  node.classList.remove('view-enter');
-  void node.offsetWidth;
-  node.classList.add('view-enter');
-  node.addEventListener('animationend', () => node.classList.remove('view-enter'), { once: true });
+function ptyFontFamily() {
+  return readCSSVar('--mono', 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace');
 }
 
 export async function mount(el, ctx) {
@@ -123,6 +145,7 @@ export async function mount(el, ctx) {
   let resizeObs = null;
   let dataDisp = null;
   let renderSeq = 0;
+  let tabCtrl = null;
   const liveTerms = new Set();
   let history = [];
   try {
@@ -181,6 +204,9 @@ export async function mount(el, ctx) {
     ctx.scope.onCleanup(() => window.removeEventListener('keel:theme-change', onThemeChange));
   }
 
+  const ptyTabLabel = t('term.tabInteractive');
+  const diagTabLabel = t('term.tabDiagnostics');
+
   el.innerHTML = `
     <header class="page-header">
       <div>
@@ -192,48 +218,40 @@ export async function mount(el, ctx) {
       </div>
     </header>
     <div class="tabs-underline" role="tablist" id="term-tabs">
-      <button type="button" class="tab-btn${mode === 'pty' ? ' active' : ''}" role="tab" aria-selected="${mode === 'pty' ? 'true' : 'false'}" data-tab="pty">
-        ${icon('code', 14)}<span>${esc(t('term.tabInteractive'))}</span>
+      <button type="button" class="tab-btn${mode === 'pty' ? ' active' : ''}" id="term-tab-pty" role="tab" aria-selected="${mode === 'pty' ? 'true' : 'false'}" tabindex="${mode === 'pty' ? '0' : '-1'}" aria-controls="term-body" data-tab="pty" data-text="${esc(ptyTabLabel)}">
+        ${icon('code', 14)}<span>${esc(ptyTabLabel)}</span>
         <span class="badge ${allowShell ? 'ok' : ''}">${esc(t(allowShell ? 'common.on' : 'common.off'))}</span>
       </button>
-      <button type="button" class="tab-btn${mode === 'diag' ? ' active' : ''}" role="tab" aria-selected="${mode === 'diag' ? 'true' : 'false'}" data-tab="diag">
-        ${icon('terminal', 14)}<span>${esc(t('term.tabDiagnostics'))}</span>
+      <button type="button" class="tab-btn${mode === 'diag' ? ' active' : ''}" id="term-tab-diag" role="tab" aria-selected="${mode === 'diag' ? 'true' : 'false'}" tabindex="${mode === 'diag' ? '0' : '-1'}" aria-controls="term-body" data-tab="diag" data-text="${esc(diagTabLabel)}">
+        ${icon('terminal', 14)}<span>${esc(diagTabLabel)}</span>
       </button>
     </div>
-    <div id="term-body" class="stack-v"></div>
+    <div id="term-body" class="stack-v" role="tabpanel" aria-labelledby="term-tab-${mode}"></div>
   `;
 
-  const syncTabsUI = () => {
-    el.querySelectorAll('#term-tabs .tab-btn').forEach((b) => {
-      const active = b.dataset.tab === mode;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
-  };
-
-  const renderTab = ({ animate = false } = {}) => {
+  const renderTab = () => {
     const seq = ++renderSeq;
     disposePTY();
-    syncTabsUI();
+    tabCtrl?.sync(mode);
     const body = el.querySelector('#term-body');
     if (!body) return;
-    if (animate) triggerTabEnter(body);
+    body.setAttribute('aria-labelledby', `term-tab-${mode}`);
     if (mode === 'pty') renderPTY(body, seq);
-    else renderDiag(body, seq);
+    else void renderDiag(body, seq);
   };
 
-  el.querySelectorAll('#term-tabs .tab-btn').forEach((b) =>
-    b.addEventListener('click', () => {
-      if (b.dataset.tab === mode) return;
-      mode = b.dataset.tab;
+  tabCtrl = wireTablist(
+    el.querySelector('#term-tabs'),
+    (nextMode) => {
+      if (!nextMode || nextMode === mode) return;
+      mode = nextMode === 'pty' ? 'pty' : 'diag';
       syncTabParam(mode);
-      renderTab({ animate: true });
-    })
+      renderTab();
+    },
+    { scope: ctx.scope }
   );
 
   const renderDiag = async (body, seq) => {
-    const snippets = asArray(await keelAPI.terminalSnippets(ctx.scope.signal).catch(() => []));
-    if (ctx.scope.signal.aborted || seq !== renderSeq) return;
     body.innerHTML = `
       <div class="card">
         <div class="card-head">
@@ -245,20 +263,9 @@ export async function mount(el, ctx) {
         </div>
         <div class="card-body stack-v">
           <div class="row">
-            ${QUICK_CMDS.map((c) => `<button type="button" class="btn btn-sm" data-quick="${esc(c)}">${esc(c)}</button>`).join('')}
+            ${QUICK_CMDS.map((c) => `<button type="button" class="chip mono" data-quick="${esc(c)}">${esc(c)}</button>`).join('')}
           </div>
-          ${
-            snippets.length > 0
-              ? `<div class="row">
-                  <span class="text-xs subtle">${esc(t('termSnippetsTitle'))}:</span>
-                  ${snippets
-                    .map(
-                      (sn) => `<span class="badge"><button type="button" class="crumb-btn" data-snp-cmd="${esc(sn.command)}" title="${esc(sn.command)}">${esc(sn.name)}</button><button type="button" class="crumb-btn" data-snp-del="${esc(sn.id)}" aria-label="${esc(t('delete'))}">×</button></span>`
-                    )
-                    .join('')}
-                </div>`
-              : ''
-          }
+          <div class="row" id="diag-snippets" hidden></div>
           <div class="term-bar">
             <input class="input mono term-input" id="diag-cmd" placeholder="${esc(t('term.diagPlaceholder'))}" autocomplete="off" />
             <button type="button" class="btn btn-primary" id="diag-run">${esc(t('terminalRun'))}</button>
@@ -270,6 +277,35 @@ export async function mount(el, ctx) {
 
     const out = body.querySelector('#diag-out');
     const inp = body.querySelector('#diag-cmd');
+    const snippetsEl = body.querySelector('#diag-snippets');
+
+    const paintSnippets = (list) => {
+      if (!snippetsEl) return;
+      const items = asArray(list);
+      if (items.length === 0) {
+        snippetsEl.hidden = true;
+        snippetsEl.replaceChildren();
+        return;
+      }
+      snippetsEl.hidden = false;
+      snippetsEl.innerHTML = `
+        <span class="text-xs subtle">${esc(t('termSnippetsTitle'))}:</span>
+        ${items
+          .map(
+            (sn) => `<span class="action-group">
+              <button type="button" class="chip" data-snp-cmd="${esc(sn.command)}" title="${esc(sn.command)}">${esc(sn.name)}</button>
+              <button type="button" class="btn btn-ghost btn-icon sm" data-snp-del="${esc(sn.id)}" aria-label="${esc(t('delete'))}" title="${esc(t('delete'))}">${icon('x', 12)}</button>
+            </span>`
+          )
+          .join('')}
+      `;
+    };
+
+    const refreshSnippets = async () => {
+      const next = asArray(await keelAPI.terminalSnippets(ctx.scope.signal).catch(() => []));
+      if (ctx.scope.signal.aborted || seq !== renderSeq) return;
+      paintSnippets(next);
+    };
 
     const run = async (cmd, btn) => {
       const trimmed = String(cmd || '').trim();
@@ -299,14 +335,15 @@ export async function mount(el, ctx) {
         run(b.dataset.quick, b);
       })
     );
-    body.querySelectorAll('[data-snp-cmd]').forEach((b) =>
-      b.addEventListener('click', () => {
-        inp.value = b.dataset.snpCmd;
+    snippetsEl?.addEventListener('click', async (e) => {
+      const cmdBtn = e.target.closest?.('[data-snp-cmd]');
+      if (cmdBtn) {
+        inp.value = cmdBtn.dataset.snpCmd;
         inp.focus();
-      })
-    );
-    body.querySelectorAll('[data-snp-del]').forEach((b) =>
-      b.addEventListener('click', async () => {
+        return;
+      }
+      const delBtn = e.target.closest?.('[data-snp-del]');
+      if (delBtn) {
         const ok = await confirmDialog({
           title: t('delete'),
           message: t('confirmDeleteIrreversible'),
@@ -314,14 +351,14 @@ export async function mount(el, ctx) {
         });
         if (!ok) return;
         try {
-          await keelAPI.deleteTerminalSnippet(b.dataset.snpDel);
+          await keelAPI.deleteTerminalSnippet(delBtn.dataset.snpDel);
           toast(t('term.snippetDeleted'), 'ok');
-          renderDiag(body, seq);
+          await refreshSnippets();
         } catch (err) {
           toast(err.message, 'error');
         }
-      })
-    );
+      }
+    });
     body.querySelector('#snp-add')?.addEventListener('click', () => {
       formModal({
         title: t('termSnippetAdd'),
@@ -349,7 +386,7 @@ export async function mount(el, ctx) {
           }
           await keelAPI.saveTerminalSnippet({ name, command });
           toast(t('term.snippetSaved'), 'ok');
-          renderDiag(body, seq);
+          await refreshSnippets();
         },
       });
     });
@@ -368,6 +405,8 @@ export async function mount(el, ctx) {
         inp.value = history[histIdx] || '';
       }
     });
+
+    await refreshSnippets();
   };
 
   const renderPTY = (body, seq) => {
@@ -400,13 +439,22 @@ export async function mount(el, ctx) {
       body.querySelector('#go-diag')?.addEventListener('click', () => {
         mode = 'diag';
         syncTabParam('diag');
-        renderTab({ animate: true });
+        renderTab();
       });
       return;
     }
 
     if (!hasXtermReady()) {
-      body.innerHTML = `<div class="card"><div class="card-body"><div class="subtle text-sm">${esc(t('loading'))}</div></div></div>`;
+      body.innerHTML = `
+        <div class="card">
+          <div class="card-head">
+            <span class="badge warn">${esc(t('term.connecting'))}</span>
+          </div>
+          <div class="card-body stack-v">
+            <div class="term-xterm-wrap"><div class="diff-empty">${esc(t('loading'))}</div></div>
+          </div>
+        </div>
+      `;
       void ensureXtermLoaded().then((ok) => {
         if (ctx.scope.signal.aborted || mode !== 'pty' || seq !== renderSeq) return;
         mountPTY(body, ok, seq);
@@ -423,12 +471,12 @@ export async function mount(el, ctx) {
           <div class="card-head">
             <div class="row">
               <span class="badge warn" id="pty-state">${esc(t('term.connecting'))}</span>
-              <span class="text-xs subtle mono" id="pty-dims"></span>
+              <span class="text-xs subtle mono num" id="pty-dims"></span>
             </div>
             <div class="action-group">
-              <button type="button" class="btn btn-sm" id="pty-clear">${esc(t('term.clearBtn'))}</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="pty-clear">${esc(t('term.clearBtn'))}</button>
               <button type="button" class="btn btn-sm danger-soft-btn" id="pty-disconnect">${esc(t('term.disconnectBtn'))}</button>
-              <button type="button" class="btn btn-sm btn-primary" id="pty-reconnect">${icon('refresh', 13)}<span>${esc(t('term.connectBtn'))}</span></button>
+              <button type="button" class="btn btn-sm btn-primary" id="pty-reconnect" hidden>${icon('refresh', 13)}<span>${esc(t('term.connectBtn'))}</span></button>
             </div>
           </div>
           <div class="card-body stack-v">
@@ -441,10 +489,15 @@ export async function mount(el, ctx) {
       const stEl = body.querySelector('#pty-state');
       const dimsEl = body.querySelector('#pty-dims');
       const container = body.querySelector('#pty-xterm');
+      const disconnectBtn = body.querySelector('#pty-disconnect');
+      const reconnectBtn = body.querySelector('#pty-reconnect');
 
       const setStatus = (labelKey, kind) => {
         stEl.textContent = t(labelKey);
         stEl.className = `badge ${kind}`;
+        const isActive = kind === 'ok' || kind === 'warn';
+        if (disconnectBtn) disconnectBtn.hidden = !isActive;
+        if (reconnectBtn) reconnectBtn.hidden = isActive;
       };
 
       const sendResize = () => {
@@ -465,6 +518,7 @@ export async function mount(el, ctx) {
           cursorBlink: true,
           convertEol: false,
           fontSize: 13,
+          fontFamily: ptyFontFamily(),
           theme: ptyTheme(),
         });
         term = inst;
@@ -535,13 +589,13 @@ export async function mount(el, ctx) {
       // Keep terminal focus inside .term-xterm-wrap so app.js Ctrl+K guard protects shell shortcuts.
       container?.addEventListener('click', () => { term?.focus(); });
       body.querySelector('#pty-clear')?.addEventListener('click', () => { term?.clear(); term?.focus(); });
-      body.querySelector('#pty-disconnect')?.addEventListener('click', () => {
+      disconnectBtn?.addEventListener('click', () => {
         if (ws) {
           try { ws.close(); } catch { /* ignore */ }
         }
         setStatus('term.disconnected', 'danger');
       });
-      body.querySelector('#pty-reconnect')?.addEventListener('click', connectXterm);
+      reconnectBtn?.addEventListener('click', connectXterm);
       connectXterm();
       return;
     }
@@ -551,7 +605,10 @@ export async function mount(el, ctx) {
       <div class="card">
         <div class="card-head">
           <span class="badge warn" id="pty-state">${esc(t('term.connecting'))}</span>
-          <button type="button" class="btn btn-sm" id="pty-reconnect">${icon('refresh', 13)}<span>${esc(t('term.connectBtn'))}</span></button>
+          <div class="action-group">
+            <button type="button" class="btn btn-sm danger-soft-btn" id="pty-disconnect">${esc(t('term.disconnectBtn'))}</button>
+            <button type="button" class="btn btn-sm btn-primary" id="pty-reconnect" hidden>${icon('refresh', 13)}<span>${esc(t('term.connectBtn'))}</span></button>
+          </div>
         </div>
         <div class="card-body stack-v">
           <pre class="log-view log-min" id="pty-out"></pre>
@@ -566,20 +623,28 @@ export async function mount(el, ctx) {
     const out = body.querySelector('#pty-out');
     const st = body.querySelector('#pty-state');
     const inp = body.querySelector('#pty-in');
+    const disconnectBtn = body.querySelector('#pty-disconnect');
+    const reconnectBtn = body.querySelector('#pty-reconnect');
+
+    const setFallbackState = (labelKey, kind) => {
+      st.textContent = t(labelKey);
+      st.className = `badge ${kind}`;
+      const isActive = kind === 'ok' || kind === 'warn';
+      if (disconnectBtn) disconnectBtn.hidden = !isActive;
+      if (reconnectBtn) reconnectBtn.hidden = isActive;
+    };
 
     const connectFallback = () => {
       if (ctx.scope.signal.aborted || seq !== renderSeq) return;
       disposePTY();
       out.textContent = '';
-      st.textContent = t('term.connecting');
-      st.className = 'badge warn';
+      setFallbackState('term.connecting', 'warn');
       const sock = new WebSocket(terminalWSURL());
       ws = sock;
       sock.binaryType = 'arraybuffer';
       sock.onopen = () => {
         if (ctx.scope.signal.aborted || ws !== sock) return;
-        st.textContent = t('term.connected');
-        st.className = 'badge ok';
+        setFallbackState('term.connected', 'ok');
       };
       sock.onmessage = (ev) => {
         if (ctx.scope.signal.aborted || ws !== sock) return;
@@ -589,13 +654,11 @@ export async function mount(el, ctx) {
       };
       sock.onclose = () => {
         if (ctx.scope.signal.aborted || ws !== sock) return;
-        st.textContent = t('term.closed');
-        st.className = 'badge danger';
+        setFallbackState('term.closed', 'danger');
       };
       sock.onerror = () => {
         if (ctx.scope.signal.aborted || ws !== sock) return;
-        st.textContent = t('term.disconnected');
-        st.className = 'badge danger';
+        setFallbackState('term.disconnected', 'danger');
       };
     };
 
@@ -605,10 +668,16 @@ export async function mount(el, ctx) {
       inp.value = '';
     };
     body.querySelector('#pty-send')?.addEventListener('click', sendLine);
-    body.querySelector('#pty-reconnect')?.addEventListener('click', connectFallback);
+    disconnectBtn?.addEventListener('click', () => {
+      if (ws) {
+        try { ws.close(); } catch { /* ignore */ }
+      }
+      setFallbackState('term.disconnected', 'danger');
+    });
+    reconnectBtn?.addEventListener('click', connectFallback);
     inp?.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendLine(); });
     connectFallback();
   };
 
-  renderTab({ animate: false });
+  renderTab();
 }
