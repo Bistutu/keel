@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#fbfcfd" />
   <title>Keel — Server control without lock-in</title>
   <meta name="description" content="Open-source server control plane shipped as a single binary. Manage websites, HTTPS certificates, Docker Compose, databases, cron jobs, SSH, and firewall rules as plain files on disk with reviewable AI/MCP proposals." />
-  <meta name="theme-color" content="#fbfcfd" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)" />
   <link rel="canonical" href="https://bistutu.github.io/keel/" />
   <meta property="og:type" content="website" />
   <meta property="og:title" content="Keel — Server control without lock-in" />
@@ -23,9 +23,11 @@
       try {
         var t = localStorage.getItem('keel-site-theme');
         if (t !== 'light' && t !== 'dark') {
-          t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
         }
         document.documentElement.dataset.theme = t;
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute('content', t === 'dark' ? '#0b0d10' : '#fbfcfd');
         var l = localStorage.getItem('keel-site-lang');
         if (l === 'zh' || (!l && (navigator.language || '').toLowerCase().indexOf('zh') === 0)) {
           document.documentElement.lang = 'zh-CN';
@@ -82,7 +84,7 @@
 
   <!-- Mobile Navigation Drawer -->
   <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop"></div>
-  <aside class="mobile-drawer" id="mobile-drawer" aria-hidden="true" aria-label="Mobile navigation">
+  <aside class="mobile-drawer" id="mobile-drawer" aria-hidden="true" inert aria-label="Mobile navigation">
     <div class="mobile-drawer-head">
       <a class="brand" href="#top">
         <img src="./assets/logo.svg" width="24" height="24" alt="Keel logo" />
@@ -167,17 +169,16 @@
         <!-- Interactive Showcase (all 6 screenshots) -->
         <div id="showcase" class="showcase-wrap">
           <div class="showcase-tabs" role="tablist" data-i18n-aria="showcase.tabsAria" aria-label="Keel interface screenshots">
-            <button class="showcase-tab" type="button" role="tab" data-slide="0" aria-selected="true" data-i18n="showcase.items.acme.label">Sites &amp; HTTPS</button>
-            <button class="showcase-tab" type="button" role="tab" data-slide="1" aria-selected="false" tabindex="-1" data-i18n="showcase.items.overview.label">Overview</button>
-            <button class="showcase-tab" type="button" role="tab" data-slide="2" aria-selected="false" tabindex="-1" data-i18n="showcase.items.drift.label">Drift &amp; Rollback</button>
-            <button class="showcase-tab" type="button" role="tab" data-slide="3" aria-selected="false" tabindex="-1" data-i18n="showcase.items.apps.label">App Catalog</button>
-            <button class="showcase-tab" type="button" role="tab" data-slide="4" aria-selected="false" tabindex="-1" data-i18n="showcase.items.plans.label">AI Proposals</button>
-            <button class="showcase-tab" type="button" role="tab" data-slide="5" aria-selected="false" tabindex="-1" data-i18n="showcase.items.mobile.label">Mobile</button>
+            <button class="showcase-tab" id="showcase-tab-0" type="button" role="tab" data-slide="0" aria-selected="true" aria-controls="showcase-panel" data-i18n="showcase.items.acme.label">Sites &amp; HTTPS</button>
+            <button class="showcase-tab" id="showcase-tab-1" type="button" role="tab" data-slide="1" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-i18n="showcase.items.overview.label">Overview</button>
+            <button class="showcase-tab" id="showcase-tab-2" type="button" role="tab" data-slide="2" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-i18n="showcase.items.drift.label">Drift &amp; Rollback</button>
+            <button class="showcase-tab" id="showcase-tab-3" type="button" role="tab" data-slide="3" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-i18n="showcase.items.apps.label">App Catalog</button>
+            <button class="showcase-tab" id="showcase-tab-4" type="button" role="tab" data-slide="4" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-i18n="showcase.items.plans.label">AI Proposals</button>
+            <button class="showcase-tab" id="showcase-tab-5" type="button" role="tab" data-slide="5" aria-selected="false" aria-controls="showcase-panel" tabindex="-1" data-i18n="showcase.items.mobile.label">Mobile</button>
           </div>
 
-          <figure class="showcase-frame">
+          <figure class="showcase-frame" id="showcase-panel" role="tabpanel" aria-labelledby="showcase-tab-0">
             <div class="showcase-chrome">
-              <div class="showcase-dots" aria-hidden="true"><span></span><span></span><span></span></div>
               <div class="showcase-url" id="showcase-url">keel.local/#/sites · acme</div>
               <button class="showcase-zoom-btn" id="showcase-zoom-btn" type="button" data-i18n-aria="showcase.zoomAria" aria-label="Open screenshot in lightbox">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -338,7 +339,7 @@
             </div>
             <h3 data-i18n="features.items.sites.title">Websites, Reverse Proxy &amp; HTTPS</h3>
             <p data-i18n="features.items.sites.desc">Real Caddy and Nginx drivers with multi-upstream load balancing, redirects, IP allow/deny rules, basic auth, gzip, rate limiting, access log analytics, and Let's Encrypt v2 automation (HTTP-01 &amp; DNS-01 with Cloudflare).</p>
-            <a class="feature-link" href="docs.html#configuration" data-i18n="features.readGuide">Read guide →</a>
+            <a class="feature-link" href="docs.html#configuration"><span data-i18n="features.readGuide">Read guide</span><span class="link-arrow" aria-hidden="true">→</span></a>
           </article>
 
           <article class="feature-card" data-category="infra">
@@ -350,7 +351,7 @@
             </div>
             <h3 data-i18n="features.items.apps.title">Containers, App Catalog &amp; Databases</h3>
             <p data-i18n="features.items.apps.desc">Manage Docker Compose stacks, networks, volumes, and images. Convert docker run commands to Compose, deploy 24 offline bilingual templates, and inspect MySQL, MariaDB, PostgreSQL, Redis, and SQLite with a read-only default workbench and gzip dumps.</p>
-            <a class="feature-link" href="docs.html#getting-started" data-i18n="features.readGuide">Read guide →</a>
+            <a class="feature-link" href="docs.html#getting-started"><span data-i18n="features.readGuide">Read guide</span><span class="link-arrow" aria-hidden="true">→</span></a>
           </article>
 
           <article class="feature-card" data-category="safety">
@@ -362,7 +363,7 @@
             </div>
             <h3 data-i18n="features.items.security.title">SSH, Fail2ban &amp; Firewall Guardrails</h3>
             <p data-i18n="features.items.security.desc">Edit sshd_config with backup and sshd -t validation, manage authorized_keys, inspect active sessions and Fail2ban bans, edit /etc/hosts, and apply nftables/ufw/iptables rules with protected ports and 60s Deadman rollback.</p>
-            <a class="feature-link" href="docs.html#security" data-i18n="features.readGuide">Read guide →</a>
+            <a class="feature-link" href="docs.html#security"><span data-i18n="features.readGuide">Read guide</span><span class="link-arrow" aria-hidden="true">→</span></a>
           </article>
 
           <article class="feature-card" data-category="safety">
@@ -373,7 +374,7 @@
             </div>
             <h3 data-i18n="features.items.files.title">Files, Terminal &amp; Encrypted Backups</h3>
             <p data-i18n="features.items.files.desc">Batch file operations with .keel-trash soft delete, safe archive extraction, and SSRF-guarded URL downloads. Opt-in web terminal with saved snippets, plus streaming AES-256-GCM (KEELENC2) backups with integrity checks and restore previews.</p>
-            <a class="feature-link" href="docs.html#operations" data-i18n="features.readGuide">Read guide →</a>
+            <a class="feature-link" href="docs.html#operations"><span data-i18n="features.readGuide">Read guide</span><span class="link-arrow" aria-hidden="true">→</span></a>
           </article>
 
           <article class="feature-card" data-category="ai">
@@ -384,7 +385,7 @@
             </div>
             <h3 data-i18n="features.items.ops.title">Monitoring, Cron &amp; Alerts</h3>
             <p data-i18n="features.items.ops.desc">Track CPU, memory, disk, network, processes, and OS updates (apt/dnf/apk). Inspect live TLS expiry, schedule 6 cron task types (shell, site/DB backups, URL check, log cleanup, SSL renewal), and alert via Webhook, Slack, Discord, or Telegram.</p>
-            <a class="feature-link" href="docs.html#operations" data-i18n="features.readGuide">Read guide →</a>
+            <a class="feature-link" href="docs.html#operations"><span data-i18n="features.readGuide">Read guide</span><span class="link-arrow" aria-hidden="true">→</span></a>
           </article>
 
           <article class="feature-card" data-category="ai">
@@ -395,7 +396,7 @@
             </div>
             <h3 data-i18n="features.items.mcp.title">AI Proposals &amp; Scoped MCP Access</h3>
             <p data-i18n="features.items.mcp.desc">Connect Claude Code, Cursor, Codex, or Antigravity over stdio or HTTP. Give agents read-only visibility or propose_only access to draft diffs and multi-step change plans with 24h TTL and LIFO rollback—never blind root shell execution.</p>
-            <a class="feature-link" href="docs.html#mcp" data-i18n="features.readGuide">Read guide →</a>
+            <a class="feature-link" href="docs.html#mcp"><span data-i18n="features.readGuide">Read guide</span><span class="link-arrow" aria-hidden="true">→</span></a>
           </article>
         </div>
       </div>
@@ -443,14 +444,14 @@
           <div class="code-card">
             <div class="code-head">
               <div class="code-tabs" role="tablist" data-i18n-aria="quickstart.tabsAria" aria-label="Installation methods">
-                <button class="code-tab" type="button" role="tab" data-qs-tab="script" aria-selected="true" data-i18n="quickstart.tabs.script">Install Script</button>
-                <button class="code-tab" type="button" role="tab" data-qs-tab="source" aria-selected="false" tabindex="-1" data-i18n="quickstart.tabs.source">Build from Source</button>
-                <button class="code-tab" type="button" role="tab" data-qs-tab="docker" aria-selected="false" tabindex="-1" data-i18n="quickstart.tabs.docker">Docker Compose</button>
-                <button class="code-tab" type="button" role="tab" data-qs-tab="systemd" aria-selected="false" tabindex="-1" data-i18n="quickstart.tabs.systemd">Systemd</button>
+                <button class="code-tab" id="qs-tab-script" type="button" role="tab" data-qs-tab="script" aria-selected="true" aria-controls="qs-panel" data-i18n="quickstart.tabs.script">Install Script</button>
+                <button class="code-tab" id="qs-tab-source" type="button" role="tab" data-qs-tab="source" aria-selected="false" aria-controls="qs-panel" tabindex="-1" data-i18n="quickstart.tabs.source">Build from Source</button>
+                <button class="code-tab" id="qs-tab-docker" type="button" role="tab" data-qs-tab="docker" aria-selected="false" aria-controls="qs-panel" tabindex="-1" data-i18n="quickstart.tabs.docker">Docker Compose</button>
+                <button class="code-tab" id="qs-tab-systemd" type="button" role="tab" data-qs-tab="systemd" aria-selected="false" aria-controls="qs-panel" tabindex="-1" data-i18n="quickstart.tabs.systemd">Systemd</button>
               </div>
               <button class="btn-sm" id="qs-copy-btn" type="button" data-i18n="quickstart.copy">Copy</button>
             </div>
-            <div class="code-body">
+            <div class="code-body" id="qs-panel" role="tabpanel" aria-labelledby="qs-tab-script">
               <span class="sr-only" id="qs-title">install.sh</span>
               <pre><code id="qs-code"></code></pre>
             </div>
@@ -513,15 +514,15 @@
             <div class="code-card">
               <div class="code-head">
                 <div class="code-tabs" role="tablist" data-i18n-aria="mcp.clientsAria" aria-label="MCP client configuration">
-                  <button class="code-tab" type="button" role="tab" data-mcp-client="claude" aria-selected="true">Claude Code</button>
-                  <button class="code-tab" type="button" role="tab" data-mcp-client="cursor" aria-selected="false" tabindex="-1">Cursor</button>
-                  <button class="code-tab" type="button" role="tab" data-mcp-client="codex" aria-selected="false" tabindex="-1">Codex</button>
-                  <button class="code-tab" type="button" role="tab" data-mcp-client="antigravity" aria-selected="false" tabindex="-1">Antigravity</button>
-                  <button class="code-tab" type="button" role="tab" data-mcp-client="http" aria-selected="false" tabindex="-1">HTTP</button>
+                  <button class="code-tab" id="mcp-tab-claude" type="button" role="tab" data-mcp-client="claude" aria-selected="true" aria-controls="mcp-panel">Claude Code</button>
+                  <button class="code-tab" id="mcp-tab-cursor" type="button" role="tab" data-mcp-client="cursor" aria-selected="false" aria-controls="mcp-panel" tabindex="-1">Cursor</button>
+                  <button class="code-tab" id="mcp-tab-codex" type="button" role="tab" data-mcp-client="codex" aria-selected="false" aria-controls="mcp-panel" tabindex="-1">Codex</button>
+                  <button class="code-tab" id="mcp-tab-antigravity" type="button" role="tab" data-mcp-client="antigravity" aria-selected="false" aria-controls="mcp-panel" tabindex="-1">Antigravity</button>
+                  <button class="code-tab" id="mcp-tab-http" type="button" role="tab" data-mcp-client="http" aria-selected="false" aria-controls="mcp-panel" tabindex="-1">HTTP</button>
                 </div>
                 <button class="btn-sm" id="mcp-copy-btn" type="button" data-copy-context="mcp" data-i18n="mcp.copy">Copy</button>
               </div>
-              <div class="code-body">
+              <div class="code-body" id="mcp-panel" role="tabpanel" aria-labelledby="mcp-tab-claude">
                 <span class="sr-only" id="mcp-title">Terminal (Claude Code)</span>
                 <pre><code id="mcp-code"></code></pre>
               </div>
@@ -649,7 +650,7 @@
   </footer>
 
   <!-- Lightbox Modal -->
-  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-labelledby="lightbox-caption" hidden>
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="lightbox-caption" hidden>
     <div class="lightbox-backdrop" id="lightbox-backdrop"></div>
     <div class="lightbox-dialog">
       <div class="lightbox-stage">

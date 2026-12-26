@@ -1,6 +1,6 @@
-// View 12: Cron Schedules, Backups & Revisions — de-boxed header + underline tabs, truthful task types,
-// structured backup policies form, passphrase status, full S3 round-trip DR (auto-upload/download/restore/delete),
-// and authenticated downloads via apiDownload.
+// View 12: Cron Schedules, Backups & Revisions — de-boxed header + underline tabs with wireTablist,
+// P0 error/loading guards, truthful task types, structured backup policies, passphrase preservation,
+// split S3 config/objects cards with in-place save, and consolidated overflow menus.
 
 import { api, apiDownload, keelAPI } from '../api.js';
 import {
@@ -15,26 +15,19 @@ import {
   formatTime,
   cronHumanize,
   badgeForStatus,
-  prefersReducedMotion,
+  wireTablist,
 } from '../core/dom.js';
 import { syncTabParam } from '../core/router.js';
 import { renderDiff, bindDiffControls } from '../core/diff.js';
 import { icon } from '../icons.js';
-import { cardHead, emptyState, createOverflowMenu } from '../core/widgets.js';
-
-function playTabEnter(node) {
-  if (!node || prefersReducedMotion()) return;
-  node.classList.remove('view-enter');
-  void node.offsetWidth;
-  node.classList.add('view-enter');
-  node.addEventListener('animationend', () => node.classList.remove('view-enter'), { once: true });
-}
+import { cardHead, emptyState, errorCard, skeletonView, createOverflowMenu } from '../core/widgets.js';
 
 export async function mount(el, ctx) {
   const t = ctx.t;
   const validTabs = ['cron', 'backups', 'revisions'];
   let tab = validTabs.includes(ctx.route.params?.tab) ? ctx.route.params.tab : 'cron';
   let tabGen = 0;
+  let skelTimer = null;
 
   const tabDefs = [
     { id: 'cron', label: t('tabCron'), icon: 'automation' },
@@ -42,7 +35,7 @@ export async function mount(el, ctx) {
     { id: 'revisions', label: t('tabRevisions'), icon: 'gitBranch' },
   ];
 
-  el.innerHTML = `
+  el.innerHTML = `<div class="stack-v">
     <header class="page-header">
       <div>
         <h1 class="page-title">${esc(t('nav_automation'))}</h1>
@@ -51,10 +44,15 @@ export async function mount(el, ctx) {
       <div class="page-actions" id="auto-header-actions"></div>
     </header>
     <div class="tabs-underline" id="auto-tabs" role="tablist">
-      ${tabDefs.map((d) => `<button type="button" class="tab-btn${d.id === tab ? ' active' : ''}" data-tab="${esc(d.id)}" role="tab" aria-selected="${d.id === tab ? 'true' : 'false'}">${icon(d.icon, 14)}<span>${esc(d.label)}</span></button>`).join('')}
+      ${tabDefs
+        .map((d) => {
+          const on = d.id === tab;
+          return `<button type="button" class="tab-btn${on ? ' active' : ''}" data-tab="${esc(d.id)}" data-text="${esc(d.label)}" role="tab" aria-selected="${on ? 'true' : 'false'}" tabindex="${on ? '0' : '-1'}" aria-controls="auto-body">${icon(d.icon, 14)}<span>${esc(d.label)}</span></button>`;
+        })
+        .join('')}
     </div>
-    <div id="auto-body"></div>
-  `;
+    <div id="auto-body" role="tabpanel"></div>
+  </div>`;
 
   const headerActions = el.querySelector('#auto-header-actions');
   const tabsEl = el.querySelector('#auto-tabs');
@@ -68,18 +66,11 @@ export async function mount(el, ctx) {
     else if (btn.id === 'bk-run-hdr') headerHandlers.runBackup?.(btn);
   });
 
-  const syncHeaderAndTabs = () => {
-    tabsEl?.querySelectorAll('.tab-btn').forEach((b) => {
-      const on = b.dataset.tab === tab;
-      b.classList.toggle('active', on);
-      b.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
-    if (!headerActions) return;
-    headerActions.innerHTML = tab === 'cron'
-      ? `<button type="button" class="btn btn-primary btn-sm" id="cr-new-hdr">${icon('plus', 13)}<span>${esc(t('common.create'))}</span></button>`
-      : tab === 'backups'
-        ? `<button type="button" class="btn btn-primary btn-sm" id="bk-run-hdr">${icon('play', 13)}<span>${esc(t('runNow'))}</span></button>`
-        : '';
+  const clearSkelTimer = () => {
+    if (skelTimer !== null) {
+      clearTimeout(skelTimer);
+      skelTimer = null;
+    }
   };
 
   let activeMenus = [];
@@ -91,35 +82,71 @@ export async function mount(el, ctx) {
     activeMenus.push(m);
     return m;
   };
-  ctx.scope.onCleanup(clearMenus);
+  ctx.scope.onCleanup(() => {
+    clearSkelTimer();
+    clearMenus();
+  });
 
-  const renderTab = async ({ animate = false } = {}) => {
+  let tabsCtrl = null;
+  const syncHeaderAndTabs = () => {
+    tabsCtrl?.sync?.(tab);
+    if (!headerActions) return;
+    headerActions.innerHTML = tab === 'cron'
+      ? `<button type="button" class="btn btn-primary btn-sm" id="cr-new-hdr">${icon('plus', 13)}<span>${esc(t('commonNewCron'))}</span></button>`
+      : tab === 'backups'
+        ? `<button type="button" class="btn btn-primary btn-sm" id="bk-run-hdr">${icon('play', 13)}<span>${esc(t('runNow'))}</span></button>`
+        : '';
+  };
+
+  const renderTab = async () => {
     const myGen = ++tabGen;
     const isStale = () => myGen !== tabGen || ctx.scope.signal.aborted;
+    clearSkelTimer();
     clearMenus();
     headerHandlers.newCron = null;
     headerHandlers.runBackup = null;
     syncHeaderAndTabs();
 
-    const reload = () => renderTab({ animate: false });
-    if (tab === 'backups') await renderBackups(body, ctx, reload, headerHandlers, isStale, trackMenu);
-    else if (tab === 'revisions') await renderRevisions(body, ctx, reload, isStale);
-    else await renderCron(body, ctx, reload, headerHandlers, isStale, trackMenu);
+    skelTimer = setTimeout(() => {
+      skelTimer = null;
+      if (!isStale() && body) {
+        body.innerHTML = skeletonView('table');
+      }
+    }, 140);
 
-    if (!isStale() && animate) playTabEnter(body);
+    const reload = () => renderTab();
+    try {
+      if (tab === 'backups') await renderBackups(body, ctx, reload, headerHandlers, isStale, trackMenu);
+      else if (tab === 'revisions') await renderRevisions(body, ctx, reload, isStale);
+      else await renderCron(body, ctx, reload, headerHandlers, isStale, trackMenu);
+    } catch (err) {
+      if (isStale() || err?.name === 'AbortError') return;
+      if (body) {
+        body.innerHTML = errorCard({
+          message: err?.message || t('common.error'),
+          code: err?.code || 'ERROR',
+          retryLabel: t('common.retry'),
+        });
+        body.querySelector('[data-retry-view]')?.addEventListener('click', () => renderTab());
+      }
+    } finally {
+      clearSkelTimer();
+    }
   };
 
-  tabsEl?.addEventListener('click', (e) => {
-    const btn = e.target.closest('.tab-btn[data-tab]');
-    if (!btn) return;
-    const nextTab = validTabs.includes(btn.dataset.tab) ? btn.dataset.tab : 'cron';
-    if (nextTab === tab) return;
-    tab = nextTab;
-    syncTabParam(tab);
-    renderTab({ animate: true });
-  });
+  tabsCtrl = wireTablist(
+    tabsEl,
+    (nextTabId) => {
+      const nextTab = validTabs.includes(nextTabId) ? nextTabId : 'cron';
+      if (nextTab === tab) return;
+      tab = nextTab;
+      syncTabParam(tab);
+      renderTab();
+    },
+    { scope: ctx.scope }
+  );
 
-  await renderTab({ animate: false });
+  await renderTab();
 }
 
 // Keep legacy canonical array exported for web/tests/ui-helpers.test.mjs contract check.
@@ -258,7 +285,7 @@ async function renderCron(body, ctx, reload, headerHandlers, isStale = () => fal
           <div class="field">
             <label for="cr-type">${esc(t('cronTaskType'))}</label>
             <select class="select" id="cr-type">
-              ${UI_CRON_TYPES.map((tt) => `<option value="${esc(tt)}"${tt === initType ? ' selected' : ''}>${esc(uiTaskLabel(tt, t))} (${esc(tt)})</option>`).join('')}
+              ${UI_CRON_TYPES.map((tt) => `<option value="${esc(tt)}"${tt === initType ? ' selected' : ''}>${esc(uiTaskLabel(tt, t))}</option>`).join('')}
             </select>
           </div>
         </div>
@@ -403,7 +430,7 @@ async function renderCron(body, ctx, reload, headerHandlers, isStale = () => fal
 
   body.innerHTML = `<div class="card">
     <div class="card-head">
-      <span class="text-xs subtle">${esc(t('common.totalItems', { total: tasks.length }))}</span>
+      <span class="text-xs subtle num">${esc(t('common.totalItems', { total: tasks.length }))}</span>
     </div>
     <div class="table-wrap is-cards">
       <table class="responsive-table">
@@ -422,24 +449,25 @@ async function renderCron(body, ctx, reload, headerHandlers, isStale = () => fal
               ? `<tr><td colspan="7" class="empty-cell">${emptyState({
                   iconName: 'automation',
                   title: t('cronEmpty'),
-                  actionHTML: `<button type="button" class="btn btn-primary btn-sm" id="cr-empty-add">${icon('plus', 13)}<span>${esc(t('cronCreateTitle'))}</span></button>`,
+                  actionHTML: `<button type="button" class="btn btn-primary btn-sm" id="cr-empty-add">${icon('plus', 13)}<span>${esc(t('commonNewCron'))}</span></button>`,
                 })}</td></tr>`
               : tasks
-                  .map(
-                    (tk, idx) => `<tr>
+                  .map((tk, idx) => {
+                    const targetText = formatScheduleTarget(tk);
+                    return `<tr>
                       <td class="col-primary fw-500">${esc(tk.name)}${tk.enabled === false ? ` ${badgeForStatus('disabled')}` : ''}</td>
                       <td data-label="${esc(t('cronColType'))}">${taskTypeBadge(tk, t)}</td>
                       <td data-label="${esc(t('cronColSchedule'))}"><div class="mono text-xs">${esc(tk.cron_expr)}</div><div class="text-xs subtle">${esc(cronHumanize(tk.cron_expr, ctx.lang()))}</div></td>
                       <td class="num text-xs nowrap" data-label="${esc(t('cronColNext'))}">${tk.next_run_at ? esc(formatTime(tk.next_run_at, ctx.lang())) : '-'}</td>
-                      <td class="mono text-xs truncate max-w-220" data-label="${esc(t('cronColTarget'))}">${esc(formatScheduleTarget(tk))}</td>
-                      <td class="text-xs" data-label="${esc(t('cronColLast'))}">${tk.last_status ? badgeForStatus(tk.last_status) : '-'} ${tk.last_run_at ? esc(formatTime(tk.last_run_at, ctx.lang())) : ''}</td>
+                      <td class="mono text-xs truncate max-w-220" title="${esc(targetText)}" data-label="${esc(t('cronColTarget'))}">${esc(targetText)}</td>
+                      <td class="text-xs" data-label="${esc(t('cronColLast'))}">${tk.last_status ? badgeForStatus(tk.last_status) : '-'} ${tk.last_run_at ? `<span class="num nowrap">${esc(formatTime(tk.last_run_at, ctx.lang()))}</span>` : ''}</td>
                       <td class="col-actions"><div class="table-actions">
                         <button type="button" class="btn btn-sm" data-cr-run="${esc(tk.id)}">${esc(t('runNow'))}</button>
                         <button type="button" class="btn btn-sm" data-cr-edit="${esc(tk.id)}">${esc(t('common.edit'))}</button>
                         <span data-cr-more="${idx}"></span>
                       </div></td>
-                    </tr>`
-                  )
+                    </tr>`;
+                  })
                   .join('')
           }
         </tbody>
@@ -480,7 +508,16 @@ async function renderCron(body, ctx, reload, headerHandlers, isStale = () => fal
               ? emptyState({ iconName: 'automation', title: t('common.noData') })
               : `<div class="stack-v">${runs
                   .map(
-                    (r) => `<div class="card"><div class="card-head"><div class="row">${badgeForStatus(r.status || (r.exit_code === 0 ? 'ok' : 'error'))}<span class="num text-xs">${esc(formatTime(r.started_at || r.timestamp, ctx.lang()))}</span><span class="badge mono">${esc(r.duration_ms || 0)}ms</span></div></div><div class="card-body"><pre class="code-block">${esc(r.output || r.stdout || r.stderr || '-')}</pre></div></div>`
+                    (r) => `<div class="settings-section">
+                      <div class="row-between">
+                        <div class="row gap-sm">
+                          ${badgeForStatus(r.status || (r.exit_code === 0 ? 'ok' : 'error'))}
+                          <span class="num text-xs">${esc(formatTime(r.started_at || r.timestamp, ctx.lang()))}</span>
+                        </div>
+                        <span class="badge mono num">${esc(r.duration_ms || 0)}ms</span>
+                      </div>
+                      <pre class="code-block">${esc(r.output || r.stdout || r.stderr || '-')}</pre>
+                    </div>`
                   )
                   .join('')}</div>`,
         });
@@ -533,7 +570,7 @@ async function renderCron(body, ctx, reload, headerHandlers, isStale = () => fal
 function renderS3ObjectsTable(objects, lang, t) {
   const list = asArray(objects);
   if (list.length === 0) {
-    return `<div class="text-xs subtle">${esc(t('s3.objectsEmpty'))}</div>`;
+    return `<div class="card-body"><div class="text-xs subtle">${esc(t('s3.objectsEmpty'))}</div></div>`;
   }
   return `<div class="table-wrap is-cards"><table class="responsive-table">
     <thead><tr>
@@ -544,14 +581,14 @@ function renderS3ObjectsTable(objects, lang, t) {
     </tr></thead>
     <tbody>${list
       .map(
-        (obj) => `<tr>
-          <td class="col-primary mono text-xs">${esc(obj.key || '')}</td>
+        (obj, idx) => `<tr>
+          <td class="col-primary mono text-xs truncate" title="${esc(obj.key || '')}">${esc(obj.key || '')}</td>
           <td class="num text-xs nowrap" data-label="${esc(t('s3.colSize'))}">${esc(formatBytes(obj.size || 0))}</td>
           <td class="num text-xs nowrap" data-label="${esc(t('s3.colModified'))}">${obj.last_modified ? esc(formatTime(obj.last_modified, lang)) : '-'}</td>
           <td class="col-actions"><div class="table-actions">
             <button type="button" class="btn btn-sm" data-s3-dl="${esc(obj.key)}">${esc(t('s3.download'))}</button>
             <button type="button" class="btn btn-sm" data-s3-restore="${esc(obj.key)}">${esc(t('s3.restore'))}</button>
-            <button type="button" class="btn btn-sm btn-danger" data-s3-del="${esc(obj.key)}">${esc(t('s3.delete'))}</button>
+            <span data-s3-more="${idx}"></span>
           </div></td>
         </tr>`
       )
@@ -559,26 +596,54 @@ function renderS3ObjectsTable(objects, lang, t) {
   </table></div>`;
 }
 
+function renderPolicySummaryRows(policies, lang, t) {
+  if (policies.length === 0) {
+    return `<div class="card-body"><div class="text-xs subtle">${esc(t('common.none'))}</div></div>`;
+  }
+  return policies
+    .map((p) => {
+      const enabled = p.enabled !== false;
+      const cronExpr = p.schedule_cron || '-';
+      const human = p.schedule_cron ? cronHumanize(p.schedule_cron, lang) : '';
+      const includes = asArray(p.include_paths).join(', ');
+      return `<div class="attention-item">
+        <div class="attention-left">
+          <div class="stack-meta">
+            <div class="stack-title-row">
+              <strong class="text-sm">${esc(p.name || '-')}</strong>
+              <span class="badge${enabled ? ' ok' : ''}">${esc(enabled ? t('common.enabled') : t('common.disabled'))}</span>
+              <span class="badge${p.encrypt ? ' ok' : ''}">${p.encrypt ? 'AES-256-GCM' : esc(t('backup.unencrypted'))}</span>
+            </div>
+            <div class="text-xs subtle">
+              <span class="mono">${esc(cronExpr)}</span>${human ? ` · ${esc(human)}` : ''} · <span class="mono">${esc(p.target || 'all')}</span>${includes ? ` · <span class="mono truncate" title="${esc(includes)}">${esc(includes)}</span>` : ''}
+            </div>
+          </div>
+        </div>
+        <span class="text-xs subtle num nowrap">${esc(t('s3.retentionCount'))}: ${esc(p.retention_count || 7)}</span>
+      </div>`;
+    })
+    .join('');
+}
+
 function buildPolicyRowHTML(p, idx, t) {
   const includes = asArray(p.include_paths).join(', ');
-  return `<div class="card" data-pol-row="${idx}">
-    <div class="card-body stack-v">
-      <div class="form-grid">
-        <div class="field"><label>${esc(t('common.name'))}</label><input class="input" data-pol-k="name" value="${esc(p.name || '')}" placeholder="nightly" /></div>
-        <div class="field"><label>${esc(t('common.target'))}</label><input class="input mono" data-pol-k="target" value="${esc(p.target || 'all')}" /></div>
+  const idPrefix = `pol-${idx}`;
+  return `<div class="settings-section" data-pol-row="${idx}">
+    <div class="form-grid">
+      <div class="field"><label for="${idPrefix}-name">${esc(t('common.name'))}</label><input class="input" id="${idPrefix}-name" data-pol-k="name" value="${esc(p.name || '')}" placeholder="nightly" /></div>
+      <div class="field"><label for="${idPrefix}-target">${esc(t('common.target'))}</label><input class="input mono" id="${idPrefix}-target" data-pol-k="target" value="${esc(p.target || 'all')}" /></div>
+    </div>
+    <div class="form-grid">
+      <div class="field"><label for="${idPrefix}-cron">${esc(t('cronFieldCron'))}</label><input class="input mono" id="${idPrefix}-cron" data-pol-k="schedule_cron" value="${esc(p.schedule_cron || '0 3 * * *')}" /></div>
+      <div class="field"><label for="${idPrefix}-ret">${esc(t('s3.retentionCount'))}</label><input class="input num" id="${idPrefix}-ret" type="number" min="1" data-pol-k="retention_count" value="${esc(p.retention_count || 7)}" /></div>
+    </div>
+    <div class="field"><label for="${idPrefix}-paths">${esc(t('nav_files'))} (CSV)</label><input class="input mono" id="${idPrefix}-paths" data-pol-k="include_paths" value="${esc(includes)}" placeholder="${esc(t('cron.backupTargetsPlaceholder'))}" /></div>
+    <div class="row-between">
+      <div class="row">
+        <label class="checkbox"><input type="checkbox" data-pol-k="encrypt"${p.encrypt ? ' checked' : ''} /> <span>AES-256-GCM</span></label>
+        <label class="checkbox"><input type="checkbox" data-pol-k="enabled"${p.enabled !== false ? ' checked' : ''} /> <span>${esc(t('common.enabled'))}</span></label>
       </div>
-      <div class="form-grid">
-        <div class="field"><label>${esc(t('cronFieldCron'))}</label><input class="input mono" data-pol-k="schedule_cron" value="${esc(p.schedule_cron || '0 3 * * *')}" /></div>
-        <div class="field"><label>${esc(t('s3.retentionCount'))}</label><input class="input num" type="number" min="1" data-pol-k="retention_count" value="${esc(p.retention_count || 7)}" /></div>
-      </div>
-      <div class="field"><label>${esc(t('nav_files'))} (CSV)</label><input class="input mono" data-pol-k="include_paths" value="${esc(includes)}" placeholder="${esc(t('cron.backupTargetsPlaceholder'))}" /></div>
-      <div class="row-between">
-        <div class="row">
-          <label class="checkbox"><input type="checkbox" data-pol-k="encrypt"${p.encrypt ? ' checked' : ''} /> <span>AES-256-GCM</span></label>
-          <label class="checkbox"><input type="checkbox" data-pol-k="enabled"${p.enabled !== false ? ' checked' : ''} /> <span>${esc(t('common.enabled'))}</span></label>
-        </div>
-        <button type="button" class="btn btn-sm btn-danger" data-pol-rm="${idx}">${esc(t('common.delete'))}</button>
-      </div>
+      <button type="button" class="btn btn-sm btn-danger" data-pol-rm="${idx}">${esc(t('common.delete'))}</button>
     </div>
   </div>`;
 }
@@ -594,9 +659,9 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
   if (isStale()) return;
   const archives = asArray(archivesResp);
   const policies = asArray(policiesResp);
-  const s3Cfg = s3Resp?.config || {};
-  const s3HasSecret = Boolean(s3Resp?.has_secret);
-  const s3Ready = Boolean(s3Cfg.enabled && s3HasSecret);
+  let s3Cfg = s3Resp?.config || {};
+  let s3HasSecret = Boolean(s3Resp?.has_secret);
+  let s3Ready = Boolean(s3Cfg.enabled && s3HasSecret);
   const passphraseSet = Boolean(settingsResp?.backup_passphrase_set);
   let s3Objects = [];
   if (s3Ready) {
@@ -605,12 +670,22 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
     s3Objects = asArray(objResp?.objects);
   }
 
+  let s3Menus = [];
+  const clearS3Menus = () => {
+    while (s3Menus.length) {
+      const m = s3Menus.pop();
+      try { m.destroy?.(); } catch { /* ignore */ }
+    }
+  };
+  trackMenu({ destroy: clearS3Menus });
+
   body.innerHTML = `<div class="stack-v">
     <div class="card">
       ${cardHead({
         title: t('backupArchives'),
         subtitle: t('backupSub'),
         actionsHTML: `
+          <label class="sr-only" for="bk-pass">${esc(t('backupPassphraseHint'))}</label>
           <input class="input max-w-220" id="bk-pass" type="password" placeholder="${esc(t('backupPassphraseHint'))}" aria-label="${esc(t('backupPassphraseHint'))}" autocomplete="off" />
         `,
       })}
@@ -642,7 +717,7 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
                 : archives
                     .map(
                       (a, idx) => `<tr>
-                        <td class="col-primary mono text-xs">${esc(a.filename)}</td>
+                        <td class="col-primary mono text-xs truncate" title="${esc(a.filename)}">${esc(a.filename)}</td>
                         <td class="num text-xs nowrap" data-label="${esc(t('common.size'))}">${esc(formatBytes(a.size_bytes))}</td>
                         <td data-label="${esc(t('common.type'))}">${a.encrypted ? '<span class="badge ok">AES-256-GCM</span>' : `<span class="badge">${esc(t('common.none'))}</span>`}</td>
                         <td class="mono text-xs" data-label="SHA-256">${esc(String(a.sha256 || '').slice(0, 12))}</td>
@@ -666,9 +741,7 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
         title: t('backupPoliciesTitle', { n: policies.length }),
         actionsHTML: `<button type="button" class="btn btn-sm" id="bk-pol-edit">${esc(t('common.edit'))}</button>`,
       })}
-      <div class="card-body">
-        <div class="text-xs subtle">${policies.length ? policies.map((p) => `<span class="badge${p.enabled ? ' ok' : ''}">${esc(p.name)} · ${esc(p.schedule_cron || '-')} · ${p.encrypt ? 'AES-256-GCM' : t('common.none')}</span>`).join(' ') : esc(t('common.none'))}</div>
-      </div>
+      ${renderPolicySummaryRows(policies, ctx.lang(), t)}
     </div>
 
     <div class="card">
@@ -676,13 +749,16 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
         title: t('s3.title'),
         subtitle: t('s3.subtitle'),
         actionsHTML: `
-          <span class="badge${s3Cfg.enabled ? ' ok' : ''}">${esc(s3Cfg.enabled ? t('common.enabled') : t('common.disabled'))}</span>
-          <span class="badge${s3HasSecret ? ' ok' : ' warn'}">${esc(s3HasSecret ? t('s3.secretConfigured') : t('s3.notConfiguredHint'))}</span>
+          <span class="badge${s3Cfg.enabled ? ' ok' : ''}" id="s3-enabled-badge">${esc(s3Cfg.enabled ? t('common.enabled') : t('common.disabled'))}</span>
+          <span class="badge ok" id="s3-secret-badge"${s3HasSecret ? '' : ' hidden'}>${esc(t('s3.secretConfigured'))}</span>
           <button type="button" class="btn btn-sm" id="s3-test">${esc(t('s3.test'))}</button>
           <button type="button" class="btn btn-primary btn-sm" id="s3-save">${esc(t('s3.save'))}</button>
         `,
       })}
       <div class="card-body stack-v">
+        <div class="inline-alert warn" id="s3-not-configured-alert" role="status"${s3HasSecret ? ' hidden' : ''}>
+          ${icon('alert-triangle', 15)}<span>${esc(t('s3.notConfiguredHint'))}</span>
+        </div>
         <div class="form-row-3">
           <div class="field"><label for="s3-endpoint">${esc(t('s3.endpoint'))}</label><input class="input mono" id="s3-endpoint" value="${esc(s3Cfg.endpoint || '')}" placeholder="https://s3.amazonaws.com" /></div>
           <div class="field"><label for="s3-region">${esc(t('s3.region'))}</label><input class="input mono" id="s3-region" value="${esc(s3Cfg.region || '')}" placeholder="us-east-1" /></div>
@@ -705,21 +781,44 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
         </div>
         <details>
           <summary class="text-xs muted">${esc(t('common.optional'))}: ${esc(t('s3.secretKey'))} ID</summary>
-          <div class="field"><input class="input mono" id="s3-sk-name" value="${esc(s3Cfg.secret_key_name || 'backup_s3_secret_key')}" /></div>
+          <div class="field mt-sm">
+            <label class="sr-only" for="s3-sk-name">${esc(t('s3.secretKey'))}</label>
+            <input class="input mono" id="s3-sk-name" value="${esc(s3Cfg.secret_key_name || 'backup_s3_secret_key')}" />
+          </div>
         </details>
       </div>
-      <div class="card-head">
-        <h3 class="card-title">${esc(t('s3.objectsTitle'))}</h3>
-        <div class="row gap-xs">
+    </div>
+
+    <div class="card">
+      ${cardHead({
+        title: t('s3.objectsTitle'),
+        actionsHTML: `
           <button type="button" class="btn btn-sm" id="s3-refresh"${s3Ready ? '' : ' disabled'}>${icon('refresh', 13)}<span>${esc(t('s3.refreshObjects'))}</span></button>
           <button type="button" class="btn btn-sm btn-danger" id="s3-prune"${s3Ready ? '' : ' disabled'}>${esc(t('s3.prune'))}</button>
-        </div>
-      </div>
+        `,
+      })}
       <div id="s3-objects-wrap">${renderS3ObjectsTable(s3Objects, ctx.lang(), t)}</div>
     </div>
   </div>`;
 
+  const deleteS3Object = async (key, busyEl) => {
+    const ok = await confirmDialog({
+      title: t('s3.delete'),
+      message: t('s3.deleteConfirm', { key }),
+      danger: true,
+    });
+    if (!ok) return;
+    withBusy(busyEl, async () => {
+      try {
+        await keelAPI.s3DeleteObject(key);
+        toast(t('s3.deleted', { key }), 'ok');
+        await refreshS3Objects();
+      } catch (err) { toast(err.message, 'error'); }
+    });
+  };
+
   const bindS3ObjectButtons = () => {
+    clearS3Menus();
     const wrap = body.querySelector('#s3-objects-wrap');
     if (!wrap) return;
     wrap.querySelectorAll('[data-s3-dl]').forEach((b) =>
@@ -746,7 +845,7 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
               submitLabel: t('s3.restore'),
               cancelLabel: t('common.cancel'),
               bodyHTML: `<div class="stack-v">
-                <div class="badge warn">${esc(t('s3.restoreConfirm', { key }))}</div>
+                <div class="inline-alert warn" role="alert">${icon('alert-triangle', 15)}<span>${esc(t('s3.restoreConfirm', { key }))}</span></div>
                 <pre class="code-block">${esc(files.length ? files.join('\n') : JSON.stringify(prev, null, 2))}</pre>
               </div>`,
               onSubmit: async () => {
@@ -760,34 +859,36 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
         })
       )
     );
-    wrap.querySelectorAll('[data-s3-del]').forEach((b) =>
-      b.addEventListener('click', async () => {
-        const key = b.dataset.s3Del;
-        const ok = await confirmDialog({
-          title: t('s3.delete'),
-          message: t('s3.deleteConfirm', { key }),
-          danger: true,
-        });
-        if (!ok) return;
-        withBusy(b, async () => {
-          try {
-            await keelAPI.s3DeleteObject(key);
-            toast(t('s3.deleted', { key }), 'ok');
-            await refreshS3Objects();
-          } catch (err) { toast(err.message, 'error'); }
-        });
-      })
-    );
+    s3Objects.forEach((obj, idx) => {
+      const slot = wrap.querySelector(`[data-s3-more="${idx}"]`);
+      if (!slot) return;
+      const menu = createOverflowMenu(
+        [
+          {
+            label: t('s3.delete'),
+            icon: 'trash',
+            danger: true,
+            dataset: { s3Del: obj.key },
+            onClick: () => deleteS3Object(obj.key, menu.querySelector('.overflow-trigger')),
+          },
+        ],
+        { label: t('common.moreActions'), align: 'right' }
+      );
+      s3Menus.push(menu);
+      slot.replaceWith(menu);
+    });
   };
 
   const refreshS3Objects = async () => {
     const wrap = body.querySelector('#s3-objects-wrap');
     try {
       const resp = await api('/api/v1/backups/s3/objects', { signal: ctx.scope.signal });
+      if (isStale()) return;
       s3Objects = asArray(resp?.objects);
       if (wrap) wrap.innerHTML = renderS3ObjectsTable(s3Objects, ctx.lang(), t);
       bindS3ObjectButtons();
     } catch (err) {
+      if (err?.name === 'AbortError' || isStale()) return;
       toast(err.message, 'error');
     }
   };
@@ -796,6 +897,33 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
   body.querySelector('#bk-goto-pass')?.addEventListener('click', () => {
     ctx.navigate('settings', { params: { tab: 'general' } });
   });
+
+  // Update S3 state in place without wiping the Backups tab or typed passphrase in #bk-pass.
+  const syncS3UIInPlace = () => {
+    s3Ready = Boolean(s3Cfg.enabled && s3HasSecret);
+    const enabledBadge = body.querySelector('#s3-enabled-badge');
+    if (enabledBadge) {
+      enabledBadge.className = `badge${s3Cfg.enabled ? ' ok' : ''}`;
+      enabledBadge.textContent = s3Cfg.enabled ? t('common.enabled') : t('common.disabled');
+    }
+    const secretBadge = body.querySelector('#s3-secret-badge');
+    if (secretBadge) secretBadge.hidden = !s3HasSecret;
+    const warnAlert = body.querySelector('#s3-not-configured-alert');
+    if (warnAlert) warnAlert.hidden = s3HasSecret;
+    const skInput = body.querySelector('#s3-sk');
+    if (skInput) {
+      skInput.value = '';
+      skInput.placeholder = s3HasSecret ? t('s3.secretPlaceholder') : '';
+    }
+    const refreshBtn = body.querySelector('#s3-refresh');
+    if (refreshBtn) refreshBtn.disabled = !s3Ready;
+    const pruneBtn = body.querySelector('#s3-prune');
+    if (pruneBtn) pruneBtn.disabled = !s3Ready;
+    body.querySelectorAll('[data-s3-upload]').forEach((itemBtn) => {
+      itemBtn.disabled = !s3Ready;
+      itemBtn.title = s3Ready ? '' : t('s3.disabledHint');
+    });
+  };
 
   body.querySelector('#s3-save')?.addEventListener('click', (e) =>
     withBusy(e.currentTarget, async () => {
@@ -816,9 +944,18 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
       if (secretKey) payload.secret_key = secretKey;
       try {
         await api('/api/v1/backups/s3', { method: 'PUT', body: payload });
-        body.querySelector('#s3-sk').value = '';
+        s3Cfg = { ...s3Cfg, ...payload };
+        if (secretKey) s3HasSecret = true;
+        syncS3UIInPlace();
         toast(t('common.saved'), 'ok');
-        reload();
+        if (s3Ready) {
+          await refreshS3Objects();
+        } else {
+          s3Objects = [];
+          const wrap = body.querySelector('#s3-objects-wrap');
+          if (wrap) wrap.innerHTML = renderS3ObjectsTable(s3Objects, ctx.lang(), t);
+          bindS3ObjectButtons();
+        }
       } catch (err) { toast(err.message, 'error'); }
     })
   );
@@ -858,7 +995,7 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
   const runBackupNow = (btn) =>
     withBusy(btn, async () => {
       try {
-        const res = await keelAPI.runBackup({ passphrase: body.querySelector('#bk-pass').value });
+        const res = await keelAPI.runBackup({ passphrase: body.querySelector('#bk-pass')?.value || '' });
         toast(`${t('backupArchives')}: ${res.filename}`, 'ok');
         reload();
       } catch (err) { toast(err.message, 'error'); }
@@ -883,7 +1020,7 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
   body.querySelectorAll('[data-restore]').forEach((b) =>
     b.addEventListener('click', () =>
       withBusy(b, async () => {
-        const pass = body.querySelector('#bk-pass').value;
+        const pass = body.querySelector('#bk-pass')?.value || '';
         try {
           const prev = await keelAPI.restorePreview(b.dataset.restore, pass);
           formModal({
@@ -892,7 +1029,10 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
             danger: true,
             submitLabel: t('common.confirm'),
             cancelLabel: t('common.cancel'),
-            bodyHTML: `<div class="stack-v"><div class="badge warn">${esc(prev.safety_note || '')}</div><pre class="code-block">${esc(asArray(prev.files).join('\n') || '-')}</pre></div>`,
+            bodyHTML: `<div class="stack-v">
+              ${prev.safety_note ? `<div class="inline-alert warn" role="alert">${icon('alert-triangle', 15)}<span>${esc(prev.safety_note)}</span></div>` : ''}
+              <pre class="code-block">${esc(asArray(prev.files).join('\n') || '-')}</pre>
+            </div>`,
             onSubmit: async () => {
               const res = await keelAPI.restoreBackup(b.dataset.restore, pass);
               toast(`${t('common.saved')}: ${res.restored_files}`, 'ok');
@@ -908,7 +1048,7 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
   const verifyArchive = (archiveID, busyEl) =>
     withBusy(busyEl, async () => {
       try {
-        const res = await keelAPI.verifyBackup(archiveID, body.querySelector('#bk-pass').value);
+        const res = await keelAPI.verifyBackup(archiveID, body.querySelector('#bk-pass')?.value || '');
         toast(res.message, res.valid ? 'ok' : 'error');
       } catch (err) { toast(err.message, 'error'); }
     });
@@ -1001,7 +1141,7 @@ async function renderBackups(body, ctx, reload, headerHandlers, isStale = () => 
         <div class="stack-v" id="pol-list">${draft.map((p, idx) => buildPolicyRowHTML(p, idx, t)).join('')}</div>
         <details>
           <summary class="text-xs muted">${esc(t('common.viewRaw'))}</summary>
-          <textarea class="textarea mono ta-lg" id="pol-json">${esc(JSON.stringify(draft, null, 2))}</textarea>
+          <textarea class="textarea mono ta-lg mt-sm" id="pol-json" aria-label="${esc(t('common.viewRaw'))}">${esc(JSON.stringify(draft, null, 2))}</textarea>
         </details>
       </div>`,
       onOpen: ({ form }) => {
@@ -1080,7 +1220,7 @@ async function renderRevisions(body, ctx, reload, isStale = () => false) {
     ${cardHead({
       title: t('revisionTimeline'),
       actionsHTML: `
-        <input class="input toolbar-search mono" id="rev-filter" value="${esc(target)}" placeholder="${esc(t('common.search'))}..." />
+        <input class="input toolbar-search mono" id="rev-filter" value="${esc(target)}" placeholder="${esc(t('common.search'))}..." aria-label="${esc(t('common.search'))}" />
         ${target ? `<button type="button" class="btn btn-sm btn-ghost" id="rev-clear">${esc(t('common.clear'))}</button>` : ''}
       `,
     })}
@@ -1101,7 +1241,7 @@ async function renderRevisions(body, ctx, reload, isStale = () => false) {
                   .map(
                     (r) => `<tr>
                       <td class="num text-xs nowrap" data-label="${esc(t('common.time'))}">${esc(formatTime(r.created_at, ctx.lang()))}</td>
-                      <td class="col-primary mono text-xs" data-label="${esc(t('common.target'))}">${esc(r.path)}</td>
+                      <td class="col-primary mono text-xs truncate" title="${esc(r.path)}" data-label="${esc(t('common.target'))}">${esc(r.path)}</td>
                       <td class="col-full" data-label="${esc(t('common.summary'))}">${esc(r.summary)}</td>
                       <td class="text-xs subtle nowrap" data-label="${esc(t('audit.colActor'))}">${esc(r.source)} · ${esc(r.author)}</td>
                       <td class="col-actions"><div class="table-actions">

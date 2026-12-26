@@ -19,6 +19,18 @@ export function esc(value) {
     .replaceAll("'", '&#39;');
 }
 
+export function escapeSelector(value) {
+  const str = String(value ?? '');
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(str);
+  }
+  return str.replace(/(^[0-9]|^-[0-9]|[^a-zA-Z0-9_-])/g, (ch) => `\\${ch}`);
+}
+
+function escapeAttrVal(value) {
+  return String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
 // === Clipboard payload registry (avoids stuffing giant diffs into data-* attributes) ===
 const copyRegistry = new Map();
 const MAX_COPY_ENTRIES = 256;
@@ -157,7 +169,7 @@ export function cancelAnimatedHide(node) {
   }
 }
 
-export function animateHide(node, { cls = 'is-closing', fallbackMs = 180, remove = false, onDone = null } = {}) {
+export function animateHide(node, { cls = 'is-closing', fallbackMs = 180, remove = false, hide = true, onDone = null } = {}) {
   if (!node) {
     if (typeof onDone === 'function') onDone();
     return;
@@ -167,7 +179,7 @@ export function animateHide(node, { cls = 'is-closing', fallbackMs = 180, remove
     pendingHideMap.delete(node);
     node.classList?.remove(cls);
     if (remove) node.remove?.();
-    else node.hidden = true;
+    else if (hide) node.hidden = true;
     if (typeof onDone === 'function') onDone();
   };
   if (prefersReducedMotion() || typeof node.addEventListener !== 'function' || !node.isConnected) {
@@ -177,7 +189,7 @@ export function animateHide(node, { cls = 'is-closing', fallbackMs = 180, remove
   let done = false;
   let timer = null;
   const onAnimEnd = (e) => {
-    if (e && e.target !== node && !node.contains?.(e.target)) return;
+    if (e && e.target !== node) return;
     complete();
   };
   const complete = () => {
@@ -210,6 +222,13 @@ export function animateHide(node, { cls = 'is-closing', fallbackMs = 180, remove
 const recentToasts = new Map();
 const toastCleanups = new WeakMap();
 const MAX_TOASTS = 4;
+
+function toastIconName(kind) {
+  if (kind === 'ok') return 'check-circle';
+  if (kind === 'warn') return 'alert-triangle';
+  if (kind === 'error') return 'alert-circle';
+  return 'info';
+}
 
 export function dismissibleToast(message, kind = 'ok', opts = {}) {
   if (typeof document === 'undefined') return null;
@@ -245,7 +264,12 @@ export function dismissibleToast(message, kind = 'ok', opts = {}) {
   const node = document.createElement('div');
   node.className = `toast ${kind}${sticky ? ' is-sticky' : ''}`;
   node.setAttribute('role', isError ? 'alert' : 'status');
-  node.setAttribute('aria-live', isError ? 'assertive' : 'polite');
+
+  const iconSpan = document.createElement('span');
+  iconSpan.className = 'toast-icon';
+  iconSpan.setAttribute('aria-hidden', 'true');
+  iconSpan.innerHTML = icon(toastIconName(kind), 16);
+  node.appendChild(iconSpan);
 
   const msgSpan = document.createElement('span');
   msgSpan.className = 'toast-msg';
@@ -254,16 +278,32 @@ export function dismissibleToast(message, kind = 'ok', opts = {}) {
 
   let timer = null;
   let dismissed = false;
+  let hovered = false;
+  let focused = false;
+  let onVisChange = null;
   const clearTimer = () => {
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
   };
+  const detachVis = () => {
+    if (onVisChange && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisChange);
+      onVisChange = null;
+    }
+  };
+  const scheduleTimer = (ms) => {
+    if (dismissed || sticky || duration <= 0) return;
+    if (hovered || focused || document.hidden) return;
+    clearTimer();
+    timer = setTimeout(dismiss, ms);
+  };
   const dismissImmediate = () => {
     if (dismissed) return;
     dismissed = true;
     clearTimer();
+    detachVis();
     cancelAnimatedHide(node);
     toastCleanups.delete(node);
     node.remove();
@@ -272,6 +312,7 @@ export function dismissibleToast(message, kind = 'ok', opts = {}) {
     if (dismissed) return;
     dismissed = true;
     clearTimer();
+    detachVis();
     toastCleanups.delete(node);
     animateHide(node, { cls: 'is-leaving', fallbackMs: 180, remove: true });
   };
@@ -293,20 +334,36 @@ export function dismissibleToast(message, kind = 'ok', opts = {}) {
   closeBtn.type = 'button';
   closeBtn.className = 'toast-close';
   closeBtn.setAttribute('aria-label', labels.close);
-  closeBtn.textContent = '\u00d7';
+  closeBtn.innerHTML = icon('x', 14);
   closeBtn.addEventListener('click', dismiss);
   node.appendChild(closeBtn);
 
   root.appendChild(node);
 
   if (!sticky && duration > 0) {
-    timer = setTimeout(dismiss, duration);
-    node.addEventListener('mouseenter', clearTimer);
-    node.addEventListener('mouseleave', () => {
-      if (dismissed) return;
+    scheduleTimer(duration);
+    node.addEventListener('mouseenter', () => {
+      hovered = true;
       clearTimer();
-      timer = setTimeout(dismiss, leaveDelay);
     });
+    node.addEventListener('mouseleave', () => {
+      hovered = false;
+      scheduleTimer(leaveDelay);
+    });
+    node.addEventListener('focusin', () => {
+      focused = true;
+      clearTimer();
+    });
+    node.addEventListener('focusout', (e) => {
+      if (e.relatedTarget && node.contains(e.relatedTarget)) return;
+      focused = false;
+      scheduleTimer(leaveDelay);
+    });
+    onVisChange = () => {
+      if (document.hidden) clearTimer();
+      else scheduleTimer(leaveDelay);
+    };
+    document.addEventListener('visibilitychange', onVisChange);
   }
   return node;
 }
@@ -470,7 +527,7 @@ export function setFieldError(fieldEl, message = '') {
   const container = (typeof fieldEl.closest === 'function' && fieldEl.closest('.field')) || fieldEl.parentElement;
   let errEl = container ? container.querySelector('.field-error[data-for-field]') : null;
   if (fieldEl.id && container) {
-    errEl = container.querySelector(`.field-error[data-for-field="${fieldEl.id}"]`) || errEl;
+    errEl = container.querySelector(`.field-error[data-for-field="${escapeAttrVal(fieldEl.id)}"]`) || errEl;
   }
 
   if (!msg) {
@@ -508,6 +565,163 @@ export function setFieldError(fieldEl, message = '') {
   return errEl;
 }
 
+// === Keyed DOM Row Reconciler (in-place polling updates without destroying focus/selection/menus) ===
+export function reconcileRows(
+  container,
+  items,
+  keyFn,
+  createRow,
+  patchRow = null,
+  { patchOnCreate = false, onRemove = null } = {}
+) {
+  if (!container) return [];
+  const list = Array.isArray(items) ? items : [];
+  const existing = new Map();
+  for (const child of [...container.children]) {
+    const k = child.dataset?.rowKey;
+    if (k !== undefined && k !== '') {
+      existing.set(k, child);
+    } else {
+      if (typeof onRemove === 'function') onRemove(child);
+      child.remove();
+    }
+  }
+
+  const desired = [];
+  const seen = new Set();
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const rawKey = typeof keyFn === 'function' ? keyFn(item, i) : String(i);
+    const key = String(rawKey ?? i);
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    let row = existing.get(key);
+    if (row) {
+      existing.delete(key);
+      if (typeof patchRow === 'function') patchRow(row, item, i);
+    } else {
+      row = createRow(item, i);
+      if (!row) continue;
+      if (row.dataset) row.dataset.rowKey = key;
+      else row.setAttribute?.('data-row-key', key);
+      if (patchOnCreate && typeof patchRow === 'function') patchRow(row, item, i);
+    }
+    desired.push(row);
+  }
+
+  for (const stale of existing.values()) {
+    if (typeof onRemove === 'function') onRemove(stale);
+    stale.remove();
+  }
+
+  for (let i = 0; i < desired.length; i++) {
+    const row = desired[i];
+    const cur = container.children[i] || null;
+    if (row !== cur) {
+      container.insertBefore(row, cur);
+    }
+  }
+  return desired;
+}
+
+// === WAI-ARIA Roving Tabindex Tablist Helper (0ms instant switch, zero forced reflow) ===
+export function wireTablist(tablistEl, onSelect = null, { activateOnFocus = true, scope = null } = {}) {
+  if (!tablistEl || typeof tablistEl.querySelectorAll !== 'function') {
+    const noop = () => {};
+    noop.sync = () => {};
+    return noop;
+  }
+
+  const getTabs = () =>
+    [...tablistEl.querySelectorAll('[role="tab"]')].filter((b) => !b.disabled && !b.hidden);
+
+  const sync = (activeEl = null) => {
+    const tabs = getTabs();
+    if (tabs.length === 0) return;
+    let current = activeEl;
+    if (typeof current === 'string') {
+      current = tabs.find(
+        (b) => b.dataset?.tab === current || b.dataset?.ovTab === current || b.dataset?.mcpClient === current || b.id === current
+      );
+    }
+    if (!current || !tabs.includes(current)) {
+      current =
+        tabs.find((b) => b.getAttribute('aria-selected') === 'true' || b.classList.contains('active')) ||
+        tabs[0];
+    }
+    for (const tab of tabs) {
+      const on = tab === current;
+      tab.setAttribute('tabindex', on ? '0' : '-1');
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+      tab.classList.toggle('active', on);
+    }
+  };
+
+  const selectTab = (tab, moveFocus = false) => {
+    if (!tab) return;
+    sync(tab);
+    if (moveFocus && typeof tab.focus === 'function') tab.focus();
+    if (typeof onSelect === 'function') {
+      const id = tab.dataset?.tab || tab.dataset?.ovTab || tab.dataset?.mcpClient || tab.id || '';
+      onSelect(id, tab);
+    }
+  };
+
+  const onKeyDown = (e) => {
+    const tabs = getTabs();
+    if (tabs.length === 0) return;
+    const cur = e.target?.closest?.('[role="tab"]') || document.activeElement;
+    const curIdx = tabs.indexOf(cur);
+    if (curIdx < 0) return;
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (curIdx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabs.length - 1;
+    else return;
+
+    e.preventDefault();
+    const target = tabs[nextIdx];
+    if (activateOnFocus) {
+      if (typeof onSelect === 'function') {
+        selectTab(target, true);
+      } else {
+        sync(target);
+        target.focus?.();
+        target.click?.();
+      }
+    } else {
+      for (const tab of tabs) tab.setAttribute('tabindex', tab === target ? '0' : '-1');
+      target.focus?.();
+    }
+  };
+
+  const onClick = (e) => {
+    const tab = e.target?.closest?.('[role="tab"]');
+    if (!tab || !tablistEl.contains(tab) || tab.disabled) return;
+    if (typeof onSelect === 'function') {
+      selectTab(tab, false);
+    } else {
+      sync(tab);
+    }
+  };
+
+  sync();
+  tablistEl.addEventListener('keydown', onKeyDown);
+  tablistEl.addEventListener('click', onClick);
+
+  const cleanup = () => {
+    tablistEl.removeEventListener('keydown', onKeyDown);
+    tablistEl.removeEventListener('click', onClick);
+  };
+  cleanup.sync = sync;
+  if (scope && typeof scope.onCleanup === 'function') {
+    scope.onCleanup(cleanup);
+  }
+  return cleanup;
+}
+
 // === Client-side sortable table helper (activates th.sortable / th.is-sortable) ===
 function parseComparable(val, sortType) {
   if (val === null || val === undefined || val === '') return null;
@@ -538,10 +752,16 @@ export function bindTableSort(tableEl, initialRows, renderRows, { initialKey = '
     for (const th of headers) {
       const k = th.dataset.sort || th.dataset.sortKey || '';
       const active = Boolean(sortKey && k === sortKey);
+      const isAsc = active && sortDir === 'asc';
+      const isDesc = active && sortDir === 'desc';
       th.classList.add('is-sortable');
-      th.classList.toggle('sort-asc', active && sortDir === 'asc');
-      th.classList.toggle('sort-desc', active && sortDir === 'desc');
-      th.setAttribute('aria-sort', active ? (sortDir === 'asc' ? 'ascending' : 'descending') : 'none');
+      th.classList.toggle('sort-asc', isAsc);
+      th.classList.toggle('sort-desc', isDesc);
+      th.setAttribute('aria-sort', active ? (isAsc ? 'ascending' : 'descending') : 'none');
+      const ind = th.querySelector('.sort-indicator');
+      if (ind) {
+        ind.innerHTML = icon(isAsc ? 'arrow-up' : isDesc ? 'arrow-down' : 'chevrons-up-down', 12);
+      }
     }
   };
 
@@ -570,8 +790,19 @@ export function bindTableSort(tableEl, initialRows, renderRows, { initialKey = '
     const k = th.dataset.sort || th.dataset.sortKey || '';
     if (!k) continue;
     th.classList.add('is-sortable');
-    th.setAttribute('tabindex', '0');
-    th.setAttribute('role', 'button');
+    // Preserve native columnheader semantics on <th>; expose interactive control via inner <button>.
+    if (th.getAttribute('role') === 'button') th.removeAttribute('role');
+    th.removeAttribute('tabindex');
+    if (!th.firstElementChild?.classList?.contains('sort-btn')) {
+      const labelHTML = th.innerHTML;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sort-btn';
+      btn.innerHTML = `<span class="sort-label">${labelHTML}</span><span class="sort-indicator" aria-hidden="true">${icon('chevrons-up-down', 12)}</span>`;
+      th.innerHTML = '';
+      th.appendChild(btn);
+    }
+
     const trigger = () => {
       if (sortKey === k) {
         sortDir = sortDir === 'asc' ? 'desc' : 'asc';
@@ -583,6 +814,8 @@ export function bindTableSort(tableEl, initialRows, renderRows, { initialKey = '
       applySort();
     };
     const onKey = (e) => {
+      // Native button Enter/Space fires click; handle direct keydown on <th> without double-triggering.
+      if (e.target !== th) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         trigger();
@@ -653,20 +886,42 @@ function handleGlobalOverlayKey(e) {
   }
   if (e.key === 'Tab') {
     const focusables = [...top.dialog.querySelectorAll(FOCUSABLE_SEL)].filter(isVisibleFocusable);
-    if (focusables.length === 0) return;
+    if (focusables.length === 0) {
+      e.preventDefault();
+      top.dialog.focus?.();
+      return;
+    }
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
+    const active = document.activeElement;
+    const inside = Boolean(active && top.dialog.contains(active));
+    if (!inside) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    } else if (e.shiftKey && (active === first || active === top.dialog)) {
       e.preventDefault();
       last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
+    } else if (!e.shiftKey && active === last) {
       e.preventDefault();
       first.focus();
     }
   }
 }
 
-function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawer = false, onMount = null, onClose = null, initialFocus = null }) {
+function openOverlay({
+  title,
+  bodyHTML = '',
+  footerHTML = '',
+  size = 'md',
+  drawer = false,
+  dialogClass = '',
+  hideHeader = false,
+  formId = '',
+  formClass = 'modal-form',
+  onMount = null,
+  onClose = null,
+  initialFocus = null,
+}) {
   const root = document.getElementById('modal-root');
   if (!root) return () => {};
   const prevFocus = document.activeElement;
@@ -675,13 +930,21 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
   const backdrop = document.createElement('div');
   backdrop.className = `modal-backdrop${drawer ? ' is-drawer' : ''}`;
   const sizeCls = size === 'sm' ? 'sm' : size === 'lg' ? 'lg' : size === 'xl' ? 'xl' : '';
-  backdrop.innerHTML = `<div class="modal${drawer ? ' drawer' : ''} ${sizeCls}" role="dialog" aria-modal="true" aria-labelledby="${titleID}">
-    <div class="modal-head">
-      <h2 class="modal-title" id="${titleID}">${esc(title)}</h2>
-      <button type="button" class="btn btn-ghost btn-icon sm" data-overlay-close aria-label="${esc(labels.close)}">\u00d7</button>
-    </div>
-    <div class="modal-body">${bodyHTML}</div>
-    ${footerHTML ? `<div class="modal-foot">${footerHTML}</div>` : ''}
+  const extraCls = dialogClass ? ` ${esc(dialogClass)}` : '';
+  const headHTML = hideHeader
+    ? `<h2 class="sr-only" id="${titleID}">${esc(title)}</h2>`
+    : `<div class="modal-head">
+        <h2 class="modal-title" id="${titleID}">${esc(title)}</h2>
+        <button type="button" class="btn btn-ghost btn-icon sm" data-overlay-close aria-label="${esc(labels.close)}">${icon('x', 15)}</button>
+      </div>`;
+  const innerBodyFoot = `<div class="modal-body">${bodyHTML}</div>${footerHTML ? `<div class="modal-foot">${footerHTML}</div>` : ''}`;
+  const contentHTML = formId
+    ? `<form class="${esc(formClass)}" id="${esc(formId)}" novalidate>${innerBodyFoot}</form>`
+    : innerBodyFoot;
+
+  backdrop.innerHTML = `<div class="modal${drawer ? ' drawer' : ''}${sizeCls ? ' ' + sizeCls : ''}${extraCls}" role="dialog" aria-modal="true" aria-labelledby="${titleID}" tabindex="-1">
+    ${headHTML}
+    ${contentHTML}
   </div>`;
 
   const dialog = backdrop.firstElementChild;
@@ -727,14 +990,32 @@ function openOverlay({ title, bodyHTML = '', footerHTML = '', size = 'md', drawe
   root.appendChild(backdrop);
 
   backdrop.querySelector('[data-overlay-close]')?.addEventListener('click', () => entry.close());
+
+  // Track pointer/mouse origin so dragging a text selection outside the modal never closes it.
+  let backdropDownState = null;
+  const markBackdropDown = (e) => {
+    backdropDownState = e.target === backdrop;
+  };
+  backdrop.addEventListener('pointerdown', markBackdropDown);
+  backdrop.addEventListener('mousedown', markBackdropDown);
   backdrop.addEventListener('click', (e) => {
-    if (e.target === backdrop) entry.close();
+    const allowed = backdropDownState !== false;
+    backdropDownState = null;
+    if (e.target === backdrop && allowed) entry.close();
   });
 
   bindCopyHandlers(backdrop);
   if (typeof onMount === 'function') onMount(backdrop, () => entry.close());
 
-  const target = (initialFocus && backdrop.querySelector(initialFocus)) || dialog.querySelector(FOCUSABLE_SEL);
+  const findFirstFocusable = (container) => {
+    if (!container) return null;
+    return [...container.querySelectorAll(FOCUSABLE_SEL)].find(isVisibleFocusable) || null;
+  };
+  const target =
+    (initialFocus && backdrop.querySelector(initialFocus)) ||
+    findFirstFocusable(dialog.querySelector('.modal-body')) ||
+    findFirstFocusable(dialog.querySelector('.modal-foot')) ||
+    dialog;
   if (target && typeof target.focus === 'function') {
     target.focus();
   }
@@ -765,7 +1046,15 @@ export function closeAllOverlays(opts = { restoreFocus: false, immediate: true }
   }
 }
 
-// === Real <form>-backed modal supporting Enter submit, inline field errors, and busy guard ===
+function normalizeBtnVariant(variant) {
+  const raw = String(variant || 'btn').trim();
+  if (!raw) return 'btn';
+  const tokens = raw.split(/\s+/);
+  if (!tokens.includes('btn')) tokens.unshift('btn');
+  return tokens.join(' ');
+}
+
+// === Real <form>-backed modal supporting Enter submit, inline field errors, sticky full-bleed footer & busy guard ===
 export function formModal({
   title,
   body = '',
@@ -775,6 +1064,8 @@ export function formModal({
   size = 'md',
   drawer = false,
   danger = false,
+  dialogClass = '',
+  secondaryActions = [],
   initialFocus = null,
   onSubmit = null,
   onOpen = null,
@@ -784,20 +1075,37 @@ export function formModal({
   const isStringBody = typeof content === 'string';
   const formID = nextID('fm');
   const errID = nextID('fm_err');
-  const wrappedBody = `<form id="${formID}" novalidate>
-    <div data-fm-body>${isStringBody ? content : ''}</div>
-    <div class="field-error" id="${errID}" role="alert" hidden></div>
-    <div class="modal-foot form-modal-actions">
+  const secList = asArray(secondaryActions).filter(Boolean);
+
+  const secondaryHTML = secList
+    .map((act, idx) => {
+      const cls = normalizeBtnVariant(act.variant || 'btn');
+      const idAttr = act.id ? ` id="${esc(act.id)}"` : '';
+      const titleAttr = act.title ? ` title="${esc(act.title)}"` : '';
+      const disAttr = act.disabled ? ' disabled' : '';
+      const iconHTML = act.icon ? icon(act.icon, 14) : '';
+      return `<button type="button" class="${esc(cls)}"${idAttr} data-fm-secondary="${idx}"${titleAttr}${disAttr}>${iconHTML}<span>${esc(act.label || '')}</span></button>`;
+    })
+    .join('');
+
+  const modalBodyHTML = `<div data-fm-body>${isStringBody ? content : ''}</div>
+    <div class="field-error form-modal-error" id="${errID}" role="alert" hidden></div>`;
+
+  const modalFooterHTML = `${secondaryHTML ? `<div class="modal-foot-left">${secondaryHTML}</div>` : ''}
+    <div class="modal-foot-right form-modal-actions">
       <button type="button" class="btn" data-fm-cancel>${esc(cancelLabel || labels.cancel)}</button>
       <button type="submit" class="btn ${danger ? 'btn-danger-solid' : 'btn-primary'}" data-fm-submit>${esc(submitLabel || labels.confirm)}</button>
-    </div>
-  </form>`;
+    </div>`;
 
   return openOverlay({
     title,
     size,
     drawer,
-    bodyHTML: wrappedBody,
+    dialogClass,
+    formId: formID,
+    formClass: 'modal-form',
+    bodyHTML: modalBodyHTML,
+    footerHTML: modalFooterHTML,
     initialFocus,
     onClose,
     onMount: (backdrop, close) => {
@@ -816,6 +1124,15 @@ export function formModal({
       }
 
       cancelBtn?.addEventListener('click', () => close());
+
+      secList.forEach((act, idx) => {
+        const btn = form?.querySelector(`[data-fm-secondary="${idx}"]`);
+        if (btn && typeof act.onClick === 'function') {
+          btn.addEventListener('click', (event) => {
+            act.onClick({ form, backdrop, close, setFieldError, button: btn, event });
+          });
+        }
+      });
 
       const clearAllErrors = () => {
         if (formErr) {
@@ -837,7 +1154,14 @@ export function formModal({
             const formData = new FormData(form);
             const values = Object.fromEntries(formData.entries());
             const res = await onSubmit({ form, formData, values, close, setFieldError });
-            if (res !== false) close();
+            if (res !== false) {
+              close();
+            } else {
+              const firstInvalid = form.querySelector('[aria-invalid="true"]');
+              if (firstInvalid && typeof firstInvalid.focus === 'function') {
+                firstInvalid.focus();
+              }
+            }
           } catch (err) {
             if (formErr) {
               formErr.textContent = err?.message || String(err || 'Error');

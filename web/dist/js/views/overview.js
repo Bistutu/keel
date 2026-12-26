@@ -18,7 +18,8 @@ import {
   formModal,
   confirmDialog,
   toast,
-  prefersReducedMotion,
+  reconcileRows,
+  wireTablist,
 } from '../core/dom.js';
 import { icon } from '../icons.js';
 import {
@@ -91,7 +92,6 @@ export async function mount(el, ctx) {
   let lastUpdatedMs = Date.now();
   let lastSnapMs = 0;
   let lastHist = [];
-  let lastMetrics = { cpu: '', mem: '', disk: '', ss: '' };
   let lastCapsHTML = '';
   let lastAttHTML = '';
   let lastTopoHTML = '';
@@ -103,10 +103,12 @@ export async function mount(el, ctx) {
   let probesPoller = null;
   let ageTimer = null;
   let childScope = null;
+  let tabCtrl = null;
   let doctorData = null;
   let doctorExpanded = false;
   let probeList = [];
-  let probeMenus = [];
+  const probeMenusById = new Map();
+  const probeTargetsById = new Map();
   let autoProbeHandled = false;
 
   const disposeChild = () => {
@@ -121,9 +123,11 @@ export async function mount(el, ctx) {
     chartSync = null;
   };
   const clearProbeMenus = () => {
-    while (probeMenus.length) {
-      try { probeMenus.pop()?.destroy?.(); } catch { /* ignore */ }
+    for (const menu of probeMenusById.values()) {
+      try { menu?.destroy?.(); } catch { /* ignore */ }
     }
+    probeMenusById.clear();
+    probeTargetsById.clear();
   };
   const stopAgeTimer = () => {
     if (ageTimer !== null) {
@@ -171,22 +175,10 @@ export async function mount(el, ctx) {
     );
   };
 
-  const playTabEnter = (body) => {
-    if (!body || prefersReducedMotion()) return;
-    body.classList.remove('view-enter');
-    void body.offsetWidth;
-    body.classList.add('view-enter');
-    body.addEventListener('animationend', () => body.classList.remove('view-enter'), { once: true });
-  };
-
-  const tickValue = (valEl, nextText, key) => {
-    if (!valEl) return;
-    if (lastMetrics[key] && lastMetrics[key] !== nextText) {
-      valEl.classList.add('is-ticking');
-      setTimeout(() => valEl.classList.remove('is-ticking'), 340);
-    }
-    lastMetrics[key] = nextText;
-    valEl.textContent = nextText;
+  const setText = (node, nextText) => {
+    if (!node) return;
+    const str = String(nextText ?? '');
+    if (node.textContent !== str) node.textContent = str;
   };
 
   const setMeter = (barEl, pct) => {
@@ -219,37 +211,31 @@ export async function mount(el, ctx) {
 
     lastUpdatedMs = Date.now();
     const ageLabel = t('liveUpdated', { n: 0 });
-    const ageEl = el.querySelector('#ov-age');
-    if (ageEl) ageEl.textContent = ageLabel;
+    setText(el.querySelector('#ov-age'), ageLabel);
     const staleBanner = el.querySelector('#ov-stale-banner');
     if (staleBanner) staleBanner.hidden = true;
 
     const nodeSub = el.querySelector('#ov-node-sub');
-    if (nodeSub && m.hostname) nodeSub.textContent = `${m.hostname} · ${t('uptimeLabel')} ${formatUptime(m.uptime_seconds)}`;
+    if (nodeSub && m.hostname) setText(nodeSub, `${m.hostname} · ${t('uptimeLabel')} ${formatUptime(m.uptime_seconds)}`);
     const coresEl = el.querySelector('#ov-cpu-cores');
-    if (coresEl && m.cpu_cores) coresEl.textContent = `${m.cpu_cores}c`;
-    tickValue(el.querySelector('#ov-cpu-val'), `${(m.cpu_percent || 0).toFixed(1)}%`, 'cpu');
+    if (coresEl && m.cpu_cores) setText(coresEl, `${m.cpu_cores}c`);
+    setText(el.querySelector('#ov-cpu-val'), `${(m.cpu_percent || 0).toFixed(1)}%`);
     setMeter(el.querySelector('#ov-cpu-bar'), m.cpu_percent);
-    const cpuFoot = el.querySelector('#ov-cpu-foot');
-    if (cpuFoot) cpuFoot.textContent = `${(m.load1 || 0).toFixed(2)} / ${(m.load5 || 0).toFixed(2)} / ${(m.load15 || 0).toFixed(2)}`;
+    setText(el.querySelector('#ov-cpu-foot'), `${(m.load1 || 0).toFixed(2)} / ${(m.load5 || 0).toFixed(2)} / ${(m.load15 || 0).toFixed(2)}`);
 
-    const memUsed = el.querySelector('#ov-mem-used');
-    if (memUsed) memUsed.textContent = formatBytes(m.mem_used_bytes);
-    tickValue(el.querySelector('#ov-mem-val'), `${(m.mem_percent || 0).toFixed(1)}%`, 'mem');
+    setText(el.querySelector('#ov-mem-used'), formatBytes(m.mem_used_bytes));
+    setText(el.querySelector('#ov-mem-val'), `${(m.mem_percent || 0).toFixed(1)}%`);
     setMeter(el.querySelector('#ov-mem-bar'), m.mem_percent);
-    const memFoot = el.querySelector('#ov-mem-foot');
-    if (memFoot) memFoot.textContent = formatBytes(m.mem_total_bytes);
+    setText(el.querySelector('#ov-mem-foot'), formatBytes(m.mem_total_bytes));
 
-    const diskUsed = el.querySelector('#ov-disk-used');
-    if (diskUsed) diskUsed.textContent = formatBytes(m.disk_used_bytes);
-    tickValue(el.querySelector('#ov-disk-val'), `${(m.disk_percent || 0).toFixed(1)}%`, 'disk');
+    setText(el.querySelector('#ov-disk-used'), formatBytes(m.disk_used_bytes));
+    setText(el.querySelector('#ov-disk-val'), `${(m.disk_percent || 0).toFixed(1)}%`);
     setMeter(el.querySelector('#ov-disk-bar'), m.disk_percent);
     const inodePct = Number(m.disk_inode_percent) || 0;
-    const diskFoot = el.querySelector('#ov-disk-foot');
-    if (diskFoot) diskFoot.textContent = `${formatBytes(m.disk_total_bytes)}${inodePct > 0 ? ` · inode ${inodePct.toFixed(0)}%` : ''}`;
+    setText(el.querySelector('#ov-disk-foot'), `${formatBytes(m.disk_total_bytes)}${inodePct > 0 ? ` · inode ${inodePct.toFixed(0)}%` : ''}`);
 
     const platEl = el.querySelector('#ov-plat');
-    if (platEl && m.os) platEl.textContent = `${m.os}/${m.arch || '-'}`;
+    if (platEl && m.os) setText(platEl, `${m.os}/${m.arch || '-'}`);
 
     if (chartsMounted && chartHandles.length === 4 && (range === '1m' || range === '10m')) {
       const pt = {
@@ -313,17 +299,17 @@ export async function mount(el, ctx) {
       </header>
 
       <div class="tabs-underline" role="tablist" id="ov-tabs">
-        ${OVERVIEW_TABS.map(
-          (id) => `<button type="button" class="tab-btn${id === activeTab ? ' active' : ''}" role="tab" aria-selected="${id === activeTab ? 'true' : 'false'}" data-ov-tab="${id}">${icon(TAB_ICONS[id], 14)}<span>${esc(t(TAB_LABEL_KEYS[id]))}</span></button>`
-        ).join('')}
+        ${OVERVIEW_TABS.map((id) => {
+          const on = id === activeTab;
+          const lbl = t(TAB_LABEL_KEYS[id]);
+          return `<button type="button" class="tab-btn${on ? ' active' : ''}" id="ov-tab-${id}" role="tab" aria-selected="${on ? 'true' : 'false'}" tabindex="${on ? '0' : '-1'}" aria-controls="ov-tab-body" data-ov-tab="${id}" data-text="${esc(lbl)}">${icon(TAB_ICONS[id], 14)}<span>${esc(lbl)}</span></button>`;
+        }).join('')}
       </div>
 
-      <div id="ov-tab-body" class="stack-v"></div>
+      <div id="ov-tab-body" class="stack-v" role="tabpanel" aria-labelledby="ov-tab-${activeTab}"></div>
     `;
     bindGo(el);
-    el.querySelectorAll('[data-ov-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => switchTab(btn.dataset.ovTab));
-    });
+    tabCtrl = wireTablist(el.querySelector('#ov-tabs'), (id) => { void switchTab(id); }, { scope: ctx.scope });
   };
 
   const switchTab = async (nextTab) => {
@@ -331,16 +317,14 @@ export async function mount(el, ctx) {
     if (safe === activeTab && el.querySelector('#ov-tab-body')?.children.length) return;
     activeTab = safe;
     syncTabParam(safe === 'overview' ? '' : safe);
-    el.querySelectorAll('[data-ov-tab]').forEach((btn) => {
-      const on = btn.dataset.ovTab === safe;
-      btn.classList.toggle('active', on);
-      btn.setAttribute('aria-selected', on ? 'true' : 'false');
-    });
+    tabCtrl?.sync(safe);
+    const panel = el.querySelector('#ov-tab-body');
+    if (panel) panel.setAttribute('aria-labelledby', `ov-tab-${safe}`);
     stopPollers();
     clearCharts();
     clearProbeMenus();
     disposeChild();
-    await mountActiveTab({ animate: true });
+    await mountActiveTab();
   };
 
   const renderDoctorSlot = () => {
@@ -368,271 +352,9 @@ export async function mount(el, ctx) {
     if (!signal?.aborted && activeTab === 'overview') renderDoctorSlot();
   };
 
-  const buildOverviewTab = (body) => {
-    lastCapsHTML = '';
-    lastAttHTML = '';
-    lastTopoHTML = '';
-    lastAuditHTML = '';
-    body.innerHTML = `
-      <div class="auth-warning" id="ov-stale-banner" role="alert" hidden>
-        ${icon('alertTriangle', 15)}
-        <span id="ov-stale-msg">${esc(t('common.disconnected'))}</span>
-        <span class="spacer"></span>
-        <button type="button" class="btn btn-sm" id="ov-retry">${icon('refresh', 13)}<span>${esc(t('common.retry'))}</span></button>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">${esc(t('attentionTitle'))}</h2>
-            <div class="card-sub" id="ov-node-sub">-</div>
-          </div>
-          <span class="row gap-xs" id="ov-caps"></span>
-        </div>
-        <div id="ov-attention"></div>
-      </div>
-
-      <div class="grid-4">
-        <div class="metric">
-          <div class="metric-label"><span>${esc(t('cpuLabel'))}</span><span class="num" id="ov-cpu-cores">-</span></div>
-          <div class="metric-val" id="ov-cpu-val">0.0%</div>
-          <progress class="meter-bar" id="ov-cpu-bar" max="100" value="0"></progress>
-          <div class="metric-foot num" id="ov-cpu-foot">-</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label"><span>${esc(t('memLabel'))}</span><span class="num" id="ov-mem-used">-</span></div>
-          <div class="metric-val" id="ov-mem-val">0.0%</div>
-          <progress class="meter-bar" id="ov-mem-bar" max="100" value="0"></progress>
-          <div class="metric-foot num" id="ov-mem-foot">-</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label"><span>${esc(t('diskLabel'))}</span><span class="num" id="ov-disk-used">-</span></div>
-          <div class="metric-val" id="ov-disk-val">0.0%</div>
-          <progress class="meter-bar" id="ov-disk-bar" max="100" value="0"></progress>
-          <div class="metric-foot num" id="ov-disk-foot">-</div>
-        </div>
-        <div class="metric">
-          <div class="metric-label"><span>${esc(t('sitesAndStacksLabel'))}</span><span class="num" id="ov-plat">-</span></div>
-          <div class="metric-val" id="ov-ss-val">0 / 0</div>
-          <div class="metric-foot num" id="ov-ss-foot">-</div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <div class="live-strip">
-            <span class="live-pill${intervalMs === 0 ? ' is-paused' : ''}" id="ov-live-pill">
-              <span class="dot ${intervalMs === 0 ? '' : 'ok pulse'}" id="ov-live-dot"></span>
-              <span id="ov-live-txt">${esc(t(intervalMs === 0 ? 'livePaused' : 'liveLabel'))}</span>
-            </span>
-            <span class="num" id="ov-age">${esc(t('liveUpdated', { n: 0 }))}</span>
-            <select class="select toolbar-select text-xs" id="ov-interval" aria-label="${esc(t('liveLabel'))}">
-              ${INTERVAL_OPTS.map((o) => `<option value="${o.val}"${Number(o.val) === intervalMs ? ' selected' : ''}>${esc(o.labelKey ? t(o.labelKey) : o.label)}</option>`).join('')}
-            </select>
-            <button type="button" class="btn btn-icon sm" id="ov-refresh" aria-label="${esc(t('refresh'))}">${icon('refresh', 13)}</button>
-          </div>
-          <div id="ov-range-wrap">${renderTimeRangeSelector(range)}</div>
-        </div>
-        <div class="card-body">
-          <div class="chart-grid-2" id="ov-charts"></div>
-        </div>
-      </div>
-
-      <div id="ov-doctor-slot"></div>
-
-      <div class="grid-2">
-        <div class="card">
-          ${cardHead({
-            title: t('topologyTitle'),
-            subtitle: t('topologySub'),
-            actionsHTML: `<button type="button" class="btn btn-sm btn-ghost" id="ov-open-topo">${esc(t('all'))}</button>`,
-          })}
-          <div class="card-body" id="ov-topo"></div>
-        </div>
-
-        <div class="card">
-          ${cardHead({
-            title: t('recentAudit'),
-            actionsHTML: `<button type="button" class="btn btn-sm btn-ghost" data-go="alerts?tab=audit">${esc(t('all'))}</button>`,
-          })}
-          <div class="table-wrap is-cards">
-            <table class="responsive-table"><tbody id="ov-audit"></tbody></table>
-          </div>
-        </div>
-      </div>
-    `;
-
-    bindGo(body);
-    body.querySelector('#ov-open-topo')?.addEventListener('click', () => switchTab('topology'));
-    body.querySelector('#ov-retry')?.addEventListener('click', () => loadOverview(ctx.scope.signal));
-    body.querySelector('#ov-refresh')?.addEventListener('click', (e) =>
-      withBusy(e.currentTarget, () => loadOverview(ctx.scope.signal))
-    );
-    body.querySelector('#ov-interval')?.addEventListener('change', (e) => {
-      const wasPaused = intervalMs === 0;
-      intervalMs = Number(e.target.value) || 0;
-      try { localStorage.setItem(LIVE_KEY, String(intervalMs)); } catch { /* ignore */ }
-      const pill = el.querySelector('#ov-live-pill');
-      const dot = el.querySelector('#ov-live-dot');
-      const txt = el.querySelector('#ov-live-txt');
-      if (pill) pill.classList.toggle('is-paused', intervalMs === 0);
-      if (dot) dot.className = `dot ${intervalMs === 0 ? '' : 'ok pulse'}`;
-      if (txt) txt.textContent = t(intervalMs === 0 ? 'livePaused' : 'liveLabel');
-      restartOverviewPoller();
-      if (wasPaused && intervalMs > 0) {
-        void loadOverview(ctx.scope.signal);
-      }
-    });
-
-    const bindRanges = () => {
-      body.querySelectorAll('[data-chart-range]').forEach((b) =>
-        b.addEventListener('click', () => {
-          range = b.dataset.chartRange;
-          ctx.store.set({ chartRange: range });
-          try { localStorage.setItem('keel_chart_range', range); } catch { /* ignore */ }
-          body.querySelector('#ov-range-wrap').innerHTML = renderTimeRangeSelector(range);
-          bindRanges();
-          void loadOverview(ctx.scope.signal);
-        })
-      );
-    };
-    bindRanges();
-  };
-
-  const loadOverview = async (signal) => {
-    const staleBanner = el.querySelector('#ov-stale-banner');
-    let snap = null;
-    try {
-      snap = await keelAPI.snapshot(range, signal);
-    } catch {
-      try {
-        snap = await keelAPI.overview(signal);
-      } catch {
-        if (!signal?.aborted) {
-          if (staleBanner) staleBanner.hidden = false;
-          ctx.updateMeta({ connOk: false });
-        }
-        return;
-      }
-    }
-    if (signal?.aborted || activeTab !== 'overview') return;
-    if (staleBanner) staleBanner.hidden = true;
-
-    const overview = snap?.overview || snap || {};
-    const caps = snap?.capabilities || {};
-    const h = overview.host || snap?.host || {};
-    const att = asArray(overview.attention || snap?.attention);
-    const counts = overview.counts || snap?.counts || {};
-    const hist = asArray(
-      Array.isArray(snap?.history) && snap.history.length > 0
-        ? snap.history
-        : (overview.history ?? snap?.history)
-    );
-    const audit = asArray(overview.recent_audit || snap?.recent_audit);
-    const topo = snap?.topology || {};
-    const measuredWidths = chartsMounted && chartHandles.length > 0
-      ? chartHandles.map((ch) => (typeof ch.measure === 'function' ? ch.measure() : null))
-      : null;
-
-    lastSnapMs = Date.now();
-    lastHist = hist;
-    lastUpdatedMs = lastSnapMs;
-    const ageLabel = t('liveUpdated', { n: 0 });
-    const ageEl = el.querySelector('#ov-age');
-    if (ageEl) ageEl.textContent = ageLabel;
-
-    ctx.updateMeta({
-      connOk: true,
-      counts: {
-        ...counts,
-        active_alerts: asArray(snap?.active_alerts).length || counts.active_alerts || 0,
-      },
-      version: overview.version || caps.version || '',
-      deadman: overview.deadman,
-    });
-
-    const nodeSub = el.querySelector('#ov-node-sub');
-    if (nodeSub) nodeSub.textContent = `${h.hostname || '-'} · ${t('uptimeLabel')} ${formatUptime(h.uptime_seconds)}`;
-
-    const capsEl = el.querySelector('#ov-caps');
-    if (capsEl) {
-      const proxyName = overview.proxy_engine || caps.proxy_engine || 'dryrun';
-      const capChips = [
-        [t('site.engine'), proxyName, true],
-        ['Docker', overview.docker_available || caps.docker ? t('common.on') : t('common.off'), Boolean(overview.docker_available || caps.docker)],
-        ['Git', overview.git_enabled || caps.git_enabled ? t('common.on') : t('common.off'), Boolean(overview.git_enabled || caps.git_enabled)],
-        ['systemd', caps.init_system === 'systemd' ? t('common.on') : t('common.off'), caps.init_system === 'systemd'],
-      ]
-        .map(([k, v, ok]) => `<span class="badge${ok ? ' ok' : ''}">${esc(k)}: ${esc(v)}</span>`)
-        .join(' ');
-      if (capChips !== lastCapsHTML) {
-        lastCapsHTML = capChips;
-        capsEl.innerHTML = capChips;
-      }
-    }
-
-    const attEl = el.querySelector('#ov-attention');
-    if (attEl) {
-      const attHTML =
-        att.length === 0
-          ? `<div class="attention-item"><div class="attention-left"><span class="dot ok"></span><div><div class="attention-title">${esc(t('healthyTitle'))}</div><div class="attention-detail">${esc(t('healthyDesc'))}</div></div></div></div>`
-          : att
-              .map((it) => {
-                const txt = localizedAttention(it, t);
-                return `<div class="attention-item">
-                  <div class="attention-left">
-                    <span class="dot ${esc(it.severity)}"></span>
-                    <div>
-                      <div class="attention-title">${esc(txt.title)}</div>
-                      <div class="attention-detail">${esc(txt.detail)}</div>
-                    </div>
-                  </div>
-                  ${it.action_route ? `<button type="button" class="btn btn-sm" data-go="${esc(it.action_route)}">${esc(txt.actionLabel || t('edit'))}</button>` : ''}
-                </div>`;
-              })
-              .join('');
-      if (attHTML !== lastAttHTML) {
-        lastAttHTML = attHTML;
-        attEl.innerHTML = attHTML;
-        bindGo(attEl);
-      }
-    }
-
-    el.querySelector('#ov-cpu-cores').textContent = `${h.cpu_cores || 0}c`;
-    tickValue(el.querySelector('#ov-cpu-val'), `${(h.cpu_percent || 0).toFixed(1)}%`, 'cpu');
-    setMeter(el.querySelector('#ov-cpu-bar'), h.cpu_percent);
-    el.querySelector('#ov-cpu-foot').textContent = `${(h.load1 || 0).toFixed(2)} / ${(h.load5 || 0).toFixed(2)} / ${(h.load15 || 0).toFixed(2)}`;
-
-    el.querySelector('#ov-mem-used').textContent = formatBytes(h.mem_used_bytes);
-    tickValue(el.querySelector('#ov-mem-val'), `${(h.mem_percent || 0).toFixed(1)}%`, 'mem');
-    setMeter(el.querySelector('#ov-mem-bar'), h.mem_percent);
-    el.querySelector('#ov-mem-foot').textContent = formatBytes(h.mem_total_bytes);
-
-    el.querySelector('#ov-disk-used').textContent = formatBytes(h.disk_used_bytes);
-    tickValue(el.querySelector('#ov-disk-val'), `${(h.disk_percent || 0).toFixed(1)}%`, 'disk');
-    setMeter(el.querySelector('#ov-disk-bar'), h.disk_percent);
-    const inodePct = Number(h.disk_inode_percent) || 0;
-    el.querySelector('#ov-disk-foot').textContent = `${formatBytes(h.disk_total_bytes)}${inodePct > 0 ? ` · inode ${inodePct.toFixed(0)}%` : ''}`;
-
-    el.querySelector('#ov-plat').textContent = `${h.os || '-'}/${h.arch || '-'}`;
-    tickValue(el.querySelector('#ov-ss-val'), `${counts.sites || 0} / ${counts.stacks || 0}`, 'ss');
-    const sitesN = Number(counts.sites) || 0;
-    const stacksN = Number(counts.stacks) || 0;
-    const svcN = Number(counts.services) || 0;
-    const planN = Number(counts.pending_plans) || 0;
-    const driftN = Number(counts.drift) || 0;
-    const curLang = typeof ctx.lang === 'function' ? ctx.lang() : ctx.lang;
-    el.querySelector('#ov-ss-foot').textContent = [
-      tp(sitesN, 'overview.siteOne', 'overview.siteMany', { n: sitesN }, curLang),
-      tp(stacksN, 'apps.countOne', 'apps.countMany', { n: stacksN }, curLang),
-      tp(svcN, 'overview.svcOne', 'overview.svcMany', { n: svcN }, curLang),
-      t('overview.pendingCount', { n: planN }),
-      tp(driftN, 'overview.editOne', 'overview.editMany', { n: driftN }, curLang),
-    ].join(' · ');
-
-    // In-place chart updates: mount once, then mutate SVG geometry without losing hover/focus.
+  const buildChartConfigs = (hist) => {
     const timestamps = hist.map((p) => p.timestamp || p.ts || '');
-    const cfgs = [
+    return [
       {
         id: 'ov-cpu',
         title: t('cpuLabel'),
@@ -674,7 +396,287 @@ export async function mount(el, ctx) {
         formatValue: (v) => formatBps(v),
       },
     ];
+  };
 
+  const buildOverviewTab = (body) => {
+    lastCapsHTML = '';
+    lastAttHTML = '';
+    lastTopoHTML = '';
+    lastAuditHTML = '';
+    body.innerHTML = `
+      <div class="auth-warning" id="ov-stale-banner" role="alert" hidden>
+        ${icon('alertTriangle', 15)}
+        <span id="ov-stale-msg">${esc(t('common.disconnected'))}</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-sm" id="ov-retry">${icon('refresh', 13)}<span>${esc(t('common.retry'))}</span></button>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">${esc(t('attentionTitle'))}</h2>
+            <div class="card-sub" id="ov-node-sub">—</div>
+          </div>
+          <div class="toolbar gap-sm text-xs subtle" id="ov-caps"></div>
+        </div>
+        <div id="ov-attention"><div class="card-body"><div class="skel skel-sm"></div></div></div>
+      </div>
+
+      <div class="grid-4">
+        <button type="button" class="metric is-clickable" data-go="overview?tab=processes">
+          <span class="metric-label w-full"><span>${esc(t('cpuLabel'))}</span><span class="num" id="ov-cpu-cores">—</span></span>
+          <span class="metric-val" id="ov-cpu-val">—</span>
+          <progress class="meter-bar" id="ov-cpu-bar" max="100" value="0"></progress>
+          <span class="metric-foot num" id="ov-cpu-foot">—</span>
+        </button>
+        <button type="button" class="metric is-clickable" data-go="overview?tab=processes">
+          <span class="metric-label w-full"><span>${esc(t('memLabel'))}</span><span class="num" id="ov-mem-used">—</span></span>
+          <span class="metric-val" id="ov-mem-val">—</span>
+          <progress class="meter-bar" id="ov-mem-bar" max="100" value="0"></progress>
+          <span class="metric-foot num" id="ov-mem-foot">—</span>
+        </button>
+        <button type="button" class="metric is-clickable" data-go="files">
+          <span class="metric-label w-full"><span>${esc(t('diskLabel'))}</span><span class="num" id="ov-disk-used">—</span></span>
+          <span class="metric-val" id="ov-disk-val">—</span>
+          <progress class="meter-bar" id="ov-disk-bar" max="100" value="0"></progress>
+          <span class="metric-foot num" id="ov-disk-foot">—</span>
+        </button>
+        <button type="button" class="metric is-clickable" data-go="sites">
+          <span class="metric-label w-full"><span>${esc(t('sitesAndStacksLabel'))}</span><span class="num" id="ov-plat">—</span></span>
+          <span class="metric-val" id="ov-ss-val">—</span>
+          <span class="metric-foot num" id="ov-ss-foot">—</span>
+        </button>
+      </div>
+
+      <section class="stack-v" aria-label="${esc(t('liveLabel'))}">
+        <div class="row-between">
+          <div class="live-strip">
+            <span class="live-pill${intervalMs === 0 ? ' is-paused' : ''}" id="ov-live-pill">
+              <span class="dot ${intervalMs === 0 ? '' : 'ok'}" id="ov-live-dot"></span>
+              <span id="ov-live-txt">${esc(t(intervalMs === 0 ? 'livePaused' : 'liveLabel'))}</span>
+            </span>
+            <span class="num" id="ov-age">${esc(t('liveUpdated', { n: 0 }))}</span>
+            <select class="select toolbar-select text-xs" id="ov-interval" aria-label="${esc(t('liveLabel'))}">
+              ${INTERVAL_OPTS.map((o) => `<option value="${o.val}"${Number(o.val) === intervalMs ? ' selected' : ''}>${esc(o.labelKey ? t(o.labelKey) : o.label)}</option>`).join('')}
+            </select>
+            <button type="button" class="btn btn-icon sm" id="ov-refresh" aria-label="${esc(t('refresh'))}">${icon('refresh', 13)}</button>
+          </div>
+          <div id="ov-range-wrap">${renderTimeRangeSelector(range)}</div>
+        </div>
+        <div class="chart-grid-2" id="ov-charts">
+          <div class="chart-card"><div class="chart-head"><span class="chart-title">${esc(t('cpuLabel'))}</span></div><div class="chart-frame"><div class="skel skel-lg w-full"></div></div></div>
+          <div class="chart-card"><div class="chart-head"><span class="chart-title">${esc(t('memLabel'))}</span></div><div class="chart-frame"><div class="skel skel-lg w-full"></div></div></div>
+          <div class="chart-card"><div class="chart-head"><span class="chart-title">${esc(t('netLabel'))}</span></div><div class="chart-frame"><div class="skel skel-lg w-full"></div></div></div>
+          <div class="chart-card"><div class="chart-head"><span class="chart-title">${esc(t('diskIOLabel'))}</span></div><div class="chart-frame"><div class="skel skel-lg w-full"></div></div></div>
+        </div>
+      </section>
+
+      <div id="ov-doctor-slot"></div>
+
+      <div class="grid-2">
+        <div class="card">
+          ${cardHead({
+            title: t('topologyTitle'),
+            subtitle: t('topologySub'),
+            actionsHTML: `<button type="button" class="btn btn-sm btn-ghost" id="ov-open-topo">${esc(t('all'))}</button>`,
+          })}
+          <div class="card-body" id="ov-topo"></div>
+        </div>
+
+        <div class="card">
+          ${cardHead({
+            title: t('recentAudit'),
+            actionsHTML: `<button type="button" class="btn btn-sm btn-ghost" data-go="alerts?tab=audit">${esc(t('all'))}</button>`,
+          })}
+          <div class="table-wrap is-cards">
+            <table class="responsive-table"><tbody id="ov-audit"></tbody></table>
+          </div>
+        </div>
+      </div>
+    `;
+
+    bindGo(body);
+    body.querySelector('#ov-open-topo')?.addEventListener('click', () => switchTab('topology'));
+    body.querySelector('#ov-retry')?.addEventListener('click', () => loadOverview(ctx.scope.signal));
+    body.querySelector('#ov-refresh')?.addEventListener('click', (e) =>
+      withBusy(e.currentTarget, () => loadOverview(ctx.scope.signal))
+    );
+    body.querySelector('#ov-interval')?.addEventListener('change', (e) => {
+      const wasPaused = intervalMs === 0;
+      intervalMs = Number(e.target.value) || 0;
+      try { localStorage.setItem(LIVE_KEY, String(intervalMs)); } catch { /* ignore */ }
+      const pill = el.querySelector('#ov-live-pill');
+      const dot = el.querySelector('#ov-live-dot');
+      const txt = el.querySelector('#ov-live-txt');
+      if (pill) pill.classList.toggle('is-paused', intervalMs === 0);
+      if (dot) dot.className = `dot ${intervalMs === 0 ? '' : 'ok'}`;
+      if (txt) txt.textContent = t(intervalMs === 0 ? 'livePaused' : 'liveLabel');
+      restartOverviewPoller();
+      if (wasPaused && intervalMs > 0) {
+        void loadOverview(ctx.scope.signal);
+      }
+    });
+
+    const rangeWrap = body.querySelector('#ov-range-wrap');
+    rangeWrap?.addEventListener('click', (e) => {
+      const b = e.target.closest?.('[data-chart-range]');
+      if (!b) return;
+      const nextRange = b.dataset.chartRange;
+      if (!TIME_RANGES.includes(nextRange) || nextRange === range) return;
+      range = nextRange;
+      ctx.store.set({ chartRange: range });
+      try { localStorage.setItem('keel_chart_range', range); } catch { /* ignore */ }
+      rangeWrap.querySelectorAll('[data-chart-range]').forEach((btn) => {
+        const on = btn.dataset.chartRange === range;
+        btn.classList.toggle('active', on);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      void loadOverview(ctx.scope.signal);
+    });
+  };
+
+  const loadOverview = async (signal) => {
+    const staleBanner = el.querySelector('#ov-stale-banner');
+    let snap = null;
+    try {
+      snap = await keelAPI.snapshot(range, signal);
+    } catch {
+      try {
+        snap = await keelAPI.overview(signal);
+      } catch {
+        if (!signal?.aborted) {
+          if (staleBanner) staleBanner.hidden = false;
+          const attEl = el.querySelector('#ov-attention');
+          if (attEl && attEl.querySelector('.skel')) {
+            attEl.innerHTML = `<div class="card-body"><div class="subtle text-sm">${esc(t('common.disconnected'))}</div></div>`;
+          }
+          const chartsWrap = el.querySelector('#ov-charts');
+          if (chartsWrap && !chartsMounted && chartsWrap.querySelector('.skel')) {
+            const emptyCfgs = buildChartConfigs([]);
+            chartsWrap.innerHTML = emptyCfgs.map((c) => renderAreaChart(c)).join('');
+            chartSync = createChartSyncGroup('overview');
+            chartHandles = emptyCfgs.map((cfg) => mountAreaChart(chartsWrap, cfg, chartSync));
+            chartsMounted = true;
+          }
+          ctx.updateMeta({ connOk: false });
+        }
+        return;
+      }
+    }
+    if (signal?.aborted || activeTab !== 'overview') return;
+    if (staleBanner) staleBanner.hidden = true;
+
+    const overview = snap?.overview || snap || {};
+    const caps = snap?.capabilities || {};
+    const h = overview.host || snap?.host || {};
+    const att = asArray(overview.attention || snap?.attention);
+    const counts = overview.counts || snap?.counts || {};
+    const hist = asArray(
+      Array.isArray(snap?.history) && snap.history.length > 0
+        ? snap.history
+        : (overview.history ?? snap?.history)
+    );
+    const audit = asArray(overview.recent_audit || snap?.recent_audit);
+    const topo = snap?.topology || {};
+    const measuredWidths = chartsMounted && chartHandles.length > 0
+      ? chartHandles.map((ch) => (typeof ch.measure === 'function' ? ch.measure() : null))
+      : null;
+
+    lastSnapMs = Date.now();
+    lastHist = hist;
+    lastUpdatedMs = lastSnapMs;
+    const ageLabel = t('liveUpdated', { n: 0 });
+    setText(el.querySelector('#ov-age'), ageLabel);
+
+    ctx.updateMeta({
+      connOk: true,
+      counts: {
+        ...counts,
+        active_alerts: asArray(snap?.active_alerts).length || counts.active_alerts || 0,
+      },
+      version: overview.version || caps.version || '',
+      deadman: overview.deadman,
+    });
+
+    setText(el.querySelector('#ov-node-sub'), `${h.hostname || '-'} · ${t('uptimeLabel')} ${formatUptime(h.uptime_seconds)}`);
+
+    const capsEl = el.querySelector('#ov-caps');
+    if (capsEl) {
+      const proxyName = overview.proxy_engine || caps.proxy_engine || 'dryrun';
+      const capItems = [
+        [t('site.engine'), proxyName, proxyName !== 'dryrun'],
+        ['Docker', overview.docker_available || caps.docker ? t('common.on') : t('common.off'), Boolean(overview.docker_available || caps.docker)],
+        ['Git', overview.git_enabled || caps.git_enabled ? t('common.on') : t('common.off'), Boolean(overview.git_enabled || caps.git_enabled)],
+        ['systemd', caps.init_system === 'systemd' ? t('common.on') : t('common.off'), caps.init_system === 'systemd'],
+      ]
+        .map(
+          ([k, v, ok]) => `<span class="row gap-xs nowrap"><span class="dot dot-inline ${ok ? 'ok' : ''}"></span><span>${esc(k)}</span><span class="mono ${ok ? 'muted' : 'faint'}">${esc(v)}</span></span>`
+        )
+        .join('');
+      if (capItems !== lastCapsHTML) {
+        lastCapsHTML = capItems;
+        capsEl.innerHTML = capItems;
+      }
+    }
+
+    const attEl = el.querySelector('#ov-attention');
+    if (attEl) {
+      const attHTML =
+        att.length === 0
+          ? `<div class="attention-item"><div class="attention-left"><span class="dot ok"></span><div><div class="attention-title">${esc(t('healthyTitle'))}</div><div class="attention-detail">${esc(t('healthyDesc'))}</div></div></div></div>`
+          : att
+              .map((it) => {
+                const txt = localizedAttention(it, t);
+                return `<div class="attention-item">
+                  <div class="attention-left">
+                    <span class="dot ${esc(it.severity)}"></span>
+                    <div>
+                      <div class="attention-title">${esc(txt.title)}</div>
+                      <div class="attention-detail">${esc(txt.detail)}</div>
+                    </div>
+                  </div>
+                  ${it.action_route ? `<button type="button" class="btn btn-sm" data-go="${esc(it.action_route)}">${esc(txt.actionLabel || t('edit'))}</button>` : ''}
+                </div>`;
+              })
+              .join('');
+      if (attHTML !== lastAttHTML) {
+        lastAttHTML = attHTML;
+        attEl.innerHTML = attHTML;
+        bindGo(attEl);
+      }
+    }
+
+    setText(el.querySelector('#ov-cpu-cores'), `${h.cpu_cores || 0}c`);
+    setText(el.querySelector('#ov-cpu-val'), `${(h.cpu_percent || 0).toFixed(1)}%`);
+    setMeter(el.querySelector('#ov-cpu-bar'), h.cpu_percent);
+    setText(el.querySelector('#ov-cpu-foot'), `${(h.load1 || 0).toFixed(2)} / ${(h.load5 || 0).toFixed(2)} / ${(h.load15 || 0).toFixed(2)}`);
+
+    setText(el.querySelector('#ov-mem-used'), formatBytes(h.mem_used_bytes));
+    setText(el.querySelector('#ov-mem-val'), `${(h.mem_percent || 0).toFixed(1)}%`);
+    setMeter(el.querySelector('#ov-mem-bar'), h.mem_percent);
+    setText(el.querySelector('#ov-mem-foot'), formatBytes(h.mem_total_bytes));
+
+    setText(el.querySelector('#ov-disk-used'), formatBytes(h.disk_used_bytes));
+    setText(el.querySelector('#ov-disk-val'), `${(h.disk_percent || 0).toFixed(1)}%`);
+    setMeter(el.querySelector('#ov-disk-bar'), h.disk_percent);
+    const inodePct = Number(h.disk_inode_percent) || 0;
+    setText(el.querySelector('#ov-disk-foot'), `${formatBytes(h.disk_total_bytes)}${inodePct > 0 ? ` · inode ${inodePct.toFixed(0)}%` : ''}`);
+
+    setText(el.querySelector('#ov-plat'), `${h.os || '-'}/${h.arch || '-'}`);
+    const sitesN = Number(counts.sites) || 0;
+    const stacksN = Number(counts.stacks) || 0;
+    const svcN = Number(counts.services) || 0;
+    const planN = Number(counts.pending_plans) || 0;
+    const driftN = Number(counts.drift) || 0;
+    setText(el.querySelector('#ov-ss-val'), `${sitesN} / ${stacksN}`);
+    const curLang = typeof ctx.lang === 'function' ? ctx.lang() : ctx.lang;
+    const ssParts = [tp(svcN, 'overview.svcOne', 'overview.svcMany', { n: svcN }, curLang)];
+    if (planN > 0) ssParts.push(t('overview.pendingCount', { n: planN }));
+    if (driftN > 0) ssParts.push(tp(driftN, 'overview.editOne', 'overview.editMany', { n: driftN }, curLang));
+    setText(el.querySelector('#ov-ss-foot'), ssParts.join(' · '));
+
+    // In-place chart updates: mount once, then mutate SVG geometry without losing hover/focus.
+    const cfgs = buildChartConfigs(hist);
     const chartsWrap = el.querySelector('#ov-charts');
     if (chartsWrap) {
       if (!chartsMounted || chartHandles.length !== cfgs.length) {
@@ -754,13 +756,17 @@ export async function mount(el, ctx) {
                 <th>${esc(t('probes.name'))}</th>
                 <th>${esc(t('probes.type'))}</th>
                 <th>${esc(t('probes.state'))}</th>
-                <th>${esc(t('probes.latency'))}</th>
-                <th>${esc(t('probes.uptime'))}</th>
-                <th>${esc(t('probes.tlsDays'))}</th>
+                <th class="num">${esc(t('probes.latency'))}</th>
+                <th class="num">${esc(t('probes.uptime'))}</th>
+                <th class="num">${esc(t('probes.tlsDays'))}</th>
                 <th>${esc(t('common.actions'))}</th>
               </tr>
             </thead>
-            <tbody id="ov-probes-body"></tbody>
+            <tbody id="ov-probes-body">
+              <tr><td colspan="7"><div class="skel skel-sm"></div></td></tr>
+              <tr><td colspan="7"><div class="skel skel-sm"></div></td></tr>
+              <tr><td colspan="7"><div class="skel skel-sm"></div></td></tr>
+            </tbody>
           </table>
         </div>
       </div>
@@ -814,16 +820,131 @@ export async function mount(el, ctx) {
     } catch (err) { toast(err.message, 'error'); }
   };
 
+  const createProbeRow = (st, idx) => {
+    const tgt = st?.target || {};
+    const id = String(tgt.id || idx);
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td class="col-primary">
+        <div class="fw-500" data-p-name></div>
+        <div class="mono text-xs subtle truncate max-w-220" data-p-url></div>
+      </td>
+      <td data-label="${esc(t('probes.type'))}"><span class="badge info" data-p-type></span></td>
+      <td data-label="${esc(t('probes.state'))}" data-p-state></td>
+      <td class="mono num text-xs nowrap" data-label="${esc(t('probes.latency'))}" data-p-lat></td>
+      <td class="mono num text-xs nowrap" data-label="${esc(t('probes.uptime'))}" data-p-up></td>
+      <td class="mono num text-xs nowrap" data-label="${esc(t('probes.tlsDays'))}" data-p-tls></td>
+      <td class="col-actions"><div class="table-actions">
+        <button type="button" class="btn btn-sm" data-pr-run="${esc(tgt.id || '')}">${esc(t('probes.run'))}</button>
+        <button type="button" class="btn btn-sm btn-ghost" data-pr-hist="${esc(tgt.id || '')}" data-pr-name="${esc(tgt.name || tgt.id || '')}">${esc(t('probes.history'))}</button>
+        <span data-pr-menu></span>
+      </div></td>
+    `;
+    probeTargetsById.set(id, tgt);
+    const slot = tr.querySelector('[data-pr-menu]');
+    if (slot && tgt.id) {
+      const menu = createOverflowMenu(
+        [
+          {
+            label: t('common.edit'),
+            icon: 'edit',
+            onClick: () => openProbeFormModal(probeTargetsById.get(id) || tgt),
+          },
+          {
+            label: t('probes.alertOnDown'),
+            icon: 'bell',
+            onClick: () => {
+              const latest = probeTargetsById.get(id) || tgt;
+              ctx.navigate('alerts', { params: { tab: 'rules', type: 'probe_down', target: latest.id || tgt.id } });
+            },
+          },
+          { divider: true },
+          {
+            label: t('common.delete'),
+            icon: 'trash',
+            danger: true,
+            onClick: () => {
+              const latest = probeTargetsById.get(id) || tgt;
+              deleteProbe(latest.id || tgt.id, latest.name || latest.id || tgt.id);
+            },
+          },
+        ],
+        { label: t('common.moreActions') }
+      );
+      probeMenusById.set(id, menu);
+      slot.replaceChildren(menu);
+    }
+    return tr;
+  };
+
+  const patchProbeRow = (row, st, idx) => {
+    const tgt = st?.target || {};
+    const id = String(tgt.id || idx);
+    probeTargetsById.set(id, tgt);
+    const lat = st?.latest || null;
+    const state = st?.state || 'unknown';
+    const nameTxt = tgt.name || tgt.id || '-';
+    const urlTxt = tgt.url_or_addr || '';
+    const typeTxt = String(tgt.type || 'http').toUpperCase();
+    const latencyTxt = lat ? `${Number(lat.latency_ms || 0)} ms` : '-';
+    const uptimeTxt = Number(st?.samples || 0) > 0 ? `${Number(st.uptime_pct || 0).toFixed(1)}%` : '-';
+    const hasTls = lat && lat.tls_days_left !== undefined && lat.tls_days_left !== null;
+    const tlsTxt = hasTls ? `${lat.tls_days_left}d` : '-';
+    const tlsWarn = hasTls && lat.tls_days_left <= 14;
+
+    setText(row.querySelector('[data-p-name]'), nameTxt);
+    const urlEl = row.querySelector('[data-p-url]');
+    if (urlEl) {
+      setText(urlEl, urlTxt);
+      if (urlEl.title !== urlTxt) urlEl.title = urlTxt;
+    }
+    setText(row.querySelector('[data-p-type]'), typeTxt);
+
+    const stateEl = row.querySelector('[data-p-state]');
+    if (stateEl && stateEl.dataset.probeState !== state) {
+      stateEl.dataset.probeState = state;
+      stateEl.innerHTML = badgeForStatus(state);
+    }
+    setText(row.querySelector('[data-p-lat]'), latencyTxt);
+    setText(row.querySelector('[data-p-up]'), uptimeTxt);
+    const tlsEl = row.querySelector('[data-p-tls]');
+    if (tlsEl) {
+      setText(tlsEl, tlsTxt);
+      tlsEl.classList.toggle('text-danger', Boolean(tlsWarn));
+    }
+    const runBtn = row.querySelector('[data-pr-run]');
+    if (runBtn && runBtn.dataset.prRun !== String(tgt.id || '')) {
+      runBtn.dataset.prRun = String(tgt.id || '');
+    }
+    const histBtn = row.querySelector('[data-pr-hist]');
+    if (histBtn) {
+      if (histBtn.dataset.prHist !== String(tgt.id || '')) histBtn.dataset.prHist = String(tgt.id || '');
+      if (histBtn.dataset.prName !== nameTxt) histBtn.dataset.prName = nameTxt;
+    }
+  };
+
+  const onProbeRowRemove = (row) => {
+    const key = row?.dataset?.rowKey;
+    if (!key) return;
+    const menu = probeMenusById.get(key);
+    if (menu) {
+      try { menu.destroy?.(); } catch { /* ignore */ }
+      probeMenusById.delete(key);
+    }
+    probeTargetsById.delete(key);
+  };
+
   const renderProbes = (list, errMsg = '') => {
     const tbody = el.querySelector('#ov-probes-body');
     if (!tbody) return;
-    clearProbeMenus();
     probeList = list;
     if (errMsg) {
+      clearProbeMenus();
       tbody.innerHTML = `<tr><td colspan="7" class="empty-cell"><div class="empty">${esc(errMsg)}</div></td></tr>`;
       return;
     }
     if (list.length === 0) {
+      clearProbeMenus();
       tbody.innerHTML = `<tr><td colspan="7" class="empty-cell">${emptyState({
         iconName: 'activity',
         title: t('probes.empty'),
@@ -833,60 +954,19 @@ export async function mount(el, ctx) {
       return;
     }
 
-    tbody.innerHTML = list
-      .map((st, idx) => {
-        const tgt = st.target || {};
-        const lat = st.latest || null;
-        const state = st.state || 'unknown';
-        const latencyTxt = lat ? `${Number(lat.latency_ms || 0)} ms` : '-';
-        const uptimeTxt = Number(st.samples || 0) > 0 ? `${Number(st.uptime_pct || 0).toFixed(1)}%` : '-';
-        const tlsTxt = lat && lat.tls_days_left !== undefined && lat.tls_days_left !== null ? `${lat.tls_days_left}d` : '-';
-        const tlsClass = lat && lat.tls_days_left !== undefined && lat.tls_days_left !== null && lat.tls_days_left <= 14 ? ' text-danger' : '';
-        return `<tr>
-          <td class="col-primary"><div class="fw-500">${esc(tgt.name || tgt.id || '-')}</div><div class="mono text-xs subtle">${esc(tgt.url_or_addr || '')}</div></td>
-          <td data-label="${esc(t('probes.type'))}"><span class="badge info">${esc(String(tgt.type || 'http').toUpperCase())}</span></td>
-          <td data-label="${esc(t('probes.state'))}">${badgeForStatus(state)}</td>
-          <td class="mono num text-xs nowrap" data-label="${esc(t('probes.latency'))}">${esc(latencyTxt)}</td>
-          <td class="mono num text-xs nowrap" data-label="${esc(t('probes.uptime'))}">${esc(uptimeTxt)}</td>
-          <td class="mono num text-xs nowrap${tlsClass}" data-label="${esc(t('probes.tlsDays'))}">${esc(tlsTxt)}</td>
-          <td class="col-actions"><div class="table-actions">
-            <button type="button" class="btn btn-sm" data-pr-run="${esc(tgt.id)}">${esc(t('probes.run'))}</button>
-            <button type="button" class="btn btn-sm btn-ghost" data-pr-hist="${esc(tgt.id)}" data-pr-name="${esc(tgt.name || tgt.id)}">${esc(t('probes.history'))}</button>
-            <span data-pr-menu="${idx}"></span>
-          </div></td>
-        </tr>`;
-      })
-      .join('');
-
-    list.forEach((st, idx) => {
-      const tgt = st.target || {};
-      const slot = tbody.querySelector(`[data-pr-menu="${idx}"]`);
-      if (!slot || !tgt.id) return;
-      const menu = createOverflowMenu(
-        [
-          {
-            label: t('common.edit'),
-            icon: 'edit',
-            onClick: () => openProbeFormModal(tgt),
-          },
-          {
-            label: t('probes.alertOnDown'),
-            icon: 'bell',
-            onClick: () => ctx.navigate('alerts', { params: { tab: 'rules', type: 'probe_down', target: tgt.id } }),
-          },
-          { divider: true },
-          {
-            label: t('common.delete'),
-            icon: 'trash',
-            danger: true,
-            onClick: () => deleteProbe(tgt.id, tgt.name || tgt.id),
-          },
-        ],
-        { label: t('common.moreActions') }
-      );
-      probeMenus.push(menu);
-      slot.replaceChildren(menu);
-    });
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    const hadFocusInBody = Boolean(activeEl && tbody.contains(activeEl));
+    reconcileRows(
+      tbody,
+      list,
+      (st, idx) => String(st?.target?.id || idx),
+      createProbeRow,
+      patchProbeRow,
+      { patchOnCreate: true, onRemove: onProbeRowRemove }
+    );
+    if (hadFocusInBody && activeEl.isConnected && document.activeElement !== activeEl) {
+      activeEl.focus?.({ preventScroll: true });
+    }
   };
 
   const loadProbes = async (signal) => {
@@ -934,8 +1014,8 @@ export async function mount(el, ctx) {
                   <tr>
                     <th>${esc(t('probes.colTime'))}</th>
                     <th>${esc(t('probes.colState'))}</th>
-                    <th>${esc(t('probes.colLatency'))}</th>
-                    <th>${esc(t('probes.colStatus'))}</th>
+                    <th class="num">${esc(t('probes.colLatency'))}</th>
+                    <th class="num">${esc(t('probes.colStatus'))}</th>
                     <th>${esc(t('probes.colError'))}</th>
                   </tr>
                 </thead>
@@ -1047,13 +1127,12 @@ export async function mount(el, ctx) {
     });
   };
 
-  const mountActiveTab = async ({ animate = false } = {}) => {
+  const mountActiveTab = async () => {
     if (ctx.scope.signal.aborted) return;
     const body = el.querySelector('#ov-tab-body');
     if (!body) return;
     if (activeTab === 'overview') {
       buildOverviewTab(body);
-      if (animate) playTabEnter(body);
       await loadOverview(ctx.scope.signal);
       if (ctx.scope.signal.aborted || activeTab !== 'overview') return;
       void loadDoctor(ctx.scope.signal);
@@ -1063,7 +1142,6 @@ export async function mount(el, ctx) {
     }
     if (activeTab === 'probes') {
       buildProbesTab(body);
-      if (animate) playTabEnter(body);
       await loadProbes(ctx.scope.signal);
       if (ctx.scope.signal.aborted || activeTab !== 'probes') return;
       restartProbesPoller();
@@ -1095,8 +1173,6 @@ export async function mount(el, ctx) {
       const mod = targetTab === 'processes' ? await import('./processes.js') : await import('./topology.js');
       if (ctx.scope.signal.aborted || !childScope || childScope.signal.aborted || activeTab !== targetTab) return;
       await mod.mount(body, childCtx);
-      if (ctx.scope.signal.aborted || activeTab !== targetTab) return;
-      if (animate) playTabEnter(body);
     }
   };
 

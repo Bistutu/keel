@@ -71,6 +71,8 @@ export async function mount(el, ctx) {
   let follow = true;
   let paused = false;
   let disconnected = false;
+  let loadingTail = false;
+  let programmaticScroll = false;
   let ring = [];
   let buffered = [];
   let seenIDs = new Set();
@@ -128,35 +130,37 @@ export async function mount(el, ctx) {
     <div class="card">
       <div class="card-body stack-v">
         <div class="toolbar">
-          <div class="toolbar-inline">
-            <select class="select toolbar-select" id="log-src" aria-label="${esc(t('logs.sourceLabel'))}">
-              ${sources
-                .map((s) => {
-                  const val = typeof s === 'string' ? s : s.source || s.id;
-                  return `<option value="${esc(val)}"${val === source ? ' selected' : ''}>${esc(localizeLogSource(s, t))}</option>`;
-                })
-                .join('')}
-            </select>
-            <select class="select toolbar-select" id="log-lvl" aria-label="${esc(t('logs.levelLabel'))}">
-              <option value="all"${level === 'all' ? ' selected' : ''}>${esc(t('logsLevelAll'))}</option>
-              <option value="debug"${level === 'debug' ? ' selected' : ''}>${esc(t('logs.levelDebug'))}</option>
-              <option value="info"${level === 'info' ? ' selected' : ''}>${esc(t('logs.levelInfo'))}</option>
-              <option value="warn"${level === 'warn' ? ' selected' : ''}>${esc(t('logs.levelWarn'))}</option>
-              <option value="error"${level === 'error' ? ' selected' : ''}>${esc(t('logs.levelError'))}</option>
-            </select>
-            <input class="input toolbar-search" id="log-q" value="${esc(query)}" placeholder="${esc(t('logs.queryPlaceholder'))}" aria-label="${esc(t('common.search'))}" />
-          </div>
-          <div class="action-group">
-            <button type="button" class="btn btn-sm" id="log-regex" aria-pressed="false" title="${esc(t('logs.regexHint'))}">.*</button>
-            <button type="button" class="btn btn-sm" id="log-invert" aria-pressed="false" title="${esc(t('filter'))}">-v</button>
-            <button type="button" class="btn btn-sm" id="log-errors" aria-pressed="false" title="${esc(t('logs.levelError'))}">${esc(t('logs.levelError'))}+</button>
+          <select class="select toolbar-select" id="log-src" aria-label="${esc(t('logs.sourceLabel'))}">
+            ${sources
+              .map((s) => {
+                const val = typeof s === 'string' ? s : s.source || s.id;
+                return `<option value="${esc(val)}"${val === source ? ' selected' : ''}>${esc(localizeLogSource(s, t))}</option>`;
+              })
+              .join('')}
+          </select>
+          <select class="select toolbar-select" id="log-lvl" aria-label="${esc(t('logs.levelLabel'))}">
+            <option value="all"${level === 'all' ? ' selected' : ''}>${esc(t('logsLevelAll'))}</option>
+            <option value="debug"${level === 'debug' ? ' selected' : ''}>${esc(t('logs.levelDebug'))}</option>
+            <option value="info"${level === 'info' ? ' selected' : ''}>${esc(t('logs.levelInfo'))}</option>
+            <option value="warn"${level === 'warn' ? ' selected' : ''}>${esc(t('logs.levelWarn'))}</option>
+            <option value="error"${level === 'error' ? ' selected' : ''}>${esc(t('logs.levelError'))}</option>
+          </select>
+          <input class="input toolbar-search" id="log-q" value="${esc(query)}" placeholder="${esc(t('logs.queryPlaceholder'))}" aria-label="${esc(t('common.search'))}" />
+          <div class="seg-group" role="group" aria-label="${esc(t('filter'))}">
+            <button type="button" class="seg-btn mono" id="log-regex" aria-pressed="false" title="${esc(t('logs.regexHint'))}">.*</button>
+            <button type="button" class="seg-btn mono" id="log-invert" aria-pressed="false" title="${esc(t('filter'))}">-v</button>
+            <button type="button" class="seg-btn" id="log-errors" aria-pressed="false" title="${esc(t('logs.levelError'))}">${esc(t('logs.levelError'))}+</button>
           </div>
           <span class="badge danger" id="log-regex-err" hidden></span>
-          <label class="checkbox nowrap"><input type="checkbox" id="log-wrap" /> ${esc(t('logs.wrapLines'))}</label>
-          <label class="checkbox nowrap"><input type="checkbox" id="log-follow" checked /> ${esc(t('logsFollow'))}</label>
+        </div>
+        <div class="row-between">
+          <div class="row gap-sm">
+            <label class="checkbox nowrap"><input type="checkbox" id="log-wrap" /> <span>${esc(t('logs.wrapLines'))}</span></label>
+            <label class="checkbox nowrap"><input type="checkbox" id="log-follow" checked /> <span>${esc(t('logsFollow'))}</span></label>
+          </div>
           <div class="action-group">
             <button type="button" class="btn btn-sm" id="log-pause">${icon('pause', 13)}<span>${esc(t('logsPause'))}</span></button>
-            <button type="button" class="btn btn-sm" id="log-clear">${esc(t('logsClear'))}</button>
+            <button type="button" class="btn btn-sm btn-ghost" id="log-clear">${esc(t('logsClear'))}</button>
           </div>
         </div>
         <div id="log-buf-pill" hidden><button type="button" class="btn btn-sm btn-primary" id="log-flush"></button></div>
@@ -171,10 +175,24 @@ export async function mount(el, ctx) {
   const bufWrap = el.querySelector('#log-buf-pill');
   const flushBtn = el.querySelector('#log-flush');
   const pauseBtn = el.querySelector('#log-pause');
+  const followCb = el.querySelector('#log-follow');
   const regexBtn = el.querySelector('#log-regex');
   const invertBtn = el.querySelector('#log-invert');
   const errorsBtn = el.querySelector('#log-errors');
   const regexErrEl = el.querySelector('#log-regex-err');
+
+  const SCROLL_BOTTOM_THRESHOLD = 28;
+  const scrollToBottom = () => {
+    if (!viewEl) return;
+    programmaticScroll = true;
+    viewEl.scrollTop = viewEl.scrollHeight;
+    queueMicrotask(() => { programmaticScroll = false; });
+  };
+  const setFollow = (next, { scroll = false } = {}) => {
+    follow = Boolean(next);
+    if (followCb && followCb.checked !== follow) followCb.checked = follow;
+    if (follow && scroll) scrollToBottom();
+  };
 
   const setStreamState = (state) => {
     disconnected = state === 'retry';
@@ -222,7 +240,7 @@ export async function mount(el, ctx) {
 
   const syncToggleBtn = (btn, active) => {
     if (!btn) return;
-    btn.classList.toggle('btn-primary', active);
+    btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   };
 
@@ -265,8 +283,17 @@ export async function mount(el, ctx) {
     return row;
   };
 
+  const showLoadingPlaceholder = () => {
+    viewEl.replaceChildren();
+    const msg = document.createElement('div');
+    msg.className = 'diff-empty';
+    msg.textContent = t('loading');
+    viewEl.appendChild(msg);
+  };
+
   const renderAll = () => {
     recompileQuery();
+    if (loadingTail && ring.length === 0) return;
     const shown = ring.filter(matchesFilter);
     viewEl.replaceChildren();
     if (shown.length === 0) {
@@ -279,7 +306,7 @@ export async function mount(el, ctx) {
     const frag = document.createDocumentFragment();
     for (const e of shown) frag.appendChild(makeLineEl(e));
     viewEl.appendChild(frag);
-    if (follow) viewEl.scrollTop = viewEl.scrollHeight;
+    if (follow) scrollToBottom();
   };
 
   const recordFrontier = (entry) => {
@@ -362,13 +389,14 @@ export async function mount(el, ctx) {
       if (emptyNotice) emptyNotice.remove();
       viewEl.appendChild(frag);
       while (viewEl.children.length > MAX_LINES) viewEl.firstElementChild?.remove();
-      if (follow) viewEl.scrollTop = viewEl.scrollHeight;
+      if (follow) scrollToBottom();
     }
   };
 
   const connect = async () => {
     const myGen = ++connectGen;
     closeStream();
+    loadingTail = true;
     ring = [];
     buffered = [];
     seenIDs = new Set();
@@ -376,17 +404,24 @@ export async function mount(el, ctx) {
     lastCursor = '';
     bufWrap.hidden = true;
     setStreamState('connect');
-    renderAll();
+    recompileQuery();
+    showLoadingPlaceholder();
 
     const serverQ = useRegex || invertMatch ? '' : query;
     connectedServerQ = serverQ;
+    let initial = [];
     try {
-      const initial = await keelAPI.logsTail({ source, lines: 200, q: serverQ, level: level === 'all' ? '' : level }, ctx.scope.signal);
-      if (ctx.scope.signal.aborted || myGen !== connectGen) return;
-      appendBatch(initial, { isInitialTail: true });
+      initial = await keelAPI.logsTail({ source, lines: 200, q: serverQ, level: level === 'all' ? '' : level }, ctx.scope.signal);
     } catch { /* SSE fallback continues below if still active */ }
 
     if (ctx.scope.signal.aborted || myGen !== connectGen) return;
+    loadingTail = false;
+    if (asArray(initial).length > 0) {
+      appendBatch(initial, { isInitialTail: true });
+    }
+    if (viewEl.querySelectorAll('.log-line').length === 0) {
+      renderAll();
+    }
 
     sse = openLogStream(
       { source, query: serverQ, level, since: lastCursor },
@@ -451,10 +486,24 @@ export async function mount(el, ctx) {
       node.classList.toggle('wrap', wrapLines);
     });
   });
-  el.querySelector('#log-follow')?.addEventListener('change', (e) => {
-    follow = e.target.checked;
-    if (follow) viewEl.scrollTop = viewEl.scrollHeight;
+  followCb?.addEventListener('change', (e) => {
+    setFollow(e.target.checked, { scroll: e.target.checked });
   });
+  viewEl?.addEventListener(
+    'scroll',
+    () => {
+      if (programmaticScroll) return;
+      if (viewEl.scrollHeight <= viewEl.clientHeight + SCROLL_BOTTOM_THRESHOLD) return;
+      const remaining = viewEl.scrollHeight - viewEl.scrollTop - viewEl.clientHeight;
+      const atBottom = remaining <= SCROLL_BOTTOM_THRESHOLD;
+      if (follow && !atBottom) {
+        setFollow(false);
+      } else if (!follow && atBottom) {
+        setFollow(true);
+      }
+    },
+    { passive: true }
+  );
   pauseBtn?.addEventListener('click', () => {
     paused = !paused;
     pauseBtn.innerHTML = `${icon(paused ? 'play' : 'pause', 13)}<span>${esc(t(paused ? 'logsResume' : 'logsPause'))}</span>`;
@@ -497,6 +546,20 @@ export async function mount(el, ctx) {
     downloadTextFile(`keel-${source}.log`, text);
     toast(t('download'), 'ok');
   });
+
+  if (typeof document !== 'undefined') {
+    ctx.scope.addListener(document, 'keydown', (e) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = String(e.target?.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+      if (document.body?.classList?.contains('has-overlay')) return;
+      const input = el.querySelector('#log-q');
+      if (!input || !input.isConnected) return;
+      e.preventDefault();
+      input.focus();
+      input.select?.();
+    });
+  }
 
   await connect();
 }

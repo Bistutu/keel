@@ -3,20 +3,22 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#fbfcfd" />
   <title>Page not found — Keel</title>
   <meta name="description" content="The requested page could not be found on the Keel documentation and project site." />
   <meta name="robots" content="noindex" />
-  <meta name="theme-color" content="#fbfcfd" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#0b0d10" media="(prefers-color-scheme: dark)" />
   <link rel="icon" type="image/svg+xml" href="./assets/logo.svg" />
   <script>
     (function () {
       try {
         var t = localStorage.getItem('keel-site-theme');
         if (t !== 'light' && t !== 'dark') {
-          t = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
         }
         document.documentElement.dataset.theme = t;
+        var m = document.querySelector('meta[name="theme-color"]');
+        if (m) m.setAttribute('content', t === 'dark' ? '#0b0d10' : '#fbfcfd');
         var l = localStorage.getItem('keel-site-lang');
         if (l === 'zh' || (!l && (navigator.language || '').toLowerCase().indexOf('zh') === 0)) {
           document.documentElement.lang = 'zh-CN';
@@ -27,6 +29,8 @@
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body data-page="404">
+  <a class="skip-link" href="#main" data-i18n="nav.skip">Skip to main content</a>
+
   <header class="nav">
     <div class="container nav-inner">
       <div class="nav-left">
@@ -36,27 +40,79 @@
         </a>
         <nav class="nav-links" aria-label="Primary navigation">
           <a href="./index.html#features" data-i18n="nav.features">Features</a>
+          <a href="./index.html#showcase" data-i18n="nav.showcase">Screenshots</a>
+          <a href="./index.html#compare" data-i18n="nav.compare">Compare</a>
           <a href="./index.html#quickstart" data-i18n="nav.quickstart">Quick Start</a>
           <a href="./index.html#mcp" data-i18n="nav.mcp">MCP</a>
           <a href="./docs.html" data-i18n="nav.docs">Docs</a>
         </nav>
       </div>
       <div class="nav-actions">
-        <button class="btn-icon" type="button" data-action="toggle-lang" data-i18n="nav.langToggle" data-i18n-aria="nav.langAria" aria-label="Switch language to Chinese">中文</button>
-        <button class="btn-icon" type="button" data-action="toggle-theme" data-i18n-aria="nav.themeAria" aria-label="Toggle light and dark theme">
+        <a class="btn-icon hide-xs" href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer" aria-label="GitHub repository">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
+          </svg>
+        </a>
+        <button class="btn-icon" id="lang-btn" type="button" data-action="toggle-lang" data-i18n="nav.langToggle" data-i18n-aria="nav.langAria" aria-label="Switch language to Chinese">中文</button>
+        <button class="btn-icon" id="theme-btn" type="button" data-action="toggle-theme" data-i18n-aria="nav.themeAria" aria-label="Toggle light and dark theme">
           <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
           </svg>
           <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="4"/>
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+        </button>
+        <button class="btn-icon nav-mobile-toggle" id="menu-open-btn" type="button" aria-expanded="false" aria-controls="mobile-drawer" data-i18n-aria="nav.menuOpenAria" aria-label="Open navigation menu">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M4 7h16M4 12h16M4 17h16" />
           </svg>
         </button>
       </div>
     </div>
   </header>
 
-  <main class="not-found container">
+  <!-- Mobile Navigation Drawer -->
+  <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop"></div>
+  <aside class="mobile-drawer" id="mobile-drawer" aria-hidden="true" inert aria-label="Mobile navigation">
+    <div class="mobile-drawer-head">
+      <a class="brand" href="./index.html">
+        <img src="./assets/logo.svg" width="24" height="24" alt="Keel logo" />
+        <span data-i18n="nav.menuTitle">Navigation</span>
+      </a>
+      <button class="btn-icon" id="menu-close-btn" type="button" data-i18n-aria="nav.menuCloseAria" aria-label="Close navigation menu">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M18 6 6 18M6 6l12 12" />
+        </svg>
+      </button>
+    </div>
+    <nav class="mobile-drawer-links" aria-label="Mobile primary navigation">
+      <a href="./index.html#features" data-i18n="nav.features">Features</a>
+      <a href="./index.html#showcase" data-i18n="nav.showcase">Screenshots</a>
+      <a href="./index.html#compare" data-i18n="nav.compare">Compare</a>
+      <a href="./index.html#quickstart" data-i18n="nav.quickstart">Quick Start</a>
+      <a href="./index.html#mcp" data-i18n="nav.mcp">MCP</a>
+      <div class="mobile-drawer-divider"></div>
+      <a href="./docs.html" data-i18n="nav.docs">Docs</a>
+      <a href="https://github.com/Bistutu/keel" target="_blank" rel="noreferrer" data-i18n="nav.github">GitHub</a>
+    </nav>
+    <div class="mobile-drawer-actions">
+      <div class="mobile-drawer-controls">
+        <button class="btn-icon" type="button" data-action="toggle-lang" data-i18n="nav.langToggle" data-i18n-aria="nav.langAria" aria-label="Switch language to Chinese">中文</button>
+        <button class="btn-icon" type="button" data-action="toggle-theme" data-i18n-aria="nav.themeAria" aria-label="Toggle light and dark theme">
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+
+  <main id="main" class="not-found container">
     <div class="not-found-inner">
       <div class="not-found-code" data-i18n="notFound.code">404</div>
       <h1 data-i18n="notFound.title">Page not found</h1>
