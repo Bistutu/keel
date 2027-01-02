@@ -72,7 +72,7 @@ ENTRYPOINT ["/usr/local/bin/keel"]
 CMD ["serve"]
 
 # Default runtime target (Alpine with ca-certificates, tzdata, and git for Config-as-Source sync).
-FROM alpine:3.21 AS runtime-alpine
+FROM alpine:3.25 AS runtime-alpine
 
 ARG VERSION=dev
 ARG COMMIT=unknown
